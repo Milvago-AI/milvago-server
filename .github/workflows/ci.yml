@@ -31,6 +31,7 @@ jobs:
         id: scope
         run: node scripts/server-release.mjs scope
       - run: node --test scripts/server-release.test.mjs scripts/installer-url.test.mjs scripts/installer-docker.test.mjs scripts/check-public-installer.test.mjs
+      - run: node --test scripts/login-otp.test.mjs
       - run: node scripts/server-release.mjs check
       - run: node scripts/check-production-installer.mjs
       - run: node scripts/check-production-installer.mjs --localhost
