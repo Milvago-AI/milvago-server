@@ -92,7 +92,7 @@ services:
     read_only: true
     tmpfs: [/tmp:size=256m]
     cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
+    security_opt: !override [no-new-privileges:true]
     restart: unless-stopped
     stop_grace_period: 15s
     cpus: 1
@@ -115,7 +115,7 @@ services:
     read_only: true
     tmpfs: [/tmp:size=256m]
     cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
+    security_opt: !override [no-new-privileges:true]
     restart: unless-stopped
     stop_grace_period: 15s
     cpus: 0.5
