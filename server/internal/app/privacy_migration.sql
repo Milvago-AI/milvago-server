@@ -32,7 +32,11 @@ CREATE TABLE IF NOT EXISTS aggregate_reports (
 -- generated PDF documents) was removed from the product. Existing databases drop the
 -- orphaned table; its rows only ever held the configuration of that feature.
 DROP TABLE IF EXISTS compliance_settings;
-CREATE UNIQUE INDEX IF NOT EXISTS audit_organization_id ON audit(organization_id,id);
+DO $legacy_key$ BEGIN
+ IF (SELECT relkind='r' FROM pg_class WHERE oid='public.audit'::regclass) THEN
+  CREATE UNIQUE INDEX IF NOT EXISTS audit_organization_id ON public.audit(organization_id,id);
+ END IF;
+END $legacy_key$;
 CREATE TABLE IF NOT EXISTS privacy_audit_outbox (
  organization_id uuid NOT NULL REFERENCES organizations ON DELETE CASCADE,
  audit_id uuid NOT NULL, configuration_key text NOT NULL,

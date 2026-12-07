@@ -17,6 +17,9 @@ func initializeSharedRates(ctx context.Context, tx pgx.Tx, role string) error {
 	if _, err := tx.Exec(ctx, sharedRateMigration); err != nil {
 		return err
 	}
+	if err := initializeDeviceRates(ctx, tx, role); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, `REVOKE ALL ON rate_windows,rate_counters FROM `+role+`; GRANT EXECUTE ON FUNCTION reserve_rate_budget(smallint,bytea,integer,integer),consume_rate_budget(smallint,bytea,integer),cleanup_rate_budgets() TO `+role)
 	return err
 }
@@ -32,7 +35,7 @@ func (a *App) sharedRate(ctx context.Context, family int16, key string, budget i
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var allowed bool
-	if err := a.db.QueryRow(ctx, `SELECT consume_rate_budget($1::smallint,$2::bytea,$3::integer)`, family, hash(key), budget).Scan(&allowed); err != nil {
+	if err := guardedDatabaseQueryRow(ctx, a.db, `SELECT consume_rate_budget($1::smallint,$2::bytea,$3::integer)`, family, hash(key), budget).Scan(&allowed); err != nil {
 		return apiError{503, "rate_limit_unavailable", "Request admission is temporarily unavailable."}
 	}
 	if !allowed {
@@ -68,6 +71,6 @@ func (a *App) checkPublicRequest(r *http.Request, operation string, peerBudget, 
 }
 
 func (a *App) cleanupSharedRates(ctx context.Context) error {
-	_, err := a.db.Exec(ctx, `SELECT cleanup_rate_budgets()`)
+	_, err := guardedDatabaseExec(ctx, a.db, `SELECT cleanup_rate_budgets()`)
 	return err
 }

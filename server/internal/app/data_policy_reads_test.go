@@ -80,15 +80,45 @@ func TestDataReadBatchedPolicyParityAndTenantIsolation(t *testing.T) {
 	if len(batch) != 100 || counted.calls > 20 {
 		t.Fatalf("batch=%d read queries=%d; expected bounded setup, not one policy read per device", len(batch), counted.calls)
 	}
+	orgReads := &policyCountingTx{Tx: tx}
+	if _, err = f.a.readShadow(ctx, orgReads, f.org, 0); err != nil {
+		t.Fatal(err)
+	}
 	for _, id := range ids {
-		single, err := f.a.effectiveShadow(ctx, tx, f.org, id)
+		singleReads := &policyCountingTx{Tx: tx}
+		single, err := f.a.effectiveShadow(ctx, singleReads, f.org, id)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if singleReads.calls != orgReads.calls+1 {
+			t.Fatal("device/group overrides did not use one live read", singleReads.calls, orgReads.calls)
+		}
+		// The independent previous resolution remains an oracle for both readers.
+		legacy, groupTerm, err := f.a.deviceBase(ctx, tx, f.org, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy.Revision += groupTerm
+		legacy.InheritSections = inheritedSections(nil)
+		var revision int64
+		var raw map[string]json.RawMessage
+		err = tx.QueryRow(ctx, `SELECT revision,configuration FROM shadow_device_overrides WHERE organization_id=$1 AND device_id=$2`, f.org, id).Scan(&revision, &raw)
+		if err != nil && err != pgx.ErrNoRows {
+			t.Fatal(err)
+		}
+		if err == nil {
+			legacy.Config, err = overlayShadow(legacy.Config, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy.InheritSections = inheritedSections(raw)
+			legacy.Revision += revision
+		}
 		a, _ := json.Marshal(single)
 		b, _ := json.Marshal(batch[id])
-		if string(a) != string(b) {
-			t.Fatalf("single/batch policy mismatch: %s / %s", a, b)
+		c, _ := json.Marshal(legacy)
+		if string(a) != string(b) || string(a) != string(c) {
+			t.Fatalf("single/batch/legacy policy mismatch: %s / %s / %s", a, b, c)
 		}
 	}
 	a, b := batch[ids[0]], batch[ids[1]]
@@ -107,6 +137,29 @@ func TestDataReadBatchedPolicyParityAndTenantIsolation(t *testing.T) {
 	other, err := f.a.effectiveShadowBatch(ctx, tx, f.org, []string{missingGroupID})
 	if err != nil || len(other) != 0 {
 		t.Fatal("missing/foreign device was resolved", err)
+	}
+	// A second read in this same transaction must observe its current overrides;
+	// a process memo would hide the change. Invalid stored JSON must fail closed.
+	var member string
+	if err = tx.QueryRow(ctx, `SELECT id FROM devices WHERE group_id=$1 ORDER BY id LIMIT 1`, group).Scan(&member); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := f.a.effectiveShadow(ctx, tx, f.org, member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `UPDATE shadow_device_overrides SET revision=revision+1,configuration='{"protection":{"keywords":["live-change"],"exact":"block"}}' WHERE organization_id=$1 AND device_id=$2`, f.org, member); err != nil {
+		t.Fatal(err)
+	}
+	current, err := f.a.effectiveShadow(ctx, tx, f.org, member)
+	if err != nil || current.Revision != previous.Revision+1 || current.Config.Protection.Exact != "block" || len(current.Config.Protection.Keywords) != 1 || current.Config.Protection.Keywords[0] != "live-change" {
+		t.Fatal("single policy reused stale override data", current.Revision, previous.Revision, err)
+	}
+	if _, err = tx.Exec(ctx, `UPDATE shadow_device_overrides SET configuration='{"protection":"invalid-object"}' WHERE organization_id=$1 AND device_id=$2`, f.org, member); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.a.effectiveShadow(ctx, tx, f.org, member); err == nil {
+		t.Fatal("invalid stored override silently allowed collection")
 	}
 	t.Logf("100 effective policies use %d SQL reads", counted.calls)
 }

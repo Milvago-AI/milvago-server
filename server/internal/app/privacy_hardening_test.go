@@ -402,7 +402,7 @@ func setupErasureLinks(t *testing.T, ctx context.Context, p *projectionFixture) 
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e := p.admin.Exec(ctx, "INSERT INTO shadow_content(organization_id,device_id,event_id,encrypted,expires_at) VALUES($1,$2,$3,$4,now()+interval '1 hour')", p.org, p.device, p.event, []byte(sealedContent)); e != nil {
+	if _, e := p.admin.Exec(ctx, "INSERT INTO shadow_content(event_occurred_at,organization_id,device_id,event_id,encrypted,expires_at) VALUES(public.retained_event_time($1,$2,$3),$1,$2,$3,$4,now()+interval '1 hour')", p.org, p.device, p.event, []byte(sealedContent)); e != nil {
 		t.Fatal(e)
 	}
 
@@ -506,8 +506,12 @@ func testExpiryAnonymisesSubject(t *testing.T) {
 	}
 
 	var events int
-	if e := f.admin.QueryRow(ctx, "SELECT count(*) FROM shadow_events").Scan(&events); e != nil || events != 0 {
-		t.Fatal("expired event survived retention", e, events)
+	if e := f.admin.QueryRow(ctx, "SELECT count(*) FROM shadow_events").Scan(&events); e != nil || events != 1 {
+		t.Fatal("identity expiry deleted retained event metadata", e, events)
+	}
+	var linked int
+	if e := f.admin.QueryRow(ctx, `SELECT count(*) FROM shadow_events WHERE collaborator_id IS NOT NULL OR "user"<>'' OR user_key<>''`).Scan(&linked); e != nil || linked != 0 {
+		t.Fatal("expired identity link survived retention", e, linked)
 	}
 	var subjects int
 	if e := f.admin.QueryRow(ctx, "SELECT count(*) FROM collaborators WHERE id=$1", subject).Scan(&subjects); e != nil || subjects != 0 {
@@ -521,7 +525,7 @@ func testExpiryAnonymisesSubject(t *testing.T) {
 	if e := json.Unmarshal(raw, &counts); e != nil {
 		t.Fatal(e)
 	}
-	if counts["events"] < 1 || counts["subjects"] < 1 {
-		t.Fatalf("retention.purge counts missing events/subjects: %v", counts)
+	if counts["identity_links"] < 1 || counts["subjects"] < 1 || counts["events"] != 0 {
+		t.Fatalf("retention.purge counts must distinguish links from retained events: %v", counts)
 	}
 }

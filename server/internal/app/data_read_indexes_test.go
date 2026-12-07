@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestDataReadIndexMigrationContract(t *testing.T) {
@@ -114,6 +116,11 @@ func TestDataReadPresenceIndexBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := []any{0, []string{}, []string{}, true}
+	// Match the privacy context installed by a real inventory request. Missing
+	// context deliberately withholds identity links and cannot test user totals.
+	if err = setIdentityRetentionContext(ctx, tx, defaultPrivacy().IdentityDays, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	var raw []byte
 	if err = tx.QueryRow(ctx, `EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) `+candidateDomainsQuery, args...).Scan(&raw); err != nil {
 		t.Fatal(err)
@@ -126,19 +133,24 @@ func TestDataReadPresenceIndexBudget(t *testing.T) {
 		t.Fatalf("invalid plan: %v", err)
 	}
 	found := false
+	var scanned float64
 	var visit func(readPlan)
 	visit = func(node readPlan) {
-		if node.Relation == "shadow_events" {
+		if node.Relation == "shadow_events" || strings.HasPrefix(node.Relation, "shadow_events_") {
 			t.Logf("presence scan: type=%s rows=%.0f loops=%.0f heap=%d hits=%d reads=%d", node.Type, node.Rows, node.Loops, node.Heap, node.Hit, node.Read)
-			if node.Type != "Index Only Scan" || node.Index != "shadow_events_presence_inventory" {
+			covering := node.Index == "shadow_events_presence_inventory"
+			if node.Index != "" && !covering {
+				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_inherits i ON i.inhrelid=c.oid WHERE c.relname=$1 AND n.nspname='milvago_storage' AND i.inhparent='public.shadow_events_presence_inventory'::regclass)`, node.Index).Scan(&covering); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if node.Type != "Index Only Scan" || !covering {
 				t.Errorf("unbounded presence scan: %s %s", node.Type, node.Index)
 			}
 			if node.Heap != 0 {
 				t.Errorf("vacuumed presence fixture fetched %d unrelated heap pages/tuples", node.Heap)
 			}
-			if node.Rows*node.Loops > float64(rows/16+128) {
-				t.Error("presence scan includes unrelated history")
-			}
+			scanned += node.Rows * node.Loops
 			found = true
 		}
 		for _, child := range node.Children {
@@ -148,6 +160,9 @@ func TestDataReadPresenceIndexBudget(t *testing.T) {
 	visit(plans[0].Plan)
 	if !found {
 		t.Fatal("presence plan not inspected")
+	}
+	if scanned > float64(rows/16+128) {
+		t.Errorf("presence scan includes unrelated history across partitions: %.0f rows", scanned)
 	}
 	// Hits include repeated visibility-map buffer accesses, not unique heap pages.
 	// Bound buffer reads and total accesses independently so a genuine full scan fails.

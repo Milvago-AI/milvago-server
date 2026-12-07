@@ -14,19 +14,28 @@ func weekStart(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day()-d, 0, 0, 0, 0, time.UTC)
 }
 func (a *App) buildAggregateReports(ctx context.Context, tx pgx.Tx, org string, now time.Time) error {
+	_, err := a.buildAggregateReportsLimit(ctx, tx, org, now, 0)
+	return err
+}
+
+func (a *App) buildAggregateReportsLimit(ctx context.Context, tx pgx.Tx, org string, now time.Time, limit int) (int, error) {
+	built := 0
 	p, e := a.readPrivacy(ctx, tx, org)
 	if e != nil {
-		return e
+		return built, e
+	}
+	if e = setIdentityRetentionContext(ctx, tx, p.Config.IdentityDays, now); e != nil {
+		return built, e
 	}
 	var days int
 	var created time.Time
 	if e = tx.QueryRow(ctx, "SELECT s.retention_days,p.created_at FROM settings s JOIN privacy_settings p ON p.organization_id=s.organization_id WHERE s.organization_id=$1", org).Scan(&days, &created); e != nil {
-		return e
+		return built, e
 	}
 	// A complete week and its late-arrival allowance must exist. Partial weeks
 	// are never represented as complete by looking only at the rows that survived.
 	if min(days, p.Config.IdentityDays) < 8 {
-		return nil
+		return built, nil
 	}
 	last := weekStart(now.Add(-24*time.Hour)).AddDate(0, 0, -7)
 	first := weekStart(now.AddDate(0, 0, -min(days, p.Config.IdentityDays)))
@@ -37,7 +46,7 @@ func (a *App) buildAggregateReports(ctx context.Context, tx pgx.Tx, org string, 
 		}
 		var exists bool
 		if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM aggregate_reports WHERE week_start=$1)", start).Scan(&exists); e != nil {
-			return e
+			return built, e
 		}
 		if exists {
 			continue
@@ -69,7 +78,7 @@ func (a *App) buildAggregateReports(ctx context.Context, tx pgx.Tx, org string, 
    SELECT e.tool,e.provider,e.model,e.kind,e.collaborator_id,
     c.id IS NOT NULL AS attributed,d.id IS NOT NULL AS known_device,
     coalesce(nullif(c.team,''),'unassigned') AS team,coalesce(nullif(g.name,''),'unassigned') AS device_group
-   FROM shadow_events e
+   FROM shadow_event_metadata e
     LEFT JOIN collaborators c ON c.organization_id=e.organization_id AND c.id=e.collaborator_id
     LEFT JOIN devices d ON d.organization_id=e.organization_id AND d.id=e.device_id
     LEFT JOIN device_groups g ON g.organization_id=d.organization_id AND g.id=d.group_id
@@ -101,13 +110,18 @@ func (a *App) buildAggregateReports(ctx context.Context, tx pgx.Tx, org string, 
    'group_cells',coalesce((SELECT jsonb_agg(x ORDER BY x."group",x.tool,x.provider,x.model) FROM group_publishable x),'[]'),
    'group_suppressed',(SELECT count(*) FROM by_group)>(SELECT count(*) FROM group_publishable) OR EXISTS(SELECT 1 FROM report_events WHERE collaborator_id IS NULL))`, start, end, p.Config.K).Scan(&raw)
 		if e != nil {
-			return e
+			return built, e
 		}
-		if _, e = tx.Exec(ctx, `INSERT INTO aggregate_reports(organization_id,week_start,configuration_revision,k,report,expires_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, org, start, p.Revision, p.Config.K, raw, end.AddDate(0, 0, days)); e != nil {
-			return e
+		tag, e := tx.Exec(ctx, `INSERT INTO aggregate_reports(organization_id,week_start,configuration_revision,k,report,expires_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, org, start, p.Revision, p.Config.K, raw, end.AddDate(0, 0, days))
+		if e != nil {
+			return built, e
+		}
+		built += int(tag.RowsAffected())
+		if limit > 0 && built >= limit {
+			return built, nil
 		}
 	}
-	return nil
+	return built, nil
 }
 func (a *App) aggregateReports(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	// No ad hoc intersections, rolling periods, or individual filters.
@@ -159,6 +173,14 @@ func (a *App) aggregateReports(w http.ResponseWriter, r *http.Request, tx pgx.Tx
 	return nil
 }
 func (a *App) maintainPrivacy(ctx context.Context, tx pgx.Tx, org string, now time.Time) error {
+	return a.maintainPrivacyTasks(ctx, tx, org, now, true)
+}
+
+func (a *App) maintainPrivacyAuxiliary(ctx context.Context, tx pgx.Tx, org string, now time.Time) error {
+	return a.maintainPrivacyTasks(ctx, tx, org, now, false)
+}
+
+func (a *App) maintainPrivacyTasks(ctx context.Context, tx pgx.Tx, org string, now time.Time, includeFacts bool) error {
 	if e := a.buildAggregateReports(ctx, tx, org, now); e != nil {
 		return e
 	}
@@ -171,41 +193,50 @@ func (a *App) maintainPrivacy(ctx context.Context, tx pgx.Tx, org string, now ti
 		return e
 	}
 	counts := map[string]int64{}
-	cutoff := now.AddDate(0, 0, -min(days, p.Config.IdentityDays))
-	queries := []struct {
-		name, sql string
-		args      []any
-	}{
-		{"content", "DELETE FROM shadow_content WHERE expires_at<$1", []any{now}},
-		{"associations", "DELETE FROM device_collaborators WHERE expires_at<$1", []any{now}},
-		{"dlp_decisions", "DELETE FROM dlp_decisions WHERE expires_at<$1 OR occurred_at<$2", []any{now, cutoff}},
-		{"dlp_history", "DELETE FROM dlp_device_policy_history h WHERE delivered_at<$1 AND NOT EXISTS(SELECT 1 FROM dlp_decisions d WHERE d.policy_fingerprint=h.fingerprint)", []any{now.AddDate(0, 0, -90)}},
-		{"dlp_snapshots", "DELETE FROM dlp_policy_snapshots p WHERE created_at<$1 AND NOT EXISTS(SELECT 1 FROM dlp_decisions d WHERE d.policy_fingerprint=p.fingerprint) AND NOT EXISTS(SELECT 1 FROM dlp_device_policy_history h WHERE h.fingerprint=p.fingerprint) AND NOT EXISTS(SELECT 1 FROM dlp_settings s WHERE s.policy=p.policy)", []any{now.AddDate(0, 0, -90)}},
-		{"discovery_events", "DELETE FROM discovery_events WHERE expires_at<$1 OR occurred_at<$2", []any{now, cutoff}},
-		{"discovery_entities", "DELETE FROM discovery_entities WHERE expires_at<$1 OR last_seen<$2", []any{now, cutoff}},
-		{"discovery_coverage", "DELETE FROM discovery_coverage WHERE expires_at<$1 OR checked_at<$2", []any{now, cutoff}},
-		{"discovery_runs", "DELETE FROM discovery_runs WHERE created_at<$1", []any{cutoff}},
-		{"ai_governance_exceptions", "DELETE FROM ai_governance_exceptions e WHERE approved_at<$1 AND (expires_at<$2 OR revoked_at IS NOT NULL OR policy_revision<>coalesce((SELECT revision FROM ai_governance_policies p WHERE p.organization_id=e.organization_id),0))", []any{cutoff, now}},
-		{"events", "DELETE FROM shadow_events WHERE occurred_at<$1", []any{cutoff}},
-		{"legacy_events", "DELETE FROM events WHERE occurred_at<$1", []any{cutoff}},
-		{"subjects", `DELETE FROM collaborators c WHERE last_associated_at<$1 AND NOT EXISTS(SELECT 1 FROM shadow_events e WHERE e.collaborator_id=c.id) AND NOT EXISTS(SELECT 1 FROM device_collaborators d WHERE d.collaborator_id=c.id)`, []any{now.AddDate(0, 0, -p.Config.IdentityDays)}},
-		{"reports", "DELETE FROM aggregate_reports WHERE expires_at<$1", []any{now}},
-		{"detector_health", "DELETE FROM detector_health WHERE received_at<$1", []any{now.AddDate(0, 0, -30)}},
-		{"candidates", "DELETE FROM candidate_domains WHERE last_seen<$1 AND status='new'", []any{now.AddDate(0, 0, -30)}},
-		{"reveals", "DELETE FROM identity_reveals WHERE expires_at<$1", []any{now}},
-		// Held and failed sensitive audits stay visible for thirty days, then leave with
-		// this counted purge; the local audit row itself keeps its own retention.
-		{"sensitive_outbox", "DELETE FROM privacy_audit_outbox WHERE state IN ('held','failed') AND updated_at<$1", []any{now.AddDate(0, 0, -30)}},
-		{"consultation_dedupe", "DELETE FROM subject_views WHERE last_at<$1", []any{now.Add(-10 * time.Minute)}},
-	}
+	cutoff := now.AddDate(0, 0, -days)
+	identityCutoff := now.AddDate(0, 0, -p.Config.IdentityDays)
+	queries := []string{"content", "identity_links", "associations", "dlp_decisions", "dlp_history", "dlp_snapshots", "discovery_events", "discovery_entities", "discovery_coverage", "discovery_runs", "ai_governance_exceptions", "events", "legacy_events", "subjects", "reports", "detector_health", "candidates", "reveals", "sensitive_outbox", "consultation_dedupe"}
 	total := int64(0)
-	for _, q := range queries {
-		tag, e := tx.Exec(ctx, q.sql, q.args...)
-		if e != nil {
-			return e
+	for _, name := range queries {
+		if !includeFacts && name == "identity_links" {
+			continue
+		}
+		var fact string
+		switch name {
+		case "content":
+			fact = "shadow_content"
+		case "dlp_decisions", "discovery_events", "detector_health":
+			fact = name
+		case "events":
+			fact = "shadow_events"
+		case "legacy_events":
+			fact = "events"
+		}
+		var query string
+		var args []any
+		var err error
+		if fact != "" {
+			if !includeFacts {
+				continue
+			}
+			query, err = boundedFactPurgeSQL(fact)
+			args = []any{org, now, cutoff}
+		} else if name == "identity_links" {
+			query = purgeIdentityLinksSQL
+			args = []any{identityCutoff}
+		} else {
+			query, err = boundedAuxiliaryPurgeSQL(name)
+			args = []any{org, now, cutoff, identityCutoff}
+		}
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, query, args...)
+		if err != nil {
+			return err
 		}
 		if tag.RowsAffected() > 0 {
-			counts[q.name] = tag.RowsAffected()
+			counts[name] = tag.RowsAffected()
 			total += tag.RowsAffected()
 		}
 	}

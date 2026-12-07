@@ -59,6 +59,11 @@ func (a *App) enrichDetectionPolicy(ctx context.Context, tx pgx.Tx, org string, 
 	if e != nil {
 		return e
 	}
+	rememberIngestPrivacy(ctx, tx, org, p)
+	if transactionCatalogSnapshot(ctx, tx) != nil {
+		out.Revision += rev + p.Revision
+		return nil
+	}
 	previous := map[string]ServiceConfig{}
 	for _, s := range out.Config.Services {
 		previous[s.ID] = s
@@ -197,15 +202,25 @@ func (b *detectionEventBatch) catalog(ctx context.Context, tx pgx.Tx, revision i
 		return cached, nil
 	}
 	var cat DetectionContent
+	var decoded *DetectionContent
 	raw := detectionFactory
 	if revision > 0 {
 		raw = nil
-		e := tx.QueryRow(ctx, "SELECT content FROM detection_catalogs WHERE revision=$1 AND (created_at>now()-interval '30 days' OR revision=(SELECT max(revision) FROM detection_catalogs))", revision).Scan(&raw)
+		matched := false
+		var e error
+		if snapshot := transactionCatalogSnapshot(ctx, tx); snapshot != nil {
+			raw, decoded, matched, e = snapshot.eligibleBody(ctx, tx, revision)
+		}
+		if e == nil && !matched {
+			e = tx.QueryRow(ctx, "SELECT content FROM detection_catalogs WHERE revision=$1 AND (created_at>now()-interval '30 days' OR revision=(SELECT max(revision) FROM detection_catalogs))", revision).Scan(&raw)
+		}
 		if e != nil && e != pgx.ErrNoRows {
 			return cat, e
 		}
 	}
-	if len(raw) > 0 {
+	if decoded != nil {
+		cat = cloneDetection(*decoded)
+	} else if len(raw) > 0 {
 		if e := json.Unmarshal(raw, &cat); e != nil {
 			return cat, e
 		}

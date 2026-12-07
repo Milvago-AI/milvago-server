@@ -45,6 +45,7 @@ func TestDiscoveryEnvironmentEvidenceAndHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	exec("SELECT set_config('milvago.organization_id',$1,false)", foreignOrg)
+	exec("INSERT INTO settings(organization_id) VALUES($1)", foreignOrg)
 	foreignDevice := device(foreignOrg)
 	seed(foreignOrg, foreignDevice, "first", "container/shared", "wrong-tenant")
 	exec("SELECT set_config('milvago.organization_id',$1,false)", f.org)

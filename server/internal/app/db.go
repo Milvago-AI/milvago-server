@@ -22,12 +22,75 @@ var shadowMigration string
 var privacyMigration string
 
 func OpenDatabase(ctx context.Context, c Config) (*pgxpool.Pool, error) {
-	m, e := pgxpool.New(ctx, c.MigrationURL)
+	return openDatabase(ctx, c, maxDataRetentionDays)
+}
+
+func openDatabase(ctx context.Context, c Config, partitionDays int) (result *pgxpool.Pool, resultErr error) {
+	if err := validateProductionReadmodelMigrationConfig(c); err != nil {
+		return nil, err
+	}
+	if legacyRecoveryProcess(c) {
+		next, lease, owned, err := retainRecoveryLegacyLease(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		ctx = next
+		if owned {
+			defer func() {
+				if err := errors.Join(lease.Close(), lease.Err()); err != nil {
+					if result != nil {
+						result.Close()
+						result = nil
+					}
+					resultErr = errors.Join(resultErr, err)
+				}
+			}()
+		}
+	}
+	if e := validateHistoricalBootstrapConfig(c); e != nil {
+		return nil, e
+	}
+	config, e := pgxpool.ParseConfig(c.MigrationURL)
+	if e != nil {
+		return nil, errors.New("invalid migration database configuration")
+	}
+	if config.MinConns > 1 {
+		return nil, errors.New("migration pool_min_conns exceeds its one-connection budget")
+	}
+	config.MaxConns = 1
+	installDatabaseDurabilityGuard(config.ConnConfig)
+	if c.ProductionReadmodels {
+		if config.ConnConfig.ConnectTimeout <= 0 || config.ConnConfig.ConnectTimeout > 5*time.Second {
+			config.ConnConfig.ConnectTimeout = 5 * time.Second
+		}
+		attachProductionReadmodelMigrationFence(config)
+	}
+	if legacyRecoveryProcess(c) {
+		if config.ConnConfig.ConnectTimeout <= 0 || config.ConnConfig.ConnectTimeout > 5*time.Second {
+			config.ConnConfig.ConnectTimeout = 5 * time.Second
+		}
+		attachRecoveryAuthorityAbsenceGuard(config)
+	}
+	m, e := pgxpool.NewWithConfig(ctx, config)
 	if e != nil {
 		return nil, e
 	}
 	defer m.Close()
-	tx, e := m.Begin(ctx)
+	if c.ServesAPI() {
+		if e = requireRecoveryAuthorityAbsent(ctx, m); e != nil {
+			return nil, e
+		}
+	}
+	if e = requirePartitionLockBudget(ctx, m); e != nil {
+		return nil, e
+	}
+	if e = prepareExistingHealthProviderIndexes(ctx, m); e != nil {
+		return nil, fmt.Errorf("health provider index preparation: %w", e)
+	}
+	if e = prepareExistingProductionReadmodels(ctx, m, c.ProjectorRole); e != nil {
+		return nil, fmt.Errorf("readmodel index preparation: %w", e)
+	}
+	tx, e := beginDatabaseTx(ctx, m)
 	if e != nil {
 		return nil, e
 	}
@@ -53,8 +116,47 @@ func OpenDatabase(ctx context.Context, c Config) (*pgxpool.Pool, error) {
 	if e = tx.Commit(ctx); e != nil {
 		return nil, e
 	}
+	if e = resumeStorageBackfills(ctx, m); e != nil {
+		return nil, e
+	}
+	if e = resumeTemporalStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
+		return nil, fmt.Errorf("temporal storage: %w", e)
+	}
+	if e = prepareDiscoveryObservationDays(ctx, m); e != nil {
+		return nil, fmt.Errorf("discovery observation calendar: %w", e)
+	}
+	if e = resumeFactStorageGroup(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
+		return nil, fmt.Errorf("fact storage: %w", e)
+	}
+	if e = resumeHealthStorageGroup(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
+		return nil, fmt.Errorf("health storage: %w", e)
+	}
+	if e = prepareProductionHealthSourceIndexes(ctx, m); e != nil {
+		return nil, fmt.Errorf("health source indexes: %w", e)
+	}
+	if e = resumeLegacyStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
+		return nil, fmt.Errorf("legacy storage: %w", e)
+	}
+	if e = resumeAuditStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
+		return nil, fmt.Errorf("audit storage: %w", e)
+	}
+	if e = resumeDLPStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
+		return nil, fmt.Errorf("DLP storage: %w", e)
+	}
 	if e = validateDecisionReasons(ctx, m); e != nil {
 		return nil, e
+	}
+	if c.ProjectorRole != "" {
+		initialize := initializeRuntimeReadmodels
+		if c.ProductionReadmodels {
+			initialize = initializeProductionReadmodels
+		}
+		if e = initialize(ctx, m, c.RuntimeRole, c.ProjectorRole); e != nil {
+			return nil, fmt.Errorf("readmodel storage: %w", e)
+		}
+	}
+	if e = initializeHistoricalBootstrap(ctx, m, c); e != nil {
+		return nil, fmt.Errorf("historical storage: %w", e)
 	}
 	return OpenRuntimeDatabase(ctx, c)
 }
@@ -67,6 +169,15 @@ func applyBaseDatabaseSchema(ctx context.Context, tx pgx.Tx, c Config) error {
 	}
 	if _, e = tx.Exec(ctx, migration); e != nil {
 		return fmt.Errorf("migration: %w", e)
+	}
+	if e = initializeHumanPrincipalNamespace(ctx, tx); e != nil {
+		return fmt.Errorf("principal realm identity: %w", e)
+	}
+	if e = initializeHumanPrincipalRetirement(ctx, tx); e != nil {
+		return e
+	}
+	if e = initializeMembershipRecoveryGenerations(ctx, tx); e != nil {
+		return fmt.Errorf("membership recovery identity: %w", e)
 	}
 	if editionMigration != "" {
 		if _, e = tx.Exec(ctx, editionMigration); e != nil {
@@ -354,55 +465,10 @@ func applyInstallerDatabaseSchema(ctx context.Context, tx pgx.Tx, c Config) erro
 		END $mig$`); e != nil {
 		return e
 	}
-	// Make every per-tenant foreign key cascade from its parent so deleting an
-	// organization purges its rows across all tables in one statement. Runs after
-	// all tables (base, edition, shadow, observability, model-access, installers)
-	// exist. Excludes the shared users table (never deleted with an org) and the
-	// organizations.parent_id self-reference (deleting a parent with children must
-	// fail, not silently remove the subtree). Idempotent: skips FKs already CASCADE.
-	if _, e = tx.Exec(ctx, `DO $mig$
-DECLARE r record;
-BEGIN
-  FOR r IN
-    SELECT con.conname, cl.relname AS tbl, rf.relname AS parent,
-           (SELECT a.attname FROM pg_attribute a WHERE a.attrelid=con.conrelid AND a.attnum=con.conkey[1]) AS col
-    FROM pg_constraint con
-    JOIN pg_class cl ON cl.oid=con.conrelid
-    JOIN pg_class rf ON rf.oid=con.confrelid
-    JOIN pg_namespace ns ON ns.oid=cl.relnamespace
-    WHERE con.contype='f' AND ns.nspname='public'
-      AND rf.relname<>'users'
-      AND NOT (cl.relname='organizations' AND rf.relname='organizations')
-      AND array_length(con.conkey,1)=1
-      AND con.confdeltype<>'c'
-  LOOP
-    EXECUTE format('ALTER TABLE public.%I DROP CONSTRAINT %I',r.tbl,r.conname);
-    EXECUTE format('ALTER TABLE public.%I ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES public.%I ON DELETE CASCADE',r.tbl,r.conname,r.col,r.parent);
-  END LOOP;
-  -- Deleting one device permanently must take its own rows with it (events,
-  -- overrides, observations, installations). Those foreign keys are composite
-  -- (organization_id, device_id), so the single-column loop above skips them.
-  FOR r IN
-    SELECT con.conname, cl.relname AS tbl,
-           (SELECT string_agg(quote_ident(a.attname),',' ORDER BY k.ord)
-              FROM unnest(con.conkey) WITH ORDINALITY k(attnum,ord)
-              JOIN pg_attribute a ON a.attrelid=con.conrelid AND a.attnum=k.attnum) AS cols,
-           (SELECT string_agg(quote_ident(a.attname),',' ORDER BY k.ord)
-              FROM unnest(con.confkey) WITH ORDINALITY k(attnum,ord)
-              JOIN pg_attribute a ON a.attrelid=con.confrelid AND a.attnum=k.attnum) AS refcols
-    FROM pg_constraint con
-    JOIN pg_class cl ON cl.oid=con.conrelid
-    JOIN pg_class rf ON rf.oid=con.confrelid
-    JOIN pg_namespace ns ON ns.oid=cl.relnamespace
-    WHERE con.contype='f' AND ns.nspname='public' AND rf.relname='devices'
-      AND con.confdeltype<>'c'
-  LOOP
-    EXECUTE format('ALTER TABLE public.%I DROP CONSTRAINT %I',r.tbl,r.conname);
-    EXECUTE format('ALTER TABLE public.%I ADD CONSTRAINT %I FOREIGN KEY (%s) REFERENCES public.devices(%s) ON DELETE CASCADE',r.tbl,r.conname,r.cols,r.refcols);
-  END LOOP;
-END $mig$`); e != nil {
+	if e = migrateRuntimeOwnedCascades(ctx, tx, c.RuntimeRole); e != nil {
 		return fmt.Errorf("cascade migration: %w", e)
 	}
+
 	return nil
 }
 
@@ -412,10 +478,37 @@ func applyFinalDatabaseGrants(ctx context.Context, tx pgx.Tx, c Config) error {
 	if e = initializeSQLAccessIndexes(ctx, tx); e != nil {
 		return e
 	}
+	if e = initializeInventoryProjection(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeIngestRegistry(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeAuditRegistry(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeEventRegistry(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeEventFactTime(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeDLPRegistry(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeEventIdentityRetention(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeConversationReadEligibility(ctx, tx, c.RuntimeRole, c.ProjectorRole); e != nil {
+		return e
+	}
+	if e = initializeBusinessRetention(ctx, tx, role); e != nil {
+		return e
+	}
 	if e = initializeConversationPaging(ctx, tx); e != nil {
 		return e
 	}
-	if _, e = tx.Exec(ctx, `GRANT EXECUTE ON FUNCTION public.milvago_conversation_candidates(timestamptz,timestamptz),public.milvago_conversation_correlation_keys(uuid,uuid,text,text,text,text[]),public.milvago_conversation_scope_headers(uuid,uuid,text,text,text) TO `+role); e != nil {
+	if _, e = tx.Exec(ctx, `GRANT EXECUTE ON FUNCTION public.milvago_conversation_route_groups(uuid,timestamptz,timestamptz,text,boolean),public.milvago_conversation_attachment_only(uuid,uuid,text,text,text,text),public.milvago_conversation_candidates(timestamptz,timestamptz),public.milvago_conversation_correlation_keys(uuid,uuid,text,text,text,text[]),public.milvago_conversation_correlation_bulk_keys(uuid,uuid[],text[],text[],text[],text[]),public.milvago_conversation_scope_headers(uuid,uuid,text,text,text),public.milvago_conversation_chronology_ready(uuid,uuid,text,text,text),public.milvago_conversation_chronology_keys(uuid,uuid,text,text,text,text[]),public.milvago_conversation_chronology_members(uuid,uuid,text,text,text,text[]),public.milvago_conversation_chronology_bulk_keys(uuid,uuid[],text[],text[],text[],jsonb),public.milvago_conversation_chronology_bulk_members(uuid,uuid[],text[],text[],text[],jsonb),public.milvago_conversation_chronology_bulk_projection(uuid,uuid[],text[],text[],text[],jsonb) TO `+role); e != nil {
 		return e
 	}
 	if _, e = tx.Exec(ctx, `GRANT SELECT,INSERT,UPDATE,DELETE ON shadow_settings,shadow_device_overrides,collaborators,device_collaborators,shadow_events,shadow_content,shadow_saved_filters,device_association_requests TO `+role+`; GRANT USAGE ON SEQUENCE shadow_revision TO `+role+`; GRANT EXECUTE ON FUNCTION association_identity(bytea) TO `+role); e != nil {
@@ -448,26 +541,143 @@ func applyFinalDatabaseGrants(ctx context.Context, tx pgx.Tx, c Config) error {
 	if _, e = tx.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES($1) ON CONFLICT DO NOTHING`, runtimeSchemaVersion); e != nil {
 		return e
 	}
-	return nil
+	if e = initializeTemporalStorage(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeDiscoveryObservationStorage(ctx, tx, c.RuntimeRole); e != nil {
+		return e
+	}
+	if e = initializeInventoryObservationHistory(ctx, tx, c.RuntimeRole); e != nil {
+		return e
+	}
+	if e = initializeFactStorageGroup(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeHealthStorageGroup(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeLegacyStorage(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeAuditStorage(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeDLPStorage(ctx, tx, role); e != nil {
+		return e
+	}
+	if e = initializeIngestPipeline(ctx, tx, role); e != nil {
+		return e
+	}
+	return restoreInstalledProductionReadmodels(ctx, tx, c.RuntimeRole, c.ProjectorRole)
 }
 
 // OpenRuntimeDatabase validates the runtime boundary and schema without DDL or
 // migration credentials. Only the deployment migration Job may change schema.
 func OpenRuntimeDatabase(ctx context.Context, c Config) (*pgxpool.Pool, error) {
-	p, e := pgxpool.New(ctx, c.DatabaseURL)
+	if c.APIControlConnections < 0 || c.APIControlConnections > maxAPIControlConnections || (c.APIControlConnections != 0 && !c.ServesAPI()) {
+		return nil, errors.New("invalid API control connection budget")
+	}
+	if !c.validAPIExtraIngestConnections() {
+		return nil, errors.New("invalid additional API ingestion connection budget")
+	}
+	poolConfig, e := pgxpool.ParseConfig(c.DatabaseURL)
 	if e != nil {
 		return nil, e
 	}
+	connectionBudget := controlConnections
+	if !c.ServesAPI() {
+		connectionBudget = operationalConnections
+	}
+	if c.APIControlConnections != 0 {
+		// Keep URI transport settings and credentials while applying the managed
+		// API budget, including upgrades that preserve an older pool_max_conns.
+		poolConfig.MaxConns = c.APIControlConnections
+	} else {
+		poolConfig.MaxConns = min(poolConfig.MaxConns, connectionBudget)
+	}
+	if poolConfig.MinConns > poolConfig.MaxConns {
+		return nil, errors.New("database pool_min_conns exceeds the control connection budget")
+	}
+	if poolConfig.MinIdleConns > poolConfig.MaxConns {
+		return nil, errors.New("database pool_min_idle_conns exceeds the control connection budget")
+	}
+	poolConfig.ConnConfig.RuntimeParams["application_name"] = "milvago-control"
+	installDatabaseDurabilityGuard(poolConfig.ConnConfig)
+	if legacyRecoveryProcess(c) && (poolConfig.ConnConfig.ConnectTimeout <= 0 || poolConfig.ConnConfig.ConnectTimeout > 5*time.Second) {
+		poolConfig.ConnConfig.ConnectTimeout = 5 * time.Second
+	}
+	var p *pgxpool.Pool
+	if c.ProcessRole() == RoleMaintenance || c.ProcessRole() == RoleExports {
+		p, e = openRecoveryOperationalPool(ctx, c, poolConfig)
+		if e != nil {
+			return nil, e
+		}
+	} else {
+		if c.recoveryBoot != nil {
+			if c.ProcessRole() != RoleAPI || !c.recoveryBoot.valid() {
+				return nil, errRecoveryBootProof
+			}
+			attachRecoveryBootProof(poolConfig, c.RuntimeRole, *c.recoveryBoot)
+		} else if c.ServesAPI() || c.ProcessRole() == RoleMigrate {
+			if e = preflightRecoveryAuthorityAbsent(ctx, poolConfig); e != nil {
+				return nil, e
+			}
+			attachRecoveryAuthorityAbsenceGuard(poolConfig)
+		}
+		p, e = pgxpool.NewWithConfig(ctx, poolConfig)
+		if e != nil {
+			return nil, e
+		}
+		if c.recoveryBoot != nil {
+			if e = p.Ping(ctx); e != nil {
+				p.Close()
+				return nil, errRecoveryBootProof
+			}
+		}
+	}
 	var unsafe bool
-	e = p.QueryRow(ctx, `SELECT r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR pg_has_role(current_user,'milvago_lookup','MEMBER') OR has_schema_privilege(current_user,'public','CREATE') OR EXISTS(SELECT 1 FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND pg_has_role(current_user,c.relowner,'MEMBER')) FROM pg_roles r WHERE r.rolname=current_user`).Scan(&unsafe)
+	e = p.QueryRow(ctx, `SELECT r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR pg_has_role(current_user,'milvago_lookup','MEMBER') OR has_schema_privilege(current_user,'public','CREATE') OR EXISTS(SELECT 1 FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND pg_has_role(current_user,c.relowner,'MEMBER'))
+ OR EXISTS(SELECT 1 FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind IN ('r','p') AND has_table_privilege(current_user,c.oid,'TRUNCATE,TRIGGER')) FROM pg_roles r WHERE r.rolname=current_user`).Scan(&unsafe)
 	if e != nil || unsafe {
 		p.Close()
-		return nil, errors.New("runtime database role must be nonowner, non-superuser, NOBYPASSRLS and unable to create public schema objects")
+		return nil, errors.New("runtime database role must be nonowner, non-superuser, NOBYPASSRLS, unable to create public schema objects and without TRUNCATE or TRIGGER table privileges")
+	}
+	if e = requirePartitionLockBudget(ctx, p); e != nil {
+		p.Close()
+		return nil, e
 	}
 	var compatible bool
 	if e = p.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)`, runtimeSchemaVersion).Scan(&compatible); e != nil || !compatible {
 		p.Close()
 		return nil, errors.New("database schema is not initialized for this runtime; run MILVAGO_ROLE=migrate first")
+	}
+	if e = requireRuntimeHumanPrincipalNamespace(ctx, p); e != nil {
+		p.Close()
+		return nil, e
+	}
+	if e = requireEventAvailabilityReads(ctx, p); e != nil {
+		p.Close()
+		return nil, e
+	}
+	if e = p.QueryRow(ctx, `SELECT public.milvago_storage_ready()`).Scan(&compatible); e != nil || !compatible {
+		p.Close()
+		return nil, errors.New("storage backfills are incomplete; resume MILVAGO_ROLE=migrate")
+	}
+	if e = p.QueryRow(ctx, `SELECT public.milvago_temporal_storage_ready() AND public.milvago_fact_storage_ready() AND public.milvago_health_storage_ready() AND public.milvago_legacy_storage_ready() AND public.milvago_audit_storage_ready() AND public.milvago_dlp_storage_ready() AND public.discovery_observation_storage_ready()`).Scan(&compatible); e != nil || !compatible {
+		p.Close()
+		return nil, errors.New("temporal storage migration is incomplete; resume MILVAGO_ROLE=migrate")
+	}
+	if c.ServesAPI() {
+		if e = p.QueryRow(ctx, `SELECT public.ingest_pipeline_ready($1)`, runtimeSchemaVersion).Scan(&compatible); e != nil || !compatible {
+			p.Close()
+			return nil, errors.New("ingestion pipeline migration is incomplete; resume MILVAGO_ROLE=migrate")
+		}
+	}
+	if c.ProjectorRole != "" {
+		if e = p.QueryRow(ctx, `SELECT public.readmodel_projector_ready($1)`, runtimeSchemaVersion).Scan(&compatible); e != nil || !compatible {
+			p.Close()
+			return nil, errors.New("projection storage migration is incomplete; resume MILVAGO_ROLE=migrate")
+		}
 	}
 	if Edition == "community" {
 		var count int
@@ -479,17 +689,32 @@ func OpenRuntimeDatabase(ctx context.Context, c Config) (*pgxpool.Pool, error) {
 	return p, nil
 }
 
+// Only partition-free device setup may opt out. Event ingestion restores
+// custom plans before its queued fact writes. Generic plans
+// lock all temporal partitions before execution-time pruning; tenant fact work
+// must instead prune with its actual parameters, even after the fifth execution.
+type partitionFreeDeviceSetupKey struct{}
+
 func tenantTx(ctx context.Context, p *pgxpool.Pool, org string) (pgx.Tx, error) {
 	// Acquisition is explicit after credential/body work, never here: API key
 	// usage touches also call tenantTx. Only reject reopening a finished read.
 	if e := checkDiscoverySummaryAdmissionOpen(ctx); e != nil {
 		return nil, e
 	}
-	tx, e := p.Begin(ctx)
+	if plain, _ := ctx.Value(partitionFreeDeviceSetupKey{}).(bool); plain {
+		if options, ok := deviceTenantBeginOptions(org); ok {
+			return beginDatabaseTxOptions(ctx, p, options)
+		}
+	}
+	tx, e := beginDatabaseTx(ctx, p)
 	if e != nil {
 		return nil, e
 	}
-	if _, e = tx.Exec(ctx, `SELECT set_config('milvago.organization_id',$1,true)`, org); e != nil {
+	setup := `SELECT set_config('milvago.organization_id',$1,true)`
+	if plain, _ := ctx.Value(partitionFreeDeviceSetupKey{}).(bool); !plain {
+		setup += `,set_config('plan_cache_mode','force_custom_plan',true)`
+	}
+	if _, e = tx.Exec(ctx, setup, org); e != nil {
 		tx.Rollback(ctx)
 		return nil, e
 	}
@@ -587,7 +812,7 @@ func (a *App) maintenanceOnce(ctx context.Context, task string, work func(contex
 	if task != "minute" && task != "hour" {
 		return errors.New("invalid maintenance task")
 	}
-	tx, e := a.db.Begin(ctx)
+	tx, e := beginDatabaseTx(ctx, a.db)
 	if e != nil {
 		return e
 	}
@@ -620,7 +845,7 @@ func (a *App) maintainMinute(ctx context.Context) error {
 }
 
 func (a *App) maintainHour(ctx context.Context) error {
-	if _, e := a.db.Exec(ctx, `DELETE FROM sessions WHERE expires_at<now(); DELETE FROM login_attempts WHERE expires_at<now(); DELETE FROM setup_sessions WHERE expires_at<now(); DELETE FROM trusted_login_devices WHERE expires_at<now()`); e != nil {
+	if e := a.cleanupExpiredAuthentication(ctx); e != nil {
 		return e
 	}
 	a.revokeWithdrawnIdentities(ctx)
@@ -652,54 +877,28 @@ func (a *App) maintainHour(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-// purgeOrgRetention applies one organization's retention in a single
-// transaction: expired encrypted prompt contents, events past their configured
-// retention, stale enrollments, long-retired deployment keys and API keys, then
-// the audit trail itself. It runs through the runtime pool — that is what the
-// DELETE grant on audit exists for — while the append-only trigger stays the
-// only authority on what may actually leave the audit table.
+// Small maintenance tasks commit first, followed by bounded fact transactions.
+// Audit and source deletion commit together in each batch. The runtime role's
+// audit DELETE grant remains constrained by the append-only retention trigger.
 func (a *App) purgeOrgRetention(ctx context.Context, org string) error {
+	if err := a.purgeDiscoveryObservationBatches(ctx, org); err != nil {
+		return err
+	}
 	if err := a.purgeErasedEvents(ctx, org); err != nil {
 		return err
 	}
-	tx, e := tenantTx(ctx, a.db, org)
-	if e != nil {
-		return e
+	if err := a.purgeExpiredIdentityLinks(ctx, org); err != nil {
+		return err
 	}
-	e = a.maintainPrivacy(ctx, tx, org, time.Now().UTC())
-	if e == nil {
-		_, e = tx.Exec(ctx, `DELETE FROM shadow_content WHERE expires_at<now(); DELETE FROM device_collaborators WHERE expires_at<now()`)
+	if err := a.buildAggregateReportBatches(ctx, org); err != nil {
+		return err
 	}
-	if e == nil {
-		_, e = tx.Exec(ctx, `DELETE FROM shadow_events WHERE occurred_at<now()-make_interval(days => (SELECT retention_days FROM settings WHERE organization_id=$1))`, org)
+	if err := a.purgeExpiredAuxiliaryBatches(ctx, org); err != nil {
+		return err
 	}
-	if e == nil {
-		_, e = tx.Exec(ctx, `DELETE FROM enrollments WHERE expires_at<now()-interval '1 day'`)
+	if err := a.purgeExpiredFactBatches(ctx, org); err != nil {
+		return err
 	}
-	// Retired deployment keys are kept a month so the audit trail still
-	// resolves against a recently rotated one, then dropped. Installations
-	// keep the identifier as a sealing purpose, not as a reference.
-	if e == nil {
-		_, e = tx.Exec(ctx, `DELETE FROM installer_profiles WHERE revoked AND coalesce(revoked_at,created_at)<now()-interval '30 days'`)
-	}
-	// An API key that is revoked or expired can never authenticate again
-	// (filtered by the identity lookup and again under the row lock), so
-	// keeping the row is purely so the audit trail still resolves the key's
-	// name. Ninety days puts that comfortably beyond an incident review.
-	if e == nil {
-		_, e = tx.Exec(ctx, `DELETE FROM api_keys WHERE COALESCE(revoked_at,expires_at)<now()-interval '90 days'`)
-	}
-	// The audit trail keeps its own retention, deliberately longer than the
-	// event retention and deliberately not configurable: an administrator
-	// must not be able to shorten the record of their own actions. The
-	// append-only trigger enforces the same floor independently.
-	if e == nil {
-		_, e = tx.Exec(ctx, `SELECT set_config('milvago.purge_audit_before',(now()-interval '730 days')::text,true); DELETE FROM audit WHERE occurred_at<now()-interval '730 days'`)
-	}
-	if e == nil {
-		e = tx.Commit(ctx)
-	} else {
-		tx.Rollback(ctx)
-	}
-	return e
+	// Facts may have been the final reference to a subject or policy snapshot.
+	return a.purgeExpiredAuxiliaryBatches(ctx, org)
 }

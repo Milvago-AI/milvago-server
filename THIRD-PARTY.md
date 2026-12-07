@@ -20,6 +20,7 @@ Direct modules: the `require` entries in `server/go.mod` without `// indirect`.
 | github.com/prometheus/client_model | v0.6.3 | Apache-2.0 |
 | golang.org/x/crypto | v0.58.0 | BSD-3-Clause |
 | golang.org/x/oauth2 | v0.37.0 | BSD-3-Clause |
+| golang.org/x/sys | v0.49.0 | BSD-3-Clause |
 
 ## Console (`console/`)
 
@@ -67,14 +68,28 @@ by `deploy/Dockerfile` (build stages and the shipped base).
 
 | Image | Tag | License | Role |
 |---|---|---|---|
-| postgres | 18.4 | PostgreSQL License | compose service (database) |
+| postgres | 18.7 | PostgreSQL License | compose service (database) |
 | axllent/mailpit | v1.32.0 | MIT | compose service (mail) |
 | quay.io/keycloak/keycloak | 26.8.1 | Apache-2.0 | compose service (identity) |
 | caddy | 2.11.4-alpine | Apache-2.0 | private installer gateway (pinned by digest) |
 | node | 26.13.0-trixie-slim | MIT | build stage (console) |
 | rust | 1.96.1-trixie | MIT OR Apache-2.0 | build stage (DLP) |
-| golang | 1.27.3-trixie | BSD-3-Clause | build stage (server) |
+| golang | 1.27.4-trixie | BSD-3-Clause | build stage (server) |
 | gcr.io/distroless/static-debian13 | nonroot | Apache-2.0 | shipped base |
+
+The optional backup runtime built from `deploy/pgbackrest/Dockerfile` includes
+pgBackRest 2.60.0 (MIT) and the shared libraries linked from its pinned PostgreSQL
+build stage. It carries the pgBackRest, Go and x/sys licenses under `/licenses/`,
+Debian package notices under `/licenses/debian/`, and the linked package versions
+and file digests under `/usr/share/milvago/`. These notices cover the backup image;
+this source component is not yet activated by the installer.
+The image revision `pgbackrest-2.60.0-milvago.1` applies the bounded source change
+in `deploy/pgbackrest/archive-lookahead.sh`: an unavailable repository does not
+stop look-ahead delivery to healthy repositories when no WAL-drop queue limit
+is configured. Upstream acknowledgement/error handling is retained. Exact source
+digests guard the change; the script is also included under
+`/usr/share/milvago/patches/`. The native command still reports upstream 2.60.0;
+the image digest and the embedded patch identify this modified build.
 
 ## Regenerating this list
 
