@@ -18,3 +18,7 @@ func discoveryAdditionalInventoryDevices(*Session) string {
 func discoveryAdditionalInventoryKeys(bool) string {
 	return `SELECT NULL::text application_id WHERE false`
 }
+
+func discoveryAdditionalInventoryRollup(*Session) string {
+	return `SELECT NULL::text application_id,NULL::uuid device_id,0::bigint observations,NULL::timestamptz first_seen,NULL::timestamptz last_seen WHERE false`
+}

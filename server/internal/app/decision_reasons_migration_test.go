@@ -26,7 +26,7 @@ func TestDecisionReasonsValidatedAfterTheMigration(t *testing.T) {
 		t.Fatal(e)
 	}
 	t.Cleanup(admin.Close)
-	if _, e = admin.Exec(ctx, "DROP SCHEMA public CASCADE; CREATE SCHEMA public"); e != nil {
+	if _, e = admin.Exec(ctx, "DROP SCHEMA IF EXISTS milvago_storage CASCADE; DROP SCHEMA IF EXISTS milvago_legacy CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public"); e != nil {
 		t.Fatal(e)
 	}
 	block, _ := aes.NewCipher(make([]byte, 32))
@@ -41,7 +41,7 @@ func TestDecisionReasonsValidatedAfterTheMigration(t *testing.T) {
 		return ok
 	}
 	open := func() {
-		pool, e := OpenDatabase(ctx, cfg)
+		pool, e := openFixtureDatabase(ctx, cfg)
 		if e != nil {
 			t.Fatal(e)
 		}

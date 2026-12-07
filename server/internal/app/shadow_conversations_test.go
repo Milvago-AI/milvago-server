@@ -20,6 +20,7 @@ type threadEvent struct {
 
 func addThreadEvent(t *testing.T, f *observabilityFixture, subject, device string, event threadEvent) string {
 	t.Helper()
+	prepareFixtureFactDay(t, f.admin, event.at)
 	at, kind, conversation, correlation, action, text := event.at, event.kind, event.conversation, event.correlation, event.action, event.text
 	ctx := context.Background()
 	var id string
@@ -41,7 +42,7 @@ func addThreadEvent(t *testing.T, f *observabilityFixture, subject, device strin
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = f.admin.Exec(ctx, `INSERT INTO shadow_content(organization_id,device_id,event_id,encrypted,expires_at) VALUES($1,$2,$3,$4,now()+interval '7 days')`, f.org, device, id, []byte(sealed)); e != nil {
+	if _, e = f.admin.Exec(ctx, `INSERT INTO shadow_content(event_occurred_at,organization_id,device_id,event_id,encrypted,expires_at) VALUES(public.retained_event_time($1,$2,$3),$1,$2,$3,$4,now()+interval '7 days')`, f.org, device, id, []byte(sealed)); e != nil {
 		t.Fatal(e)
 	}
 	return id

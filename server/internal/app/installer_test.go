@@ -167,7 +167,7 @@ func newInstallerBootstrapFixture(t *testing.T) installerBootstrapFixture {
 		t.Fatal(e)
 	}
 	t.Cleanup(admin.Close)
-	if _, e = admin.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); e != nil {
+	if _, e = admin.Exec(ctx, `DROP SCHEMA IF EXISTS milvago_storage CASCADE; DROP SCHEMA IF EXISTS milvago_legacy CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public`); e != nil {
 		t.Fatal(e)
 	}
 	identity := identityProvider(t)
@@ -175,12 +175,12 @@ func newInstallerBootstrapFixture(t *testing.T) installerBootstrapFixture {
 	gcm, _ := cipher.NewGCM(block)
 	key := ed25519.NewKeyFromSeed(make([]byte, 32))
 	config := Config{DatabaseURL: runtimeURL, MigrationURL: migrationURL, RuntimeRole: "milvago_runtime", OrganizationName: "Installer test organization", BootstrapEmail: "installer@example.test", AppURL: "http://localhost:4020", Issuer: identity.server.URL, ClientID: "test-console", ClientSecret: "synthetic-secret", SessionCipher: gcm, ContentKeys: testContentKeys(), ContentVersion: 1, SigningKey: key, UpdatePublicKey: key.Public().(ed25519.PublicKey)}
-	db, e := OpenDatabase(ctx, config)
+	db, e := openFixtureDatabase(ctx, config)
 	if e != nil {
 		t.Fatal(e)
 	}
 	t.Cleanup(db.Close)
-	reopened, e := OpenDatabase(ctx, config)
+	reopened, e := openFixtureDatabase(ctx, config)
 	if e != nil {
 		t.Fatal("migration restart", e)
 	}

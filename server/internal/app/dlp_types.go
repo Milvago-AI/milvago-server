@@ -85,6 +85,8 @@ type DLPSettings struct {
 	InheritedFrom  string          `json:"inherited_from,omitempty"`
 	Fingerprint    string          `json:"fingerprint"`
 	Capabilities   map[string]bool `json:"capabilities"`
+
+	deviceGroup *string // Group observed when resolving a device policy.
 }
 
 func defaultDLP(domain string) DLPPolicy {

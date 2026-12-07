@@ -19,8 +19,11 @@ type quotaBoundaryTrace struct {
 	calls    int
 }
 
+type quotaBoundaryQueryKey struct{}
+
 func (q *quotaBoundaryTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	if data.SQL == "SELECT granted,valid_for_ms FROM reserve_rate_budget($4::smallint,$1::bytea,$2::integer,$3::integer)" {
+		ctx = context.WithValue(ctx, quotaBoundaryQueryKey{}, true)
 		q.mu.Lock()
 		if q.calls == 1 {
 			q.gap = time.Since(q.finished)
@@ -31,7 +34,11 @@ func (q *quotaBoundaryTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d
 	return ctx
 }
 
-func (q *quotaBoundaryTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {
+func (q *quotaBoundaryTrace) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
+	// Transaction preludes and asynchronous pool hooks are not quota calls.
+	if matched, _ := ctx.Value(quotaBoundaryQueryKey{}).(bool); !matched {
+		return
+	}
 	q.mu.Lock()
 	q.finished = time.Now()
 	q.mu.Unlock()

@@ -122,6 +122,13 @@ func (a *App) apiKeyTx(r *http.Request) (pgx.Tx, *Session, error) {
 	if e := acquireDiscoverySummaryAdmission(ctx, org); e != nil {
 		return nil, nil, e
 	}
+	return a.apiKeyRequestTx(r, org, keyID, digest)
+}
+
+// A read retried after physical maintenance must recheck the live credential,
+// privacy and audit scope without charging the external request a second time.
+func (a *App) apiKeyRequestTx(r *http.Request, org, keyID string, digest []byte) (pgx.Tx, *Session, error) {
+	ctx := r.Context()
 	tx, e := tenantTx(ctx, a.db, org)
 	if e != nil {
 		return nil, nil, e
@@ -163,7 +170,7 @@ func (a *App) apiKeyTx(r *http.Request) (pgx.Tx, *Session, error) {
 	// The identity fields existing handlers already read -- session() reports the
 	// email and display name. users carries no row-level security, which is why
 	// the cross-tenant lookup above can stay at two columns.
-	if e = tx.QueryRow(ctx, `SELECT email,display_name,subject,identity_type,realm FROM users WHERE id=$1`, s.UserID).Scan(&s.Email, &s.DisplayName, &s.Subject, &s.IdentityType, &s.Realm); e != nil {
+	if e = tx.QueryRow(ctx, `SELECT email,display_name,subject,identity_type,realm FROM users WHERE id=$1 AND NOT recovery_retired`, s.UserID).Scan(&s.Email, &s.DisplayName, &s.Subject, &s.IdentityType, &s.Realm); e != nil {
 		return fail(apiKeyUnauthorized())
 	}
 	return tx, s, nil
@@ -567,6 +574,9 @@ func (a *App) revokeAPIKey(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s 
 	id := r.PathValue("id")
 	if !uuidPattern.MatchString(id) {
 		return bad("Invalid key identity.")
+	}
+	if a.recoveryJournal != nil {
+		return a.revokeAPIKeyWithRecoveryJournal(w, r, tx, s, id)
 	}
 	// The user_id predicate is what stops one member revoking another's key;
 	// row-level security already stops it across organizations. Revocation is

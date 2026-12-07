@@ -1,0 +1,70 @@
+# Run as a separate Compose project on the journal host. No application volumes,
+# identity configuration or content decryption keys belong in this project.
+services:
+  journal:
+    image: ${RECOVERY_JOURNAL_IMAGE:?Supply the qualified Milvago image by digest}
+    user: "65532:65532"
+    read_only: true
+    init: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 2
+    stop_grace_period: 15s
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=16m"]
+    ports:
+      - "${RECOVERY_JOURNAL_BIND_ADDR:?Supply the private journal interface}:9443:9443"
+    environment:
+      MILVAGO_ROLE: recovery-journal
+      RECOVERY_JOURNAL_DATABASE_URL_FILE: /run/secrets/runtime-dsn
+      RECOVERY_JOURNAL_INSTANCE: ${RECOVERY_JOURNAL_INSTANCE:?Supply the immutable instance identifier}
+      RECOVERY_JOURNAL_SIGNING_KEY_ID: ${RECOVERY_JOURNAL_SIGNING_KEY_ID:?Supply the current signing key identifier}
+      RECOVERY_JOURNAL_PUBLIC_KEYS_FILE: /run/secrets/public-keys
+      RECOVERY_JOURNAL_SIGNING_SEED_FILE: /run/secrets/signing-seed
+      RECOVERY_JOURNAL_TLS_CERT_FILE: /run/secrets/tls-certificate
+      RECOVERY_JOURNAL_TLS_KEY_FILE: /run/secrets/tls-key
+      RECOVERY_JOURNAL_CLIENT_CA_FILE: /run/secrets/client-ca
+      RECOVERY_JOURNAL_CLIENT_SPKI_PINS: ${RECOVERY_JOURNAL_CLIENT_SPKI_PINS:?Supply authorized client SPKI hashes}
+      RECOVERY_JOURNAL_LISTEN_ADDR: ":9443"
+    secrets: [runtime-dsn, public-keys, signing-seed, tls-certificate, tls-key, client-ca]
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+
+  journal-migrate:
+    profiles: [migration]
+    image: ${RECOVERY_JOURNAL_IMAGE:?Supply the qualified Milvago image by digest}
+    user: "65532:65532"
+    read_only: true
+    init: true
+    restart: "no"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 1
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=16m"]
+    environment:
+      MILVAGO_ROLE: recovery-journal-migrate
+      RECOVERY_JOURNAL_MIGRATION_DATABASE_URL_FILE: /run/secrets/migration-dsn
+      RECOVERY_JOURNAL_RUNTIME_ROLE: milvago_journal_runtime
+      RECOVERY_JOURNAL_INSTANCE: ${RECOVERY_JOURNAL_INSTANCE:?Supply the immutable instance identifier}
+    secrets: [migration-dsn]
+
+secrets:
+  runtime-dsn:
+    file: ${RECOVERY_JOURNAL_RUNTIME_DSN_FILE:?Supply the runtime database secret file}
+  migration-dsn:
+    file: ${RECOVERY_JOURNAL_MIGRATION_DSN_FILE:?Supply the migration database secret file}
+  public-keys:
+    file: ${RECOVERY_JOURNAL_PUBLIC_KEYS_FILE:?Supply the public signing key ring file}
+  signing-seed:
+    file: ${RECOVERY_JOURNAL_SIGNING_SEED_FILE:?Supply the private signing seed file}
+  tls-certificate:
+    file: ${RECOVERY_JOURNAL_TLS_CERT_FILE:?Supply the journal TLS certificate file}
+  tls-key:
+    file: ${RECOVERY_JOURNAL_TLS_KEY_FILE:?Supply the journal TLS private key file}
+  client-ca:
+    file: ${RECOVERY_JOURNAL_CLIENT_CA_FILE:?Supply the client CA file}

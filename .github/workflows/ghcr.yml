@@ -33,15 +33,20 @@ jobs:
         if: github.ref_name == 'dev'
         env:
           GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ steps.release.outputs.package }}
+          BACKUP_PACKAGE: ${{ steps.release.outputs.backup_package }}
+          IDENTITY_PACKAGE: ${{ steps.release.outputs.identity_package }}
         run: |
-          status=$(curl --silent --show-error --output package.json --write-out '%{http_code}' \
+          for package in "$PACKAGE" "$BACKUP_PACKAGE" "$IDENTITY_PACKAGE"; do
+          status=$(curl --silent --show-error --output "$RUNNER_TEMP/package.json" --write-out '%{http_code}' \
             --header "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/orgs/$GITHUB_REPOSITORY_OWNER/packages/container/milvago-server-dev")
+            "https://api.github.com/orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$package")
           case "$status" in
-            200) test "$(node -p "JSON.parse(require('fs').readFileSync('package.json')).visibility")" = private ;;
+            200) test "$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/package.json')).visibility")" = private ;;
             404) ;; # GitHub creates new packages as private.
             *) echo "Cannot verify development package visibility (HTTP $status)" >&2; exit 1 ;;
           esac
+          done
       - name: Authenticate registry
         env:
           REGISTRY_TOKEN: ${{ github.token }}
@@ -67,6 +72,41 @@ jobs:
             --label "org.opencontainers.image.version=$VERSION" \
             -t "$IMAGE" .
           test "$(docker image inspect --format '{{.Config.User}}' "$IMAGE")" = 65532:65532
+      - name: Build or reuse immutable backup runtime
+        env:
+          BACKUP_IMAGE: ${{ steps.release.outputs.backup_image }}
+          EXISTING: ${{ steps.release.outputs.backup_existing }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          if [ -n "$EXISTING" ]; then
+            docker pull "$EXISTING"
+            test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$EXISTING")" = "$GITHUB_SHA"
+            docker tag "$EXISTING" "$BACKUP_IMAGE"
+          else
+            docker build --pull --no-cache -f deploy/pgbackrest/Dockerfile \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.milvago.release.version=$VERSION" -t "$BACKUP_IMAGE" .
+          fi
+          test "$(docker image inspect --format '{{.Config.User}}' "$BACKUP_IMAGE")" = 65532:65532
+      - name: Build or reuse immutable identity runtime
+        env:
+          IDENTITY_IMAGE: ${{ steps.release.outputs.identity_image }}
+          EXISTING: ${{ steps.release.outputs.identity_existing }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          if [ -n "$EXISTING" ]; then
+            docker pull "$EXISTING"
+            test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$EXISTING")" = "$GITHUB_SHA"
+            docker tag "$EXISTING" "$IDENTITY_IMAGE"
+          else
+            docker build --pull --no-cache -f deploy/identity-storage/Dockerfile \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.version=$VERSION" -t "$IDENTITY_IMAGE" .
+          fi
+          test "$(docker image inspect --format '{{.Config.User}}' "$IDENTITY_IMAGE")" = 65532:65532
+          test "$(docker image inspect --format '{{index .Config.Labels "io.milvago.identity.postgresql-version"}}' "$IDENTITY_IMAGE")" = 18.7-1.pgdg13+2
       - name: Install pinned vulnerability scanner
         run: |
           # The upstream installer uses a separate download service; use the immutable release asset.
@@ -78,7 +118,12 @@ jobs:
       - name: Scan image before publishing
         env:
           IMAGE: ${{ steps.release.outputs.image }}
-        run: '"$RUNNER_TEMP/trivy" image --scanners vuln --severity CRITICAL,HIGH,MEDIUM,LOW --exit-code 1 "$IMAGE"'
+          BACKUP_IMAGE: ${{ steps.release.outputs.backup_image }}
+          IDENTITY_IMAGE: ${{ steps.release.outputs.identity_image }}
+        run: |
+          for image in "$IMAGE" "$BACKUP_IMAGE" "$IDENTITY_IMAGE"; do
+            "$RUNNER_TEMP/trivy" image --scanners vuln --severity CRITICAL,HIGH,MEDIUM,LOW --exit-code 1 "$image"
+          done
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
         with:
@@ -88,6 +133,10 @@ jobs:
         env:
           IMAGE: ${{ steps.release.outputs.image }}
           EXISTING: ${{ steps.release.outputs.existing }}
+          BACKUP_IMAGE: ${{ steps.release.outputs.backup_image }}
+          BACKUP_EXISTING: ${{ steps.release.outputs.backup_existing }}
+          IDENTITY_IMAGE: ${{ steps.release.outputs.identity_image }}
+          IDENTITY_EXISTING: ${{ steps.release.outputs.identity_existing }}
           COMMUNITY_COSIGN_PRIVATE_KEY: ${{ secrets.COMMUNITY_COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COMMUNITY_COSIGN_PASSWORD }}
         run: |
@@ -101,31 +150,67 @@ jobs:
           cosign verify --key cosign.pub --insecure-ignore-tlog=true "$IMAGE@$digest"
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           printf 'Signed image: `%s@%s`\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$BACKUP_EXISTING" ]; then docker push "$BACKUP_IMAGE"; fi
+          backup_reference=$(docker image inspect --format '{{index .RepoDigests 0}}' "$BACKUP_IMAGE")
+          backup_digest=${backup_reference##*@}
+          [[ "$backup_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          cosign sign --key env://COMMUNITY_COSIGN_PRIVATE_KEY --tlog-upload=false --use-signing-config=false "$BACKUP_IMAGE@$backup_digest"
+          cosign verify --key cosign.pub --insecure-ignore-tlog=true "$BACKUP_IMAGE@$backup_digest"
+          native_digest=$(docker run --rm --network=none --read-only --user=65532:65532 \
+            --cap-drop=ALL --security-opt=no-new-privileges --memory=64m --memory-swap=64m \
+            --cpus=0.5 --pids-limit=16 --ulimit core=0:0 "$BACKUP_IMAGE@$backup_digest" binary-digest)
+          [[ "$native_digest" =~ ^[0-9a-f]{64}$ && "$native_digest" != 0000000000000000000000000000000000000000000000000000000000000000 ]]
+          printf 'backup_digest=%s\nbackup_native_digest=%s\n' "$backup_digest" "$native_digest" >> "$GITHUB_OUTPUT"
+          printf 'Signed backup image: `%s@%s`\n' "$BACKUP_IMAGE" "$backup_digest" >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$IDENTITY_EXISTING" ]; then docker push "$IDENTITY_IMAGE"; fi
+          identity_reference=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IDENTITY_IMAGE")
+          identity_digest=${identity_reference##*@}
+          [[ "$identity_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$identity_digest" != "$digest"
+          test "$identity_digest" != "$backup_digest"
+          cosign sign --key env://COMMUNITY_COSIGN_PRIVATE_KEY --tlog-upload=false --use-signing-config=false "$IDENTITY_IMAGE@$identity_digest"
+          cosign verify --key cosign.pub --insecure-ignore-tlog=true "$IDENTITY_IMAGE@$identity_digest"
+          printf 'identity_digest=%s\n' "$identity_digest" >> "$GITHUB_OUTPUT"
+          printf 'Signed identity image: `%s@%s`\n' "$IDENTITY_IMAGE" "$identity_digest" >> "$GITHUB_STEP_SUMMARY"
       - name: Enforce package visibility
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE: ${{ steps.release.outputs.package }}
+          BACKUP_PACKAGE: ${{ steps.release.outputs.backup_package }}
+          IDENTITY_PACKAGE: ${{ steps.release.outputs.identity_package }}
           PRODUCTION: ${{ steps.release.outputs.production }}
         run: |
           expected=private
           if [ "$PRODUCTION" = true ]; then expected=public; fi
-          actual=$(gh api "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$PACKAGE" --jq .visibility)
+          for package in "$PACKAGE" "$BACKUP_PACKAGE" "$IDENTITY_PACKAGE"; do
+          actual=$(gh api "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$package" --jq .visibility)
           if [ "$actual" != "$expected" ]; then
-            echo "::error::Package $PACKAGE must be $expected. Set package visibility in GitHub and rerun this workflow."
+            echo "::error::Package $package must be $expected. Set package visibility in GitHub and rerun this workflow."
             exit 1
           fi
+          done
       - name: Verify anonymous production pull
         if: steps.release.outputs.production == 'true'
         env:
           IMAGE: ${{ steps.release.outputs.image }}
           DIGEST: ${{ steps.signed.outputs.digest }}
+          BACKUP_IMAGE: ${{ steps.release.outputs.backup_image }}
+          BACKUP_DIGEST: ${{ steps.signed.outputs.backup_digest }}
+          IDENTITY_IMAGE: ${{ steps.release.outputs.identity_image }}
+          IDENTITY_DIGEST: ${{ steps.signed.outputs.identity_digest }}
         run: |
           anonymous_config=$(mktemp -d)
+          trap 'rm -rf -- "$anonymous_config"' EXIT
           docker --config "$anonymous_config" pull "$IMAGE@$DIGEST"
+          docker --config "$anonymous_config" pull "$BACKUP_IMAGE@$BACKUP_DIGEST"
+          docker --config "$anonymous_config" pull "$IDENTITY_IMAGE@$IDENTITY_DIGEST"
       - name: Create exact-version installer
         if: steps.release.outputs.production == 'true'
         env:
           IMAGE_DIGEST: ${{ steps.signed.outputs.digest }}
+          BACKUP_IMAGE_DIGEST: ${{ steps.signed.outputs.backup_digest }}
+          BACKUP_NATIVE_DIGEST: ${{ steps.signed.outputs.backup_native_digest }}
+          IDENTITY_IMAGE_DIGEST: ${{ steps.signed.outputs.identity_digest }}
         run: |
           node scripts/server-release.mjs render
           bash -n release/install-private.sh

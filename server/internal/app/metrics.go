@@ -21,7 +21,17 @@ type appMetrics struct {
 	inFlight prometheus.Gauge
 }
 
-func newAppMetrics(pool *pgxpool.Pool) *appMetrics {
+func sumPoolMetrics(pools []*pgxpool.Pool, read func(*pgxpool.Stat) float64) float64 {
+	var total float64
+	for _, pool := range pools {
+		if pool != nil {
+			total += read(pool.Stat())
+		}
+	}
+	return total
+}
+
+func newAppMetrics(pools ...*pgxpool.Pool) *appMetrics {
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
 	requests := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "milvago_http_requests_total", Help: "Number of HTTP requests handled by Milvago."}, []string{"method", "route", "status"})
@@ -30,28 +40,16 @@ func newAppMetrics(pool *pgxpool.Pool) *appMetrics {
 	registry.MustRegister(requests, duration, inFlight)
 	registry.MustRegister(
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "milvago_pg_pool_total_connections", Help: "Current PostgreSQL pool connections."}, func() float64 {
-			if pool == nil {
-				return 0
-			}
-			return float64(pool.Stat().TotalConns())
+			return sumPoolMetrics(pools, func(s *pgxpool.Stat) float64 { return float64(s.TotalConns()) })
 		}),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "milvago_pg_pool_acquired_connections", Help: "Current acquired PostgreSQL pool connections."}, func() float64 {
-			if pool == nil {
-				return 0
-			}
-			return float64(pool.Stat().AcquiredConns())
+			return sumPoolMetrics(pools, func(s *pgxpool.Stat) float64 { return float64(s.AcquiredConns()) })
 		}),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "milvago_pg_pool_idle_connections", Help: "Current idle PostgreSQL pool connections."}, func() float64 {
-			if pool == nil {
-				return 0
-			}
-			return float64(pool.Stat().IdleConns())
+			return sumPoolMetrics(pools, func(s *pgxpool.Stat) float64 { return float64(s.IdleConns()) })
 		}),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "milvago_pg_pool_max_connections", Help: "Configured maximum PostgreSQL pool connections."}, func() float64 {
-			if pool == nil {
-				return 0
-			}
-			return float64(pool.Stat().MaxConns())
+			return sumPoolMetrics(pools, func(s *pgxpool.Stat) float64 { return float64(s.MaxConns()) })
 		}),
 	)
 	for _, counter := range []struct {
@@ -65,10 +63,7 @@ func newAppMetrics(pool *pgxpool.Pool) *appMetrics {
 		{"milvago_pg_pool_canceled_acquire_total", "PostgreSQL pool acquisitions canceled by context.", func(s *pgxpool.Stat) float64 { return float64(s.CanceledAcquireCount()) }},
 	} {
 		registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{Name: counter.name, Help: counter.help}, func() float64 {
-			if pool == nil {
-				return 0
-			}
-			return counter.read(pool.Stat())
+			return sumPoolMetrics(pools, counter.read)
 		}))
 	}
 	return &appMetrics{registry: registry, requests: requests, duration: duration, inFlight: inFlight}
@@ -102,9 +97,22 @@ func (a *App) ready(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	if a.db.Ping(ctx) != nil {
+	var storageReady bool
+	if a.db.QueryRow(ctx, `SELECT public.milvago_storage_ready() AND public.milvago_temporal_storage_ready() AND public.milvago_fact_storage_ready() AND public.milvago_health_storage_ready() AND public.milvago_legacy_storage_ready() AND public.milvago_audit_storage_ready() AND public.milvago_dlp_storage_ready() AND public.discovery_observation_storage_ready()`).Scan(&storageReady) != nil || !storageReady {
 		healthReply(w, http.StatusServiceUnavailable, "unavailable")
 		return
+	}
+	if a.config.ServesAPI() {
+		if a.db.QueryRow(ctx, `SELECT public.ingest_pipeline_ready($1) AND public.device_rate_ready($1)`, runtimeSchemaVersion).Scan(&storageReady) != nil || !storageReady {
+			healthReply(w, http.StatusServiceUnavailable, "unavailable")
+			return
+		}
+	}
+	if a.config.ProjectorRole != "" {
+		if a.db.QueryRow(ctx, `SELECT public.readmodel_projector_ready($1)`, runtimeSchemaVersion).Scan(&storageReady) != nil || !storageReady {
+			healthReply(w, http.StatusServiceUnavailable, "unavailable")
+			return
+		}
 	}
 	healthReply(w, http.StatusOK, "ready")
 }

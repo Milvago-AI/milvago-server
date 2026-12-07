@@ -15,12 +15,8 @@ func (a *App) v4Policy(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *App) enrichDLPPolicy(r *http.Request, tx pgx.Tx, org, device string, config map[string]json.RawMessage, legacyRevision int64) (int64, error) {
-	settings, err := a.readDLP(r.Context(), tx, org, "endpoint", "device", device, 0)
-	if err != nil {
-		return 0, err
-	}
-	if err = dlpEngine(r.Context(), map[string]any{"op": "validate", "policy": settings.Policy}, nil); err != nil {
+func (a *App) enrichDLPPolicy(r *http.Request, tx pgx.Tx, org, device string, config map[string]json.RawMessage, caps []string, legacyRevision int64, settings DLPSettings) (int64, error) {
+	if err := a.validateDeliveredDLPPolicy(r.Context(), org, settings.Policy); err != nil {
 		return 0, err
 	}
 	var legacy ShadowConfig
@@ -28,32 +24,21 @@ func (a *App) enrichDLPPolicy(r *http.Request, tx pgx.Tx, org, device string, co
 	if json.Unmarshal(rawConfig, &legacy) != nil {
 		return 0, bad("Invalid endpoint policy.")
 	}
-	var group *string
-	if err = tx.QueryRow(r.Context(), `SELECT group_id FROM devices WHERE id=$1`, device).Scan(&group); err != nil {
-		return 0, err
-	}
+	group := settings.deviceGroup
 	if !sameDLPEnforcement(settings.Policy, migrateLegacyDLP(legacy)) {
 		required, e := requiresNativeDLPSupport(r.Context(), dlpPolicyForDevice(settings.Policy, device, group))
 		if e != nil {
 			return 0, e
 		}
 		if required {
-			var caps []string
-			if err = tx.QueryRow(r.Context(), `SELECT capabilities FROM devices WHERE id=$1`, device).Scan(&caps); err != nil {
-				return 0, err
-			}
 			if !validNativeCapability(caps) {
-				if err = closeUnqualifiedNativeDLP(config); err != nil {
+				if err := closeUnqualifiedNativeDLP(config); err != nil {
 					return 0, err
 				}
 			}
 		}
 	}
-	var deliveryCaps []string
-	if err = tx.QueryRow(r.Context(), `SELECT capabilities FROM devices WHERE id=$1`, device).Scan(&deliveryCaps); err != nil {
-		return 0, err
-	}
-	settings = dlpDeliverySettings(settings, deliveryCaps)
+	settings = dlpDeliverySettings(settings, caps)
 	config["dlp"] = dlpJSON(settings.Policy)
 	config["dlp_fingerprint"] = dlpJSON(settings.Fingerprint)
 	config["dlp_legacy_disabled"] = dlpJSON(true)
@@ -72,9 +57,36 @@ func (a *App) enrichDLPPolicy(r *http.Request, tx pgx.Tx, org, device string, co
 	}
 	digest := dlpDocumentFingerprint(canonical)
 	var revision int64
-	err = tx.QueryRow(r.Context(), `INSERT INTO dlp_device_policy_versions(organization_id,device_id,fingerprint,revision) VALUES($1,$2,$3,GREATEST(nextval('dlp_policy_revision'),$4+1)) ON CONFLICT(organization_id,device_id) DO UPDATE SET fingerprint=excluded.fingerprint,revision=CASE WHEN dlp_device_policy_versions.fingerprint=excluded.fingerprint THEN dlp_device_policy_versions.revision ELSE GREATEST(nextval('dlp_policy_revision'),dlp_device_policy_versions.revision+1,$4+1) END RETURNING revision`, org, device, digest, legacyRevision).Scan(&revision)
+	var archived bool
+	// The credential transaction holds the device row until the policy commits.
+	err = tx.QueryRow(r.Context(), `WITH unchanged AS MATERIALIZED (
+	 SELECT revision FROM public.dlp_device_policy_versions
+	 WHERE organization_id=$1 AND device_id=$2 AND fingerprint=$3
+	), saved AS (
+	 INSERT INTO public.dlp_device_policy_versions(organization_id,device_id,fingerprint,revision)
+	 SELECT $1,$2,$3,GREATEST(nextval('public.dlp_policy_revision'),$4::bigint+1)
+	 WHERE NOT EXISTS(SELECT 1 FROM unchanged)
+	 ON CONFLICT(organization_id,device_id) DO UPDATE SET fingerprint=excluded.fingerprint,
+	 revision=CASE WHEN dlp_device_policy_versions.fingerprint=excluded.fingerprint
+	 THEN dlp_device_policy_versions.revision
+	 ELSE GREATEST(nextval('public.dlp_policy_revision'),dlp_device_policy_versions.revision+1,$4::bigint+1) END
+	 RETURNING revision
+	), resolved AS (
+	 SELECT revision FROM unchanged UNION ALL SELECT revision FROM saved
+	), snapshot AS MATERIALIZED (
+	 SELECT 1 FROM public.dlp_policy_snapshots WHERE organization_id=$1 AND fingerprint=$5 AND $6::boolean
+	), delivered AS (
+	 INSERT INTO public.dlp_device_policy_history(organization_id,device_id,fingerprint,revision)
+	 SELECT $1,$2,$5,r.revision FROM resolved r CROSS JOIN snapshot ON CONFLICT DO NOTHING
+	) SELECT r.revision, EXISTS(SELECT 1 FROM snapshot) FROM resolved r`,
+		org, device, digest, legacyRevision, settings.Fingerprint, true).Scan(&revision, &archived)
 	if err != nil {
 		return 0, err
+	}
+	// The statement already recorded the history when the archive existed.
+	// Archive creation and mandatory origins retain their existing checks.
+	if archived {
+		return revision, nil
 	}
 	err = ensureDLPSnapshot(r.Context(), tx, org, settings.Policy)
 	if err != nil {
