@@ -95,9 +95,10 @@ func TestDiscoverySummaryAdmissionEndsBeforeNormalErrorOverflowAndFlushIO(t *tes
 			case <-time.After(5 * time.Second):
 				t.Fatal("summary did not reach client I/O")
 			}
-			if _, entries, _ := summaryTestRefs(&f.a.discoverySummaries, f.org); entries != 0 || f.a.db.Stat().AcquiredConns() != 0 {
-				t.Fatal("response retained transaction or admission during I/O")
+			if _, entries, _ := summaryTestRefs(&f.a.discoverySummaries, f.org); entries != 0 {
+				t.Fatal("response retained admission during I/O")
 			}
+			requireDiscoveryResponsePoolReleased(t, f)
 			probe, err := f.admin.Begin(context.Background())
 			if err != nil {
 				t.Fatal(err)
@@ -153,7 +154,8 @@ func TestDiscoverySummaryAdmissionPanicEndsTransactionBeforeCleanup(t *testing.T
 		request.AddCookie(f.owner)
 		handler(response, request)
 	}()
-	if _, entries, _ := summaryTestRefs(&f.a.discoverySummaries, f.org); !panicked || entries != 0 || f.a.db.Stat().AcquiredConns() != 0 || response.Body.Len() != 0 {
-		t.Fatal("panic retained a permit/transaction or emitted partial data")
+	if _, entries, _ := summaryTestRefs(&f.a.discoverySummaries, f.org); !panicked || entries != 0 || response.Body.Len() != 0 {
+		t.Fatal("panic retained admission or emitted partial data")
 	}
+	requireDiscoveryResponsePoolReleased(t, f)
 }

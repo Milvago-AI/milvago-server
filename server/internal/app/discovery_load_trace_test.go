@@ -171,7 +171,7 @@ func discoveryLoadQueryClass(sql string) string {
 		return "discovery_settings"
 	case strings.HasPrefix(sql, "SELECT content FROM discovery_catalogs"):
 		return "discovery_catalog"
-	case strings.HasPrefix(sql, "SELECT revision,configuration,inherit_sections FROM shadow_settings"):
+	case strings.HasPrefix(sql, "SELECT coalesce(s.revision,1),s.configuration,coalesce(s.inherit_sections,'[]'::jsonb),o.parent_id"):
 		return "shadow_settings"
 	case strings.HasPrefix(sql, "SELECT group_id,group_revision FROM devices"):
 		return "device_group"

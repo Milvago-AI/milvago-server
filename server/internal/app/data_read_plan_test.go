@@ -25,7 +25,7 @@ type dataReadTrace struct {
 }
 
 func (trace *dataReadTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if !strings.Contains(data.SQL, "shadow_events") || strings.HasPrefix(data.SQL, "EXPLAIN") {
+	if (!strings.Contains(data.SQL, "shadow_events") && !strings.Contains(data.SQL, "shadow_event_metadata")) || strings.HasPrefix(data.SQL, "EXPLAIN") {
 		return ctx
 	}
 	entry := &dataReadTraceEntry{sql: data.SQL, args: append([]any{}, data.Args...), start: time.Now()}

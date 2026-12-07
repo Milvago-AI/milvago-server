@@ -1,0 +1,68 @@
+# Overlay for the application project. Activation remains explicit until the
+# complete application mutation and restore gates have been installed.
+services:
+  recovery-state-migrate:
+    profiles: [production-recovery]
+    image: ${RECOVERY_APPLICATION_IMAGE:?Supply the qualified Milvago image by digest}
+    user: "65532:65532"
+    read_only: true
+    init: true
+    restart: "no"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 1
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=16m"]
+    depends_on:
+      database: {condition: service_healthy}
+    environment:
+      MILVAGO_ROLE: recovery-state-migrate
+      RECOVERY_STATE_MIGRATION_DATABASE_URL_FILE: /run/secrets/recovery-state-owner-dsn
+      RECOVERY_JOURNAL_INSTANCE: ${RECOVERY_JOURNAL_INSTANCE:?Supply the immutable instance identifier}
+    secrets: [recovery-state-owner-dsn]
+
+  recovery-intents:
+    profiles: [production-recovery]
+    image: ${RECOVERY_APPLICATION_IMAGE:?Supply the qualified Milvago image by digest}
+    user: "65532:65532"
+    read_only: true
+    init: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 1
+    stop_grace_period: 25s
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=16m"]
+    depends_on:
+      recovery-state-migrate: {condition: service_completed_successfully}
+    environment:
+      MILVAGO_ROLE: recovery-intents
+      RECOVERY_INTENTS_DATABASE_URL_FILE: /run/secrets/recovery-sender-dsn
+      RECOVERY_JOURNAL_INSTANCE: ${RECOVERY_JOURNAL_INSTANCE:?Supply the immutable instance identifier}
+      RECOVERY_JOURNAL_ENDPOINT: ${RECOVERY_JOURNAL_ENDPOINT:?Supply the independent HTTPS journal endpoint}
+      RECOVERY_JOURNAL_SIGNING_KEY_ID: ${RECOVERY_JOURNAL_SIGNING_KEY_ID:?Supply the current journal signing key identifier}
+      RECOVERY_JOURNAL_PUBLIC_KEYS_FILE: /run/secrets/recovery-public-keys
+      RECOVERY_JOURNAL_CLIENT_CERT_FILE: /run/secrets/recovery-client-certificate
+      RECOVERY_JOURNAL_CLIENT_KEY_FILE: /run/secrets/recovery-client-key
+      RECOVERY_JOURNAL_SERVER_CA_FILE: /run/secrets/recovery-server-ca
+    secrets: [recovery-sender-dsn, recovery-public-keys, recovery-client-certificate, recovery-client-key, recovery-server-ca]
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+
+secrets:
+  recovery-state-owner-dsn:
+    file: ${RECOVERY_STATE_OWNER_DSN_FILE:?Supply the application storage owner secret file}
+  recovery-sender-dsn:
+    file: ${RECOVERY_SENDER_DSN_FILE:?Supply the restricted sender secret file}
+  recovery-public-keys:
+    file: ${RECOVERY_JOURNAL_PUBLIC_KEYS_FILE:?Supply the public journal signing key ring}
+  recovery-client-certificate:
+    file: ${RECOVERY_JOURNAL_CLIENT_CERT_FILE:?Supply the sender client certificate}
+  recovery-client-key:
+    file: ${RECOVERY_JOURNAL_CLIENT_KEY_FILE:?Supply the sender client TLS key}
+  recovery-server-ca:
+    file: ${RECOVERY_JOURNAL_SERVER_CA_FILE:?Supply the independent journal server CA}

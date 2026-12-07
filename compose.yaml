@@ -11,22 +11,54 @@ x-hardened: &hardened
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
 
+# This job receives database credentials only through its private stdin.
+x-identity-storage: &identity-storage
+  image: ${MILVAGO_IDENTITY_IMAGE:-milvago-community-identity:build}
+  build:
+    context: .
+    dockerfile: deploy/identity-storage/Dockerfile
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: "no"
+  stdin_open: true
+  tty: false
+  cpus: 1
+  mem_limit: 256m
+  pids_limit: 64
+  ulimits:
+    core: 0
+    fsize: 1048576
+  tmpfs:
+    - /scratch:rw,nosuid,nodev,noexec,size=32m,uid=65532,gid=65532,mode=0700
+  volumes:
+    - identity-state:/state
+  logging:
+    driver: none
+  environment:
+    MILVAGO_IDENTITY_SOURCE_HOST: database
+    MILVAGO_IDENTITY_TARGET_HOST: identity-database
+    MILVAGO_IDENTITY_INSTANCE: ${MILVAGO_IDENTITY_INSTANCE:?Run node scripts/local-init.mjs}
+
 services:
   database:
-    image: postgres:18.4@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
+    image: postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b
+    command: [postgres, -c, max_connections=160, -c, max_locks_per_transaction=1024, -c, multixact_member_buffers=16MB, -c, multixact_offset_buffers=4MB, -c, shared_buffers=1GB, -c, work_mem=16MB, -c, temp_file_limit=256MB, -c, max_wal_size=1GB, -c, wal_compression=lz4, -c, shared_preload_libraries=pg_stat_statements, -c, pg_stat_statements.max=10000, -c, pg_stat_statements.track=all, -c, pg_stat_statements.track_utility=off, -c, pg_stat_statements.track_planning=off, -c, track_io_timing=on, -c, track_wal_io_timing=on, -c, fsync=on, -c, full_page_writes=on, -c, synchronous_commit=on]
     security_opt: [no-new-privileges:true]
     environment:
       POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?Run node scripts/local-init.mjs}
       RUNTIME_PASSWORD: ${DB_RUNTIME_PASSWORD}
       MIGRATION_PASSWORD: ${DB_MIGRATION_PASSWORD}
-      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD}
+      PROJECTOR_PASSWORD: ${DB_PROJECTOR_PASSWORD:?Run node scripts/local-init.mjs}
+      MILVAGO_IDENTITY_STORAGE: separate
     ports:
       - "127.0.0.1:${MILVAGO_DATABASE_PORT:-55432}:5432"
     volumes:
       - database:/var/lib/postgresql
       - ./deploy/postgres-init.sh:/docker-entrypoint-initdb.d/10-milvago.sh:ro
     healthcheck:
-      test: [CMD-SHELL, pg_isready -U postgres]
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U postgres -d milvago]
       interval: 3s
       timeout: 3s
       retries: 30
@@ -35,6 +67,29 @@ services:
     security_opt: [no-new-privileges:true]
     ports:
       - "127.0.0.1:${MILVAGO_MAIL_PORT:-4081}:8025"
+  identity-database:
+    image: postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b
+    command: [postgres, -c, max_connections=48]
+    security_opt: [no-new-privileges:true]
+    environment:
+      POSTGRES_PASSWORD: ${IDENTITY_DB_ADMIN_PASSWORD:?Run node scripts/local-init.mjs}
+      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD}
+    volumes:
+      - identity-database:/var/lib/postgresql
+      - ./deploy/identity-postgres-init.sh:/docker-entrypoint-initdb.d/10-identity.sh:ro
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U postgres -d milvago_identity]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  identity-storage:
+    <<: *identity-storage
+    command: [check]
+  identity-storage-install:
+    <<: *identity-storage
+    command: [install]
+    profiles: [identity-install]
+
   identity:
     image: quay.io/keycloak/keycloak:26.8.1@sha256:a78d6b79572168cb25886b80a8b5b8d4ed4390743e3eecb810538683e209dd6b
     command: [start, --import-realm]
@@ -42,7 +97,7 @@ services:
     environment:
       KC_HTTP_ENABLED: "true"
       KC_DB: postgres
-      KC_DB_URL: jdbc:postgresql://database:5432/milvago_identity
+      KC_DB_URL: jdbc:postgresql://identity-database:5432/milvago_identity
       KC_DB_USERNAME: milvago_identity
       KC_DB_PASSWORD: ${IDENTITY_DB_PASSWORD}
       KC_BOOTSTRAP_ADMIN_USERNAME: bootstrap-admin
@@ -58,12 +113,16 @@ services:
       - ${MILVAGO_REALM_FILE:-./.local/generated/realm.json}:/opt/keycloak/data/import/milvago.json:ro
       - ./deploy/theme/milvago:/opt/keycloak/themes/milvago:ro
     depends_on:
-      database:
+      identity-database:
         condition: service_healthy
+      identity-storage:
+        condition: service_completed_successfully
   application:
     <<: *hardened
     restart: unless-stopped
-    build:
+    stop_grace_period: 120s
+    image: ${MILVAGO_APPLICATION_IMAGE:-milvago-community-local:build}
+    build: &application-build
       context: .
       dockerfile: deploy/Dockerfile
     ports:
@@ -74,9 +133,12 @@ services:
       MILVAGO_SHADOW_METRICS: ${MILVAGO_SHADOW_METRICS:-}
       APP_URL: http://localhost:${MILVAGO_APP_PORT:-4020}
       PUBLIC_URL: ${MILVAGO_PUBLIC_URL:-}
-      DATABASE_URL: postgresql://milvago_runtime:${DB_RUNTIME_PASSWORD}@database:5432/milvago?pool_max_conns=12
+      MILVAGO_API_CONTROL_CONNECTIONS: "${MILVAGO_API_CONTROL_CONNECTIONS:-8}"
+      MILVAGO_API_EXTRA_INGEST_CONNECTIONS: "${MILVAGO_API_EXTRA_INGEST_CONNECTIONS:-0}"
+      DATABASE_URL: postgresql://milvago_runtime:${DB_RUNTIME_PASSWORD}@database:5432/milvago?pool_max_conns=4
       MIGRATION_DATABASE_URL: postgresql://milvago_migration:${DB_MIGRATION_PASSWORD}@database:5432/milvago
       DB_RUNTIME_ROLE: milvago_runtime
+      DB_PROJECTOR_ROLE: milvago_projector
       OIDC_ISSUER: http://localhost:${MILVAGO_IDENTITY_PORT:-4080}/realms/milvago
       OIDC_INTERNAL_URL: http://identity:8080
       OIDC_CLIENT_ID: milvago-console
@@ -95,6 +157,40 @@ services:
         condition: service_healthy
       identity:
         condition: service_started
+  projector:
+    <<: *hardened
+    restart: unless-stopped
+    stop_grace_period: 15s
+    image: ${MILVAGO_APPLICATION_IMAGE:-milvago-community-local:build}
+    build: *application-build
+    cpus: 1
+    mem_limit: 256m
+    pids_limit: 64
+    environment:
+      MILVAGO_ROLE: projector
+      PROJECTOR_DATABASE_URL: postgresql://milvago_projector:${DB_PROJECTOR_PASSWORD}@database:5432/milvago
+      DB_PROJECTOR_ROLE: milvago_projector
+      MILVAGO_PROJECTOR_CONNECTIONS: "${MILVAGO_PROJECTOR_CONNECTIONS:-2}"
+      EDITION: community
+    depends_on:
+      application:
+        condition: service_started
+  partitions:
+    <<: *hardened
+    restart: unless-stopped
+    image: ${MILVAGO_APPLICATION_IMAGE:-milvago-community-local:build}
+    build: *application-build
+    cpus: 0.5
+    mem_limit: 256m
+    environment:
+      MILVAGO_ROLE: partitions
+      MIGRATION_DATABASE_URL: postgresql://milvago_migration:${DB_MIGRATION_PASSWORD}@database:5432/milvago?pool_max_conns=1
+      EDITION: community
+    depends_on:
+      application:
+        condition: service_started
 volumes:
+  identity-database:
+  identity-state:
   database:
 

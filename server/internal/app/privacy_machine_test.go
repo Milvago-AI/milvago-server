@@ -50,7 +50,7 @@ func testMachineActiveGrantExpiry(t *testing.T, p *projectionFixture, detail str
 	}
 	w = p.as("owner", "GET", detail, nil)
 	requireHTTP(t, w, 200)
-	p.scan(t, "expired grant", w.Body.Bytes(), p.s.host)
+	p.scan(t, "expired grant", w.Body.Bytes(), p.s.host, p.s.file)
 	if strings.Contains(w.Body.String(), "identity_expires_at") {
 		t.Fatal("expired grant still projected")
 	}
@@ -133,7 +133,16 @@ func testMachineNamesInRoutes(t *testing.T, p *projectionFixture, paths []string
 			if !strings.Contains(w.Body.String(), p.s.host) {
 				t.Fatalf("%s %s: machine name absent", actor, path)
 			}
-			p.scan(t, actor+" "+path, w.Body.Bytes(), p.s.host)
+			legitimate := []string{p.s.host}
+			// Human console detail exposes retained filename metadata. Explicit
+			// aliases, API keys and all other routes keep the stricter projection.
+			if strings.HasPrefix(path, "/api/shadow/events/"+p.event+"?") && actor != "key" {
+				legitimate = append(legitimate, p.s.file)
+				if !strings.Contains(w.Body.String(), p.s.file) {
+					t.Fatal("retained detail filename metadata absent")
+				}
+			}
+			p.scan(t, actor+" "+path, w.Body.Bytes(), legitimate...)
 			sep := "?"
 			if strings.Contains(path, "?") {
 				sep = "&"

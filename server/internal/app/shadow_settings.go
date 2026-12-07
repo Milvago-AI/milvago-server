@@ -274,8 +274,8 @@ func validateEnrollmentShadow(c ShadowConfig) error {
 }
 
 func validateCollectionShadow(c ShadowConfig) error {
-	if c.Collection.ContentRetentionDays < 1 || c.Collection.ContentRetentionDays > 30 {
-		return bad("Content retention must be between 1 and 30 days.")
+	if c.Collection.ContentRetentionDays < 1 || c.Collection.ContentRetentionDays > maxDataRetentionDays {
+		return bad("Content retention must be between 1 and 1095 days.")
 	}
 	return nil
 }
@@ -490,8 +490,13 @@ func (a *App) readShadow(ctx context.Context, tx pgx.Tx, org string, depth int) 
 		return out, bad("Organization ancestry exceeds supported depth.")
 	}
 	var raw map[string]json.RawMessage
-	e := tx.QueryRow(ctx, `SELECT revision,configuration,inherit_sections FROM shadow_settings WHERE organization_id=$1`, org).Scan(&out.Revision, &raw, &out.InheritSections)
+	var parent *string
+	e := tx.QueryRow(ctx, `SELECT coalesce(s.revision,1),s.configuration,coalesce(s.inherit_sections,'[]'::jsonb),o.parent_id
+ FROM organizations o LEFT JOIN shadow_settings s ON s.organization_id=o.id WHERE o.id=$1`, org).Scan(&out.Revision, &raw, &out.InheritSections, &parent)
 	if e != nil && e != pgx.ErrNoRows {
+		return out, e
+	}
+	if e == pgx.ErrNoRows && Edition == "commercial" {
 		return out, e
 	}
 	if raw != nil {
@@ -500,7 +505,7 @@ func (a *App) readShadow(ctx context.Context, tx pgx.Tx, org string, depth int) 
 			return out, e
 		}
 	}
-	if e = a.readInheritedShadow(ctx, tx, org, depth, &out); e != nil {
+	if e = a.readInheritedShadow(ctx, tx, org, parent, depth, &out); e != nil {
 		return out, e
 	}
 	if depth == 0 {
@@ -511,13 +516,9 @@ func (a *App) readShadow(ctx context.Context, tx pgx.Tx, org string, depth int) 
 	return out, nil
 }
 
-func (a *App) readInheritedShadow(ctx context.Context, tx pgx.Tx, org string, depth int, out *ShadowSettings) error {
+func (a *App) readInheritedShadow(ctx context.Context, tx pgx.Tx, org string, parent *string, depth int, out *ShadowSettings) error {
 	if Edition != "commercial" {
 		return nil
-	}
-	var parent *string
-	if e := tx.QueryRow(ctx, `SELECT parent_id FROM organizations WHERE id=$1`, org).Scan(&parent); e != nil {
-		return e
 	}
 	out.Capabilities["organization_inheritance"] = parent != nil
 	if parent == nil || len(out.InheritSections) == 0 {
@@ -658,25 +659,7 @@ func (a *App) effectiveShadow(ctx context.Context, tx pgx.Tx, org, device string
 	if device == "" {
 		return a.readShadow(ctx, tx, org, 0)
 	}
-	out, groupTerm, e := a.deviceBase(ctx, tx, org, device)
-	if e != nil {
-		return out, e
-	}
-	out.Revision += groupTerm
-	var raw map[string]json.RawMessage
-	out.InheritSections = inheritedSections(nil)
-	var rev int64
-	e = tx.QueryRow(ctx, `SELECT revision,configuration FROM shadow_device_overrides WHERE organization_id=$1 AND device_id=$2`, org, device).Scan(&rev, &raw)
-	if e == pgx.ErrNoRows {
-		return out, nil
-	}
-	if e != nil {
-		return out, e
-	}
-	out.Config, e = overlayShadow(out.Config, raw)
-	out.InheritSections = inheritedSections(raw)
-	out.Revision += rev
-	return out, e
+	return a.effectiveDeviceShadow(ctx, tx, org, device)
 }
 func (a *App) shadowSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	out, e := a.readShadow(r.Context(), tx, s.OrganizationID, 0)

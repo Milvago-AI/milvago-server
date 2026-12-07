@@ -16,14 +16,28 @@ import (
 var discoveryEngineBinary []byte
 
 var sharedDiscoveryRuntime = sync.OnceValues(func() (*dlpRuntime, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	runtime := wazero.NewRuntimeWithConfig(context.Background(), wazero.NewRuntimeConfig().WithMemoryLimitPages(2048).WithCloseOnContextDone(true))
-	compiled, err := runtime.CompileModule(context.Background(), discoveryEngineBinary)
+	compiled, err := runtime.CompileModule(ctx, discoveryEngineBinary)
 	if err != nil {
 		_ = runtime.Close(context.Background())
 		return nil, errors.New("discovery engine initialization failed")
 	}
 	return &dlpRuntime{runtime: runtime, compiled: compiled, capacity: make(chan struct{}, 4)}, nil
 })
+
+// Compile before readiness, while no request owns a database connection or its
+// two-second validation budget. Instances and report validation remain isolated.
+func warmDiscoveryRuntime(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := sharedDiscoveryRuntime(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
 
 func discoveryEngine(ctx context.Context, request any, destination any) error {
 	return callDiscoveryEngine(ctx, request, destination, "discovery_call")

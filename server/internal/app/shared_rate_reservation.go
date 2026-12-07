@@ -130,7 +130,7 @@ func (a *App) loadPublicReservation(ctx context.Context, family int16, digest []
 		started := time.Now()
 		var granted int
 		var validForMS int64
-		err := a.db.QueryRow(ctx, "SELECT granted,valid_for_ms FROM reserve_rate_budget($4::smallint,$1::bytea,$2::integer,$3::integer)", digest, budget, publicQuotaReservation, family).Scan(&granted, &validForMS)
+		err := guardedDatabaseQueryRow(ctx, a.db, "SELECT granted,valid_for_ms FROM reserve_rate_budget($4::smallint,$1::bytea,$2::integer,$3::integer)", digest, budget, publicQuotaReservation, family).Scan(&granted, &validForMS)
 		if err != nil {
 			return quotaReservation{}, rateUnavailable()
 		}

@@ -456,26 +456,26 @@ func newSecurityFixture(t *testing.T) *securityFixture {
 		t.Fatal(e)
 	}
 	t.Cleanup(admin.Close)
-	if _, e = admin.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); e != nil {
+	if _, e = admin.Exec(ctx, `DROP SCHEMA IF EXISTS milvago_storage CASCADE; DROP SCHEMA IF EXISTS milvago_legacy CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public`); e != nil {
 		t.Fatal(e)
 	}
 	p := identityProvider(t)
 	block, _ := aes.NewCipher(make([]byte, 32))
 	gcm, _ := cipher.NewGCM(block)
 	c := Config{DatabaseURL: runtimeURL, MigrationURL: migrationURL, RuntimeRole: "milvago_runtime", OrganizationName: "Test organization", BootstrapEmail: "admin@example.test", AppURL: "http://localhost:4020", Issuer: p.server.URL, ClientID: "test-console", ClientSecret: "test-client-secret", AdminClientID: "test-management", AdminClientSecret: "test-secret", ProvisionerClientID: "milvago-provisioner", ProvisionerClientSecret: fakeProvisionerSecret, SessionCipher: gcm, ContentKeys: testContentKeys(), ContentVersion: 1, SigningKey: ed25519.NewKeyFromSeed(make([]byte, 32))}
-	db, e := OpenDatabase(ctx, c)
+	db, e := openFixtureDatabase(ctx, c)
 	if e != nil {
 		t.Fatal(e)
 	}
 	t.Cleanup(db.Close)
-	reopened, e := OpenDatabase(ctx, c)
+	reopened, e := openFixtureDatabase(ctx, c)
 	if e != nil {
 		t.Fatalf("idempotent migration restart failed: %v", e)
 	}
 	reopened.Close()
 	unsafeConfig := c
 	unsafeConfig.DatabaseURL = migrationURL
-	if unsafeDB, e := OpenDatabase(ctx, unsafeConfig); e == nil {
+	if unsafeDB, e := openFixtureDatabase(ctx, unsafeConfig); e == nil {
 		unsafeDB.Close()
 		t.Fatal("accepted owner as runtime role")
 	}

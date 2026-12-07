@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"slices"
@@ -73,46 +74,53 @@ func (a *App) deviceHeartbeat(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, e)
 		return
 	}
-	tx, org, device, e := a.deviceTx(r)
+	var collector []byte
+	if body.CollectorHealth != nil {
+		if !validCollectorHealth(body.CollectorHealth) {
+			a.fail(w, bad("Invalid collector health."))
+			return
+		}
+		collector, e = json.Marshal(body.CollectorHealth)
+		if e != nil {
+			a.fail(w, bad("Invalid collector health."))
+			return
+		}
+	}
+	if len(body.DetectorHealth) == 0 {
+		r = r.WithContext(context.WithValue(r.Context(), partitionFreeDeviceSetupKey{}, true))
+	}
+	var comparison *heartbeatComparison
+	if len(body.DetectorHealth) == 0 {
+		comparison = newHeartbeatComparisonWithCollector(encoded, body.Version, collector)
+	}
+	var reportedUser *string
+	if body.OSUser != nil {
+		reportedUser = &user
+	}
+	negotiate := func(capabilities []string) []string {
+		next := heartbeatCapabilities(capabilities, body.Version != nil, body.DLPEngine, body.DiscoveryEngine)
+		return next
+	}
+	if reportedUser == nil && encoded == nil && body.Version == nil && collector == nil &&
+		body.DLPEngine == nil && body.DiscoveryEngine == nil &&
+		a.groupDetectorHealth(w, r, body.DetectorHealth, negotiate) {
+		return
+	}
+	if a.groupDeviceHeartbeat(w, r, comparison, reportedUser, encoded, body.Version, collector, negotiate) {
+		return
+	}
+	tx, org, device, e := a.deviceTxWithHeartbeat(r, comparison)
 	if e != nil {
 		a.fail(w, e)
 		return
 	}
 	defer tx.Rollback(r.Context())
-	accepted, e := a.acceptDetectorHealth(r, tx, org, device, body.DetectorHealth)
+	accepted, e := a.acceptDetectorHealth(r.Context(), tx, org, device, body.DetectorHealth)
 	if e != nil {
 		a.failTransaction(w, r, tx, e)
 		return
 	}
-	if body.OSUser != nil {
-		user, e = a.sealIdentity(org, "device-user:"+device, user)
-		if e != nil {
-			a.failTransaction(w, r, tx, e)
-			return
-		}
-	}
-	// Omitted presence preserves the last report; an explicit empty list clears it.
-	var sealedUser *string
-	if body.OSUser != nil {
-		sealedUser = &user
-	}
-	var collector []byte
-	if body.CollectorHealth != nil {
-		if !validCollectorHealth(body.CollectorHealth) {
-			a.failTransaction(w, r, tx, bad("Invalid collector health."))
-			return
-		}
-		collector, _ = json.Marshal(body.CollectorHealth)
-	}
-	var capabilities []string
-	e = tx.QueryRow(r.Context(), `UPDATE devices SET os_user=coalesce($1,os_user),browsers=coalesce($2::jsonb,browsers),version=coalesce($3,version),last_seen=now(),collector_health=coalesce($5::jsonb,collector_health) WHERE id=$4 RETURNING capabilities`, sealedUser, encoded, body.Version, device, collector).Scan(&capabilities)
-	if e == nil {
-		next := heartbeatCapabilities(capabilities, body.Version != nil, body.DLPEngine, body.DiscoveryEngine)
-		if !slices.Equal(next, capabilities) {
-			raw, _ := json.Marshal(next)
-			_, e = tx.Exec(r.Context(), "UPDATE devices SET capabilities=$1 WHERE id=$2", raw, device)
-		}
-	}
+	e = a.persistDeviceHeartbeatCompared(r.Context(), tx, org, device, reportedUser, encoded, body.Version, collector, comparison, negotiate)
 	if e == nil {
 		e = tx.Commit(r.Context())
 	}
@@ -123,8 +131,7 @@ func (a *App) deviceHeartbeat(w http.ResponseWriter, r *http.Request) {
 	reply(w, 200, map[string]any{"ok": true, "accepted_health_ids": accepted})
 }
 
-// A normal heartbeat already updates last_seen. Avoid further row versions and
-// round trips when its negotiated capabilities have not changed.
+// Capability negotiation is pure; persistDeviceHeartbeat writes only changes.
 func heartbeatCapabilities(existing []string, versionReported bool, dlp, discovery *int) []string {
 	next := slices.Clone(existing)
 	set := func(name string, enabled bool) {

@@ -22,6 +22,25 @@ func TestRejectedIngestEndsTransactionBeforePermanentRejectIO(t *testing.T) {
 		events[index].Kind = "invalid-synthetic-kind"
 		expected[index] = events[index].ID
 	}
+	assertRejectedIngestResourcesReleased(t, x, events, http.StatusBadRequest, "invalid_event", expected, 0)
+}
+
+func TestEventDeliveryIntentTemporalRejectReleasesResourcesBeforeSlowClientIO(t *testing.T) {
+	x := newIngestBatchFixture(t)
+	created := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
+	v := x.events[0]
+	meta := temporalBrowserFact(created, 1)
+	v.ID = meta.ID
+	v.DeliveryIntent = meta.DeliveryIntent
+	v.DeliveryFormat = 2
+	x.call(t, []V2Event{v}, http.StatusOK)
+	collision := v
+	collision.DeliveryIntent = syntheticDeliveryIntent(created, 2)
+	assertRejectedIngestResourcesReleased(t, x, []V2Event{x.events[1], collision}, http.StatusConflict, "event_identity_conflict", []string{collision.ID}, 1)
+}
+
+func assertRejectedIngestResourcesReleased(t *testing.T, x ingestBatchFixture, events []V2Event, status int, code string, expected []string, wantRetained int) {
+	t.Helper()
 	raw, err := json.Marshal(map[string]any{"events": events})
 	if err != nil || len(raw) > 128<<10 {
 		t.Fatal("fixture must enter per-event validation within the real body limit", err)
@@ -55,9 +74,6 @@ func TestRejectedIngestEndsTransactionBeforePermanentRejectIO(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("permanent rejection did not reach client I/O")
 	}
-	if acquired := x.f.a.db.Stat().AcquiredConns(); acquired != 0 {
-		t.Fatal("rejected ingest retained a pool connection during client I/O", acquired)
-	}
 	if slots := len(x.f.a.eventSlots); slots != 0 {
 		t.Fatal("rejected ingest retained an event slot during client I/O", slots)
 	}
@@ -84,6 +100,9 @@ func TestRejectedIngestEndsTransactionBeforePermanentRejectIO(t *testing.T) {
 	if err = probe.Commit(probeCtx); err != nil {
 		t.Fatal("an exclusive privacy/policy update could not complete while response I/O was blocked", err)
 	}
+	// Prove transaction/locks and admission were released before allowing pgx's
+	// asynchronous recovery-fence cleanup to finish returning the connection.
+	requireFixturePoolAcquiredConns(t, x.f.a.db, 0)
 	select {
 	case <-done:
 		t.Fatal("the writer was not still blocked during the independent transaction")
@@ -95,16 +114,16 @@ func TestRejectedIngestEndsTransactionBeforePermanentRejectIO(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("rejection did not finish after client I/O resumed")
 	}
-	requireHTTP(t, writer.ResponseRecorder, http.StatusBadRequest)
+	requireHTTP(t, writer.ResponseRecorder, status)
 	var reply struct {
 		Error string   `json:"error"`
 		IDs   []string `json:"rejected_ids"`
 	}
-	if err = json.Unmarshal(writer.Body.Bytes(), &reply); err != nil || reply.Error != "invalid_event" || !slices.Equal(reply.IDs, expected) {
+	if err = json.Unmarshal(writer.Body.Bytes(), &reply); err != nil || reply.Error != code || !slices.Equal(reply.IDs, expected) {
 		t.Fatal("permanent reject must retain its exact validated event identities", err)
 	}
 	var retained int
-	if err = x.f.admin.QueryRow(ctx, `SELECT count(*) FROM shadow_events WHERE organization_id=$1 AND device_id=$2`, x.f.org, x.device).Scan(&retained); err != nil || retained != 0 {
+	if err = x.f.admin.QueryRow(ctx, `SELECT count(*) FROM shadow_events WHERE organization_id=$1 AND device_id=$2`, x.f.org, x.device).Scan(&retained); err != nil || retained != wantRetained {
 		t.Fatal("permanently rejected batch wrote event state", err, retained)
 	}
 }

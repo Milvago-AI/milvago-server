@@ -386,7 +386,7 @@ RETURNING prior.version IS DISTINCT FROM d.version OR prior.update_status IS DIS
 	// a change.
 	if e == nil && changed {
 		var recent int
-		if e = tx.QueryRow(r.Context(), `SELECT count(*) FROM audit WHERE organization_id=$1 AND actor=$2 AND action='update.report' AND occurred_at>now()-interval '1 hour'`, org, deviceAuditActorPrefix+device).Scan(&recent); e == nil && recent < 6 {
+		if e = tx.QueryRow(r.Context(), recentUpdateAuditCountSQL, org, deviceAuditActorPrefix+device).Scan(&recent); e == nil && recent < 6 {
 			e = audit(r.Context(), tx, org, deviceAuditActorPrefix+device, "update.report", fmt.Sprintf("%s:%s", body.Version, body.Status))
 		}
 	}

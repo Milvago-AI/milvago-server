@@ -41,7 +41,7 @@ func TestDLPNewOrganizationDefaultsPreserveSavedAndLegacyConsent(t *testing.T) {
 	initial.Policy.Journal = false
 	requireHTTP(t, f.call("PUT", "/api/dlp/settings", map[string]any{"revision": initial.Revision, "policy": initial.Policy}, f.csrf), 200)
 	saved := get()
-	pool, err := OpenDatabase(ctx, f.a.config)
+	pool, err := openFixtureDatabase(ctx, f.a.config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestDLPNewOrganizationDefaultsPreserveSavedAndLegacyConsent(t *testing.T) {
 	if _, err = f.admin.Exec(ctx, `DELETE FROM dlp_settings WHERE organization_id=$1`, f.org); err != nil {
 		t.Fatal(err)
 	}
-	pool, err = OpenDatabase(ctx, f.a.config)
+	pool, err = openFixtureDatabase(ctx, f.a.config)
 	if err != nil {
 		t.Fatal(err)
 	}

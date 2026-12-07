@@ -18,7 +18,13 @@ const (
 	RoleMaintenance = "maintenance"
 	RoleMigrate     = "migrate"
 
-	runtimeSchemaVersion = 2026110301
+	RoleSchemaMigrate       = "schema-migrate"
+	RolePartitions          = "partitions"
+	RoleProjector           = "projector"
+	RoleIdentityMaintenance = "identity-maintenance"
+	RoleHealthMaintenance   = "health-maintenance"
+
+	runtimeSchemaVersion = 2026110563
 )
 
 func (c Config) ProcessRole() string {
@@ -33,12 +39,12 @@ func (c Config) ServesAPI() bool {
 }
 
 func (c Config) RunsMigrations() bool {
-	return c.ProcessRole() == RoleAll || c.ProcessRole() == RoleMigrate
+	return c.ProcessRole() == RoleAll || c.ProcessRole() == RoleMigrate || c.ProcessRole() == RoleSchemaMigrate
 }
 
 func validateProcessRole(role string) error {
 	switch role {
-	case "", RoleAll, RoleAPI, RoleMaintenance, RoleMigrate:
+	case "", RoleAll, RoleAPI, RoleMaintenance, RoleMigrate, RoleSchemaMigrate, RolePartitions, RoleProjector, RoleIdentityMaintenance, RoleHealthMaintenance, RoleHistoricalMaintenance, RoleHistoricalWorker, RoleRecoveryJournal, RoleRecoveryJournalMigrate, RoleRecoveryIntents, RoleRecoveryStateMigrate, RoleRecoveryMembershipBind:
 		return nil
 	case RoleExports:
 		if Edition != "commercial" {
@@ -46,13 +52,17 @@ func validateProcessRole(role string) error {
 		}
 		return nil
 	default:
-		return errors.New("MILVAGO_ROLE must be all, api, exports, maintenance or migrate")
+		return errors.New("MILVAGO_ROLE must be all, api, exports, maintenance, migrate, schema-migrate, partitions, projector, identity-maintenance, health-maintenance, recovery-journal, recovery-journal-migrate, recovery-intents, recovery-state-migrate, recovery-membership-bind, historical-maintenance or historical-worker")
 	}
 }
 
 // Bootstrap performs instance initialization once per deployment Job. Runtime API
 // replicas must never initialize durable deployment credentials or mutate Keycloak.
 func Bootstrap(ctx context.Context, c Config, p *pgxpool.Pool, logger *slog.Logger) error {
+	if c.ProcessRole() == RoleSchemaMigrate {
+		return errors.New("schema-only migration cannot initialize deployment credentials or identity")
+	}
+
 	a := &App{config: c, db: p, log: logger}
 	if e := a.initBackgroundIdentity(); e != nil {
 		return e

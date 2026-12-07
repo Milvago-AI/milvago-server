@@ -18,9 +18,27 @@ import (
 )
 
 type Config struct {
+	recoveryBoot              *recoveryBootProof
+	ProjectorRole             string
+	ProductionReadmodels      bool
+	IdentityMaintenanceBatch  int
+	ProjectorConnections      int
+	APIControlConnections     int32
+	APIExtraIngestConnections int32
 	// Role selects process responsibilities independently of the database role.
 	// Empty preserves the historical combined process for hand-built configs.
 	Role                              string
+	HistoricalEvents                  bool
+	HistoricalHealth                  bool
+	HistoricalDLP                     bool
+	HistoricalDiscovery               bool
+	HistoricalInventory               bool
+	HistoricalConversations           bool
+	HistoricalJobs                    bool
+	HistoricalReservation             int64
+	historicalForbidden               map[[32]byte]struct{}
+	historicalPurposeReady            bool
+	historicalLimits                  *historicalJobLimits
 	PublisherURL, PublisherCredential string
 	PublisherPublicKey                ed25519.PublicKey
 	MetricsToken                      string
@@ -101,15 +119,88 @@ type Config struct {
 }
 
 func LoadConfig() (Config, error) {
+	productionReadmodels, err := productionReadmodelMigrationOption()
+	if err != nil {
+		return Config{}, err
+	}
+	c, err := loadConfig()
+	if err != nil {
+		return c, err
+	}
+	c.ProductionReadmodels = productionReadmodels
+	// Dedicated workers return before the ordinary API configuration path.
+	// They still must read the public, out-of-band boot proof when configured.
+	if c.recoveryBoot == nil {
+		if err = loadRecoveryBootProof(&c); err != nil {
+			return c, err
+		}
+	}
+	if c.recoveryBoot != nil && c.RuntimeRole == "" {
+		c.RuntimeRole = env("DB_RUNTIME_ROLE", "milvago_runtime")
+	}
+	if err = validateProductionReadmodelMigrationConfig(c); err != nil {
+		return Config{}, err
+	}
+	return c, nil
+}
+
+func loadConfig() (Config, error) {
+	if env("MILVAGO_ROLE", RoleAll) == RoleSchemaMigrate {
+		return loadSchemaMigrationConfig()
+	}
+
+	if env("MILVAGO_ROLE", RoleAll) == RoleHistoricalWorker {
+		return loadHistoricalWorkerConfig()
+	}
+	if env("MILVAGO_ROLE", RoleAll) == RoleHistoricalMaintenance {
+		return loadHistoricalMaintenanceConfig()
+	}
+	if env("MILVAGO_ROLE", RoleAll) == RoleRecoveryMembershipBind {
+		return loadRecoveryMembershipBindConfig()
+	}
+	if env("MILVAGO_ROLE", RoleAll) == RoleRecoveryStateMigrate {
+		return loadRecoveryJournalStateMigrationConfig()
+	}
+	if env("MILVAGO_ROLE", RoleAll) == RoleRecoveryIntents {
+		return loadRecoveryJournalSenderConfig()
+	}
+	if role := env("MILVAGO_ROLE", RoleAll); role == RoleRecoveryJournal || role == RoleRecoveryJournalMigrate {
+		return loadRecoveryJournalProcessConfig(role)
+	}
+	if env("MILVAGO_ROLE", RoleAll) == RoleHealthMaintenance {
+		return loadHealthMaintenanceConfig()
+	}
+	if env("MILVAGO_ROLE", RoleAll) == RoleIdentityMaintenance {
+		return loadIdentityMaintenanceConfig()
+	}
+	if env("MILVAGO_ROLE", RoleAll) == RoleProjector {
+		return loadProjectorConfig()
+	}
 	c := Config{DatabaseURL: os.Getenv("DATABASE_URL"), MigrationURL: os.Getenv("MIGRATION_DATABASE_URL"), RuntimeRole: env("DB_RUNTIME_ROLE", "milvago_runtime"), AppURL: strings.TrimRight(os.Getenv("APP_URL"), "/"), Issuer: strings.TrimRight(os.Getenv("OIDC_ISSUER"), "/"), InternalOIDC: strings.TrimRight(os.Getenv("OIDC_INTERNAL_URL"), "/"), ClientID: os.Getenv("OIDC_CLIENT_ID"), ClientSecret: os.Getenv("OIDC_CLIENT_SECRET"), BootstrapEmail: strings.ToLower(strings.TrimSpace(os.Getenv("BOOTSTRAP_EMAIL"))), OrganizationName: env("COMMUNITY_ORG_NAME", "Milvago"), StaticDir: env("STATIC_DIR", "../console/dist"), Listen: env("LISTEN_ADDR", ":4020")}
 	c.Role = env("MILVAGO_ROLE", RoleAll)
+	c.ProjectorRole = env("DB_PROJECTOR_ROLE", "milvago_projector")
 	if e := validateProcessRole(c.Role); e != nil {
 		return c, e
+	}
+	if c.ProcessRole() == RolePartitions {
+		if env("EDITION", Edition) != Edition {
+			return c, errors.New("EDITION does not match the compiled server composition")
+		}
+		if c.MigrationURL == "" {
+			return c, errors.New("MIGRATION_DATABASE_URL is required")
+		}
+		return Config{Role: RolePartitions, MigrationURL: c.MigrationURL}, nil
 	}
 	if e := loadPublisherConfig(&c); e != nil {
 		return c, e
 	}
 	if e := loadRuntimeConfig(&c); e != nil {
+		return c, e
+	}
+	if e := loadHistoricalServingSettings(&c); e != nil {
+		return c, e
+	}
+	if e := loadRecoveryBootProof(&c); e != nil {
 		return c, e
 	}
 	if e := loadAdminSetupConfig(&c); e != nil {
@@ -151,7 +242,28 @@ func loadPublisherConfig(c *Config) error {
 	return nil
 }
 
+func (c Config) validAPIExtraIngestConnections() bool {
+	return c.APIExtraIngestConnections >= 0 && c.APIExtraIngestConnections <= maxAPIExtraIngestConnections &&
+		(c.APIExtraIngestConnections == 0 || c.ServesAPI())
+}
+
 func loadRuntimeConfig(c *Config) error {
+	c.APIControlConnections = 0
+	if raw := os.Getenv("MILVAGO_API_CONTROL_CONNECTIONS"); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 || value > int(maxAPIControlConnections) || strconv.Itoa(value) != raw || !c.ServesAPI() {
+			return fmt.Errorf("MILVAGO_API_CONTROL_CONNECTIONS requires an API process and an integer from 1 to %d", maxAPIControlConnections)
+		}
+		c.APIControlConnections = int32(value)
+	}
+	c.APIExtraIngestConnections = 0
+	if raw := os.Getenv("MILVAGO_API_EXTRA_INGEST_CONNECTIONS"); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 0 || value > int(maxAPIExtraIngestConnections) || strconv.Itoa(value) != raw || !c.ServesAPI() {
+			return fmt.Errorf("MILVAGO_API_EXTRA_INGEST_CONNECTIONS requires an API process and an integer from 0 to %d", maxAPIExtraIngestConnections)
+		}
+		c.APIExtraIngestConnections = int32(value)
+	}
 	c.MetricsToken = os.Getenv("MILVAGO_METRICS_TOKEN")
 	c.ShadowMetrics = !slices.Contains([]string{"0", "false", "off", "no"}, strings.ToLower(strings.TrimSpace(os.Getenv("MILVAGO_SHADOW_METRICS"))))
 	c.MCPDisabled = slices.Contains([]string{"0", "false", "off", "no"}, strings.ToLower(strings.TrimSpace(os.Getenv("MILVAGO_MCP"))))
@@ -233,6 +345,9 @@ func validateOriginConfig(c *Config) error {
 	if c.Issuer != "" && (e != nil || u.Host == "" || u.User != nil || !webURL(u)) {
 		return errors.New("OIDC_ISSUER must use HTTP or HTTPS")
 	}
+	if c.ProjectorRole != "" && (!regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`).MatchString(c.ProjectorRole) || c.ProjectorRole == c.RuntimeRole) {
+		return errors.New("invalid or shared DB_PROJECTOR_ROLE")
+	}
 	if !regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`).MatchString(c.RuntimeRole) {
 		return errors.New("invalid DB_RUNTIME_ROLE")
 	}
@@ -274,7 +389,7 @@ func loadCryptographicConfig(c *Config) error {
 		}
 		c.SigningKey = ed25519.NewKeyFromSeed(seed)
 	}
-	return nil
+	return recordHistoricalPurposes(c, key)
 }
 
 func loadTrustConfig(c *Config) error {

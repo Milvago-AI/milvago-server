@@ -55,6 +55,9 @@ func (a *App) overview(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Ses
 	if p := privacyFor(r); p != nil && (p.view.Config.AggregateOnly || !hasPermission(s.Permissions, permEventsRead)) {
 		return a.aggregateReports(w, r, tx, s)
 	}
+	if e := pinConversationGlobalSourceNowait(r.Context(), tx, s.OrganizationID); e != nil {
+		return e
+	}
 	// A visit and a submitted request are two distinct facts, so the counters must
 	// not merge them: `requests` is prompts only, exactly like the cartography's
 	// flows and series, and navigations are reported under their own key. Legacy v1
@@ -62,7 +65,18 @@ func (a *App) overview(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Ses
 	// `pending_devices` is the overview's to-do badge: the fleet-wide count of machines
 	// awaiting approval, answered here rather than by a second request to the device
 	// listing whose one row the badge would only throw away.
-	return jsonQuery(w, r, tx, `WITH recent AS (SELECT id,occurred_at,provider,action,'prompt' AS kind FROM events WHERE occurred_at>=now()-interval '24 hours' UNION ALL SELECT id,occurred_at,provider,action,kind FROM shadow_events e WHERE source='browser' AND occurred_at>=now()-interval '24 hours' AND NOT `+attachmentOnly("e")+`), requests AS (SELECT * FROM recent WHERE kind='prompt'), hourly AS (SELECT date_trunc('hour',occurred_at) AS hour,count(*) AS events,count(*) FILTER(WHERE action='blocked') AS blocked FROM requests GROUP BY 1), device_counts AS (SELECT count(*) AS devices,count(*) FILTER(WHERE status='approved' AND last_seen>now()-interval '24 hours') AS active,count(*) FILTER(WHERE status='pending') AS pending FROM devices), hours AS (SELECT generate_series(date_trunc('hour',now())-interval '23 hours',date_trunc('hour',now()),interval '1 hour') AS hour) SELECT jsonb_build_object('period_hours',24,'events',(SELECT count(*) FROM requests),'navigations',(SELECT count(*) FROM recent WHERE kind='navigation'),'blocked',(SELECT count(*) FROM requests WHERE action='blocked'),'devices',(SELECT devices FROM device_counts),'active_devices',(SELECT active FROM device_counts),'pending_devices',(SELECT pending FROM device_counts),'providers',COALESCE((SELECT jsonb_agg(x ORDER BY x.events DESC,x.name) FROM (SELECT provider AS name,count(*) AS events,count(*) FILTER(WHERE action='blocked') AS blocked FROM requests GROUP BY provider) x),'[]'::jsonb),'timeline',(SELECT jsonb_agg(x ORDER BY x.hour) FROM (SELECT h.hour,coalesce(e.events,0) AS events,coalesce(e.blocked,0) AS blocked FROM hours h LEFT JOIN hourly e ON e.hour=h.hour) x))`)
+	legacy, err := legacyOverviewInstalled(r.Context(), tx)
+	if err != nil {
+		return err
+	}
+	shadow, err := shadowOverviewInstalled(r.Context(), tx)
+	if err != nil {
+		return err
+	}
+	if legacy || shadow {
+		return jsonQuery(w, r, tx, overviewQueryWithProjections(legacy, shadow), s.OrganizationID)
+	}
+	return jsonQuery(w, r, tx, overviewQuery(false))
 }
 
 type Event struct {
@@ -125,10 +139,14 @@ func (a *App) events(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessi
 	if e != nil {
 		return e
 	}
-	limit, query, provider, action := filter.Limit, filter.Query, filter.Provider, filter.Action
-	cursorTime, cursorID, cursorDevice := filter.CursorTime, filter.CursorID, filter.CursorDevice
-
-	rows, e := tx.Query(r.Context(), `SELECT e.id,e.occurred_at,e.device_id,d.hostname_ciphertext,e.provider,e.action,e.source,e.characters,e.labels FROM events e JOIN devices d ON d.id=e.device_id AND d.organization_id=e.organization_id WHERE ($1='' OR e.provider ILIKE '%'||$1||'%' OR d.hostname ILIKE '%'||$1||'%') AND ($2='' OR e.provider=$2) AND ($3='' OR e.action=$3) AND ($4::timestamptz IS NULL OR (e.occurred_at,e.id,e.device_id)<($4::timestamptz,$5::uuid,$6::uuid)) ORDER BY e.occurred_at DESC,e.id DESC,e.device_id DESC LIMIT $7`, query, provider, action, cursorTime, cursorID, cursorDevice, limit+1)
+	limit := filter.Limit
+	restorePlan, e := legacyEventsReadPlan(r.Context(), tx)
+	if e != nil {
+		return e
+	}
+	defer func() { _ = restorePlan() }()
+	query, args := legacyEventsQuery(s.OrganizationID, filter)
+	rows, e := tx.Query(r.Context(), query, args...)
 	if e != nil {
 		return e
 	}
@@ -147,6 +165,10 @@ func (a *App) events(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessi
 		items = append(items, v)
 	}
 	if e = rows.Err(); e != nil {
+		return e
+	}
+	rows.Close()
+	if e = restorePlan(); e != nil {
 		return e
 	}
 	next := ""
@@ -251,6 +273,9 @@ func (a *App) deviceStatus(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s 
 	if !uuidPattern.MatchString(id) {
 		return bad("Invalid device ID.")
 	}
+	if status == "revoked" && a.recoveryJournal != nil {
+		return a.revokeDeviceWithRecoveryJournal(w, r, tx, s, id)
+	}
 	command, e := tx.Exec(r.Context(), `UPDATE devices SET status=$1 WHERE id=$2 AND status<> 'revoked' AND status<>$1`, status, id)
 	if e != nil {
 		return e
@@ -277,7 +302,7 @@ func (a *App) members(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sess
 	// A pinned credential (key, token) sees its own organization only, as session()
 	// and organizations() already narrow it.
 	return jsonQuery(w, r, tx, `WITH visible AS MATERIALIZED (SELECT * FROM subtree_members($1,$2) WHERE NOT $5 OR organization_id=$2), page AS (SELECT * FROM visible ORDER BY organization_name,email LIMIT $3 OFFSET $4)
-SELECT jsonb_build_object('items',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',member_id,'email',email,'display_name',display_name,'role',role,'organization_id',organization_id,'organization_name',organization_name,'identity_type',identity_type,'language',language) ORDER BY organization_name,email) FROM page),'[]'::jsonb),'total',(SELECT count(*) FROM visible),'limit',$3,'offset',$4,'directory_configured',EXISTS(SELECT 1 FROM ldap_directories WHERE organization_id=$2))`, s.UserID, s.OrganizationID, limit, offset, s.pinned())
+SELECT jsonb_build_object('items',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',member_id,'email',email,'display_name',display_name,'role',role,'organization_id',organization_id,'organization_name',organization_name,'identity_type',identity_type,'language',language,'membership_generation',membership_generation) ORDER BY organization_name,email) FROM page),'[]'::jsonb),'total',(SELECT count(*) FROM visible),'limit',$3,'offset',$4,'directory_configured',EXISTS(SELECT 1 FROM ldap_directories WHERE organization_id=$2))`, s.UserID, s.OrganizationID, limit, offset, s.pinned())
 }
 func (a *App) audits(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	return jsonQuery(w, r, tx, `SELECT jsonb_build_object('items',COALESCE(jsonb_agg(x ORDER BY x.occurred_at DESC,x.id DESC),'[]'::jsonb)) FROM (SELECT id,occurred_at,actor,action,target,details FROM audit ORDER BY occurred_at DESC,id DESC LIMIT 200) x`)
@@ -287,12 +312,13 @@ func (a *App) settings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Ses
 	// edits an instance-level value, so the response must not claim it can. This
 	// route is also an MCP tool, so the claim is read by a model as well as by the
 	// console.
-	return jsonQuery(w, r, tx, `SELECT jsonb_build_object('name',o.name,'event_retention_days',s.retention_days,'public_url',(SELECT public_url FROM app_config),'public_url_confirmed',(SELECT public_url_confirmed FROM app_config),'public_url_editable',(o.parent_id IS NULL AND $2='owner' AND $3),'default_language',(SELECT default_language FROM app_config),'default_language_editable',(o.parent_id IS NULL AND $2='owner' AND $3)) FROM settings s JOIN organizations o ON o.id=s.organization_id WHERE s.organization_id=$1`, s.OrganizationID, s.Role, !s.pinned())
+	return jsonQuery(w, r, tx, `SELECT jsonb_build_object('name',o.name,'event_retention_days',s.retention_days,'audit_retention_days',s.audit_retention_days,'public_url',(SELECT public_url FROM app_config),'public_url_confirmed',(SELECT public_url_confirmed FROM app_config),'public_url_editable',(o.parent_id IS NULL AND $2='owner' AND $3),'default_language',(SELECT default_language FROM app_config),'default_language_editable',(o.parent_id IS NULL AND $2='owner' AND $3)) FROM settings s JOIN organizations o ON o.id=s.organization_id WHERE s.organization_id=$1`, s.OrganizationID, s.Role, !s.pinned())
 }
 
 type settingsUpdate struct {
 	Name            string  `json:"name"`
 	Days            int     `json:"event_retention_days"`
+	AuditDays       *int    `json:"audit_retention_days"`
 	PublicURL       string  `json:"public_url"`
 	DefaultLanguage *string `json:"default_language"`
 }
@@ -366,8 +392,11 @@ func (a *App) putSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 		return e
 	}
 	body.Name = strings.TrimSpace(body.Name)
-	if len(body.Name) < 1 || len(body.Name) > 120 || body.Days < 1 || body.Days > 365 {
-		return bad("Name must contain 1 to 120 characters and retention must be between 1 and 365 days.")
+	if len(body.Name) < 1 || len(body.Name) > 120 || body.Days < 1 || body.Days > maxDataRetentionDays {
+		return bad("Name must contain 1 to 120 characters and retention must be between 1 and 1095 days.")
+	}
+	if body.AuditDays != nil && (*body.AuditDays < 730 || *body.AuditDays > maxDataRetentionDays) {
+		return bad("Audit retention must be between 730 and 1095 days.")
 	}
 	// Renaming the organization requires organizations.manage (owner); admins with
 	// settings.manage may change retention but not the organization name.
@@ -397,24 +426,32 @@ func (a *App) putSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	// Shortening retention deletes history within the hour, prompts retained with it
 	// by cascade: the same irreversible deletion the content purge guards with a fresh
 	// second factor, so it gets the same guard here (audit of 2026-09-24).
-	var currentDays int
-	if e := tx.QueryRow(r.Context(), `SELECT retention_days FROM settings WHERE organization_id=$1 FOR UPDATE`, s.OrganizationID).Scan(&currentDays); e != nil {
+	var currentDays, currentAuditDays int
+	if e := tx.QueryRow(r.Context(), `SELECT retention_days,audit_retention_days FROM settings WHERE organization_id=$1 FOR UPDATE`, s.OrganizationID).Scan(&currentDays, &currentAuditDays); e != nil {
 		return e
 	}
-	if body.Days < currentDays {
+	if body.AuditDays == nil {
+		body.AuditDays = &currentAuditDays
+	}
+	if body.Days < currentDays || *body.AuditDays < currentAuditDays {
 		if e := a.requireFreshPerson(r, tx, s); e != nil {
 			return e
 		}
 	}
-	if _, e := tx.Exec(r.Context(), `UPDATE settings SET retention_days=$1 WHERE organization_id=$2`, body.Days, s.OrganizationID); e != nil {
+	if _, e := tx.Exec(r.Context(), `UPDATE settings SET retention_days=$1,audit_retention_days=$3 WHERE organization_id=$2`, body.Days, s.OrganizationID, *body.AuditDays); e != nil {
 		return e
 	}
 	if e := audit(r.Context(), tx, s.OrganizationID, s.UserID, "settings.update", s.OrganizationID); e != nil {
 		return e
 	}
-	if e := tx.Commit(r.Context()); e != nil {
+	if a.recoveryJournal != nil {
+		if err := a.recoveryJournal.commitRetentionFloor(r.Context(), tx, s.OrganizationID, "business"); err != nil {
+			w.Header().Set("Retry-After", "2")
+			return apiError{503, "recovery_journal_unavailable", "Retention change could not be confirmed. Refresh before retrying."}
+		}
+	} else if e := tx.Commit(r.Context()); e != nil {
 		return e
 	}
-	reply(w, 200, map[string]any{"name": body.Name, "event_retention_days": body.Days, "public_url": instance.URL, "public_url_confirmed": instance.Confirmed, "public_url_editable": instance.Editable, "default_language": instance.Language, "default_language_editable": instance.Editable})
+	reply(w, 200, map[string]any{"name": body.Name, "event_retention_days": body.Days, "audit_retention_days": *body.AuditDays, "public_url": instance.URL, "public_url_confirmed": instance.Confirmed, "public_url_editable": instance.Editable, "default_language": instance.Language, "default_language_editable": instance.Editable})
 	return nil
 }
