@@ -144,6 +144,23 @@ docker() {
   assert.ok(!result.calls.includes('docker:tag') && !result.calls.includes('docker:build'));
 });
 
+test('development publication requires three existing private packages before registry login', () => {
+  const check = step('Reject a public development package before pushing');
+  const probe = `gh() {
+    if [[ "$2" == */backup-dev ]]; then
+      [[ "$VISIBILITY" != missing ]] || return 1
+      printf '%s' "$VISIBILITY"
+    else
+      printf private
+    fi
+  }`;
+  for (const visibility of ['private', 'public', 'internal', 'missing', '']) {
+    const result = run(check, probe, { PACKAGE: 'app-dev', BACKUP_PACKAGE: 'backup-dev',
+      IDENTITY_PACKAGE: 'identity-dev', GITHUB_REPOSITORY_OWNER: 'fixture-owner', VISIBILITY: visibility });
+    assert.equal(result.status === 0, visibility === 'private');
+  }
+});
+
 test('development visibility is checked for the backup package as well as the application', () => {
   const prefix = `
 gh() {

@@ -38,14 +38,11 @@ jobs:
           IDENTITY_PACKAGE: ${{ steps.release.outputs.identity_package }}
         run: |
           for package in "$PACKAGE" "$BACKUP_PACKAGE" "$IDENTITY_PACKAGE"; do
-          status=$(curl --silent --show-error --output "$RUNNER_TEMP/package.json" --write-out '%{http_code}' \
-            --header "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$package")
-          case "$status" in
-            200) test "$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP+'/package.json')).visibility")" = private ;;
-            404) ;; # GitHub creates new packages as private.
-            *) echo "Cannot verify development package visibility (HTTP $status)" >&2; exit 1 ;;
-          esac
+            visibility=$(gh api "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$package" --jq .visibility)
+            if [ "$visibility" != private ]; then
+              echo "::error::Development package $package must be verified private before push."
+              exit 1
+            fi
           done
       - name: Authenticate registry
         env:
