@@ -52,7 +52,7 @@ jobs:
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
-      - run: rustup toolchain install 1.96.1 --profile minimal --target wasm32-unknown-unknown
+      - run: rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
       - run: sh scripts/build-dlp.sh && sh scripts/build-discovery.sh
       - name: Compile the production native PostgreSQL fixture
         env:

@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const result = spawnSync('cargo', ['+1.96.1', 'build', '--release', '--locked', '--target', 'wasm32-unknown-unknown', '--manifest-path', join(root, 'discovery-engine', 'Cargo.toml')], { stdio: 'inherit' });
+const result = spawnSync('cargo', ['+1.100.0', 'build', '--release', '--locked', '--target', 'wasm32-unknown-unknown', '--manifest-path', join(root, 'discovery-engine', 'Cargo.toml')], { stdio: 'inherit' });
 if (result.error || result.status !== 0) process.exit(result.status || 1);
 for (const directory of ['server/internal/app', 'console/public']) {
   mkdirSync(join(root, directory), { recursive: true });

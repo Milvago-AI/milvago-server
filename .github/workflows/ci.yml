@@ -109,13 +109,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '26.13.0'
+          node-version: '26.14.0'
           cache: npm
           cache-dependency-path: console/package-lock.json
       - run: npm ci --ignore-scripts
         working-directory: console
-      - run: rustup toolchain install 1.96.1 --profile minimal --target wasm32-unknown-unknown
-      - run: cargo +1.96.1 test --locked --manifest-path dlp-engine/Cargo.toml
+      - run: rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
+      - run: cargo +1.100.0 test --locked --manifest-path dlp-engine/Cargo.toml
       - run: sh scripts/build-dlp.sh
       - run: sh scripts/build-discovery.sh
       - run: npm test
@@ -133,7 +133,7 @@ jobs:
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
-      - run: rustup toolchain install 1.96.1 --profile minimal --target wasm32-unknown-unknown
+      - run: rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
       - run: sh scripts/build-dlp.sh
       - run: sh scripts/build-discovery.sh
       # No build tag: this builds and tests the Community edition.
@@ -176,7 +176,7 @@ jobs:
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
-      - run: rustup toolchain install 1.96.1 --profile minimal --target wasm32-unknown-unknown
+      - run: rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
       - run: sh scripts/build-dlp.sh && sh scripts/build-discovery.sh
       - name: Compile the production native PostgreSQL fixture
         env:

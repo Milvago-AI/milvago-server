@@ -181,7 +181,7 @@ Enterprise is available from Milvago AI, LLC — [www.milvago.ai](https://www.mi
 Before Go or console tests, build the shared DLP artifact from source:
 
 ```bash
-rustup toolchain install 1.96.1 --profile minimal --target wasm32-unknown-unknown
+rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
 sh scripts/build-dlp.sh
 ```
 
