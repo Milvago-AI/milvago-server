@@ -150,9 +150,10 @@ func (a *App) roles(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessio
 const roleMemberLimit = 50
 
 type roleMember struct {
-	ID          string `json:"id"`
-	Email       string `json:"email"`
-	DisplayName string `json:"display_name"`
+	ID                   string `json:"id"`
+	Email                string `json:"email"`
+	DisplayName          string `json:"display_name"`
+	MembershipGeneration string `json:"membership_generation"`
 }
 
 // roleHolders lists the members of the current organization that hold a role.
@@ -163,7 +164,7 @@ func roleHolders(ctx context.Context, tx pgx.Tx, name string) ([]roleMember, int
 	if e := tx.QueryRow(ctx, `SELECT count(*) FROM memberships WHERE role=$1`, name).Scan(&total); e != nil {
 		return nil, 0, e
 	}
-	rows, e := tx.Query(ctx, `SELECT u.id,u.email,u.display_name FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.role=$1 ORDER BY u.email LIMIT $2`, name, roleMemberLimit)
+	rows, e := tx.Query(ctx, `SELECT u.id,u.email,u.display_name,m.recovery_generation::text FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.role=$1 ORDER BY u.email LIMIT $2`, name, roleMemberLimit)
 	if e != nil {
 		return nil, 0, e
 	}
@@ -171,7 +172,7 @@ func roleHolders(ctx context.Context, tx pgx.Tx, name string) ([]roleMember, int
 	items := []roleMember{}
 	for rows.Next() {
 		var it roleMember
-		if e := rows.Scan(&it.ID, &it.Email, &it.DisplayName); e != nil {
+		if e := rows.Scan(&it.ID, &it.Email, &it.DisplayName, &it.MembershipGeneration); e != nil {
 			return nil, 0, e
 		}
 		items = append(items, it)

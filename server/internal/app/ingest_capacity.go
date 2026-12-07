@@ -11,8 +11,12 @@ import (
 // connections available for short authorization/quota queries and health checks,
 // within the existing pool budget. Waiting batches consume no pool connection.
 func (a *App) eventTransaction(ctx context.Context, org string) (pgx.Tx, error) {
+	pool := a.eventDatabase()
 	a.eventSlotsOnce.Do(func() {
-		limit := max(1, int(a.db.Config().MaxConns)-2)
+		limit := int(pool.Config().MaxConns)
+		if a.ingestDB == nil {
+			limit = max(1, limit-2)
+		}
 		a.eventSlots = make(chan struct{}, limit)
 	})
 	select {
@@ -20,7 +24,7 @@ func (a *App) eventTransaction(ctx context.Context, org string) (pgx.Tx, error) 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	tx, err := tenantTx(ctx, a.db, org)
+	tx, err := tenantTx(ctx, pool, org)
 	if err != nil {
 		<-a.eventSlots
 		return nil, err

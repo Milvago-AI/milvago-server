@@ -1,0 +1,131 @@
+# Merge after compose.yaml; the private installer also applies its image/origin
+# override. Keep DDL credentials in the one-shot migrator and storage worker.
+services:
+  identity:
+    environment:
+      KC_DB_POOL_INITIAL_SIZE: "1"
+      KC_DB_POOL_MIN_SIZE: "1"
+      KC_DB_POOL_MAX_SIZE: "16"
+      KC_METRICS_ENABLED: "true"
+    healthcheck:
+      test: [CMD, /bin/bash, -ec, "{ printf 'HEAD /health/ready HTTP/1.0\\r\\n\\r\\n' >&0; grep -q '^HTTP/1.[01] 200'; } 0<>/dev/tcp/127.0.0.1/9000"]
+      interval: 5s
+      timeout: 3s
+      start_period: 90s
+      retries: 24
+  application:
+    environment:
+      MILVAGO_ROLE: api
+      MILVAGO_API_CONTROL_CONNECTIONS: "${MILVAGO_API_CONTROL_CONNECTIONS:-8}"
+      MILVAGO_API_EXTRA_INGEST_CONNECTIONS: "${MILVAGO_API_EXTRA_INGEST_CONNECTIONS:-0}"
+      MIGRATION_DATABASE_URL: !reset null
+      BOOTSTRAP_EMAIL: !reset null
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  migrate:
+    image: ${MILVAGO_APPLICATION_IMAGE:-milvago-community-local:build}
+    build: &compact-build
+      context: .
+      dockerfile: deploy/Dockerfile
+    user: "65532:65532"
+    read_only: true
+    tmpfs: [/tmp:size=256m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    stop_grace_period: 15s
+    cpus: 1
+    mem_limit: 512m
+    pids_limit: 64
+    environment: !override
+      MILVAGO_ROLE: migrate
+      DATABASE_URL: postgresql://milvago_runtime:${DB_RUNTIME_PASSWORD}@database:5432/milvago?pool_max_conns=1
+      MIGRATION_DATABASE_URL: postgresql://milvago_migration:${DB_MIGRATION_PASSWORD}@database:5432/milvago?pool_max_conns=1
+      DB_RUNTIME_ROLE: milvago_runtime
+      DB_PROJECTOR_ROLE: milvago_projector
+      APP_URL: http://localhost:${MILVAGO_APP_PORT:-4020}
+      OIDC_ISSUER: http://localhost:${MILVAGO_IDENTITY_PORT:-4080}/realms/milvago
+      OIDC_INTERNAL_URL: http://identity:8080
+      OIDC_ADMIN_CLIENT_ID: milvago-management
+      OIDC_ADMIN_CLIENT_SECRET: ${OIDC_ADMIN_CLIENT_SECRET}
+      CONTENT_KEYS: ${CONTENT_KEYS}
+      BOOTSTRAP_EMAIL: ${MILVAGO_BOOTSTRAP_EMAIL:-}
+      COMMUNITY_ORG_NAME: ${MILVAGO_ORG_NAME:-Milvago}
+      EDITION: community
+    depends_on:
+      database:
+        condition: service_healthy
+      identity:
+        condition: service_healthy
+  maintenance:
+    image: ${MILVAGO_APPLICATION_IMAGE:-milvago-community-local:build}
+    build: *compact-build
+    user: "65532:65532"
+    read_only: true
+    tmpfs: [/tmp:size=256m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 120s
+    cpus: 1
+    mem_limit: 512m
+    pids_limit: 64
+    environment: !override
+      MILVAGO_ROLE: maintenance
+      DATABASE_URL: postgresql://milvago_runtime:${DB_RUNTIME_PASSWORD}@database:5432/milvago?pool_max_conns=4
+      DB_RUNTIME_ROLE: milvago_runtime
+      OIDC_ISSUER: http://localhost:${MILVAGO_IDENTITY_PORT:-4080}/realms/milvago
+      OIDC_INTERNAL_URL: http://identity:8080
+      OIDC_ADMIN_CLIENT_ID: milvago-management
+      OIDC_ADMIN_CLIENT_SECRET: ${OIDC_ADMIN_CLIENT_SECRET}
+      CONTENT_KEYS: ${CONTENT_KEYS}
+      MILVAGO_METRICS_TOKEN: ${MILVAGO_METRICS_TOKEN:-}
+      EDITION: community
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  projector:
+    image: ${MILVAGO_APPLICATION_IMAGE:-milvago-community-local:build}
+    build: *compact-build
+    user: "65532:65532"
+    read_only: true
+    tmpfs: [/tmp:size=256m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    cpus: 1
+    mem_limit: 256m
+    pids_limit: 64
+    ports: !override []
+    environment: !override
+      MILVAGO_ROLE: projector
+      PROJECTOR_DATABASE_URL: postgresql://milvago_projector:${DB_PROJECTOR_PASSWORD}@database:5432/milvago
+      DB_PROJECTOR_ROLE: milvago_projector
+      MILVAGO_PROJECTOR_CONNECTIONS: "${MILVAGO_PROJECTOR_CONNECTIONS:-2}"
+      EDITION: community
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  partitions:
+    image: ${MILVAGO_APPLICATION_IMAGE:-milvago-community-local:build}
+    build: *compact-build
+    user: "65532:65532"
+    read_only: true
+    tmpfs: [/tmp:size=256m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 64
+    ports: !override []
+    environment: !override
+      MILVAGO_ROLE: partitions
+      MIGRATION_DATABASE_URL: postgresql://milvago_migration:${DB_MIGRATION_PASSWORD}@database:5432/milvago?pool_max_conns=1
+      EDITION: community
+    depends_on:
+      migrate:
+        condition: service_completed_successfully

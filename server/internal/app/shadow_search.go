@@ -55,7 +55,8 @@ func auditRegexSearchFilters(r *http.Request, tx pgx.Tx, view string, count int)
 }
 
 func shadowRegexDLP(f *shadowFilter, q url.Values, patterns map[string]bool) error {
-	terms := []string{}
+	criteria := map[string]string{}
+	patternFields := []string{}
 	for _, key := range []string{"dlp_rule", "dlp_mode", "dlp_consequence", "dlp_outcome"} {
 		value := q.Get(key)
 		if value == "" {
@@ -65,12 +66,11 @@ func shadowRegexDLP(f *shadowFilter, q url.Values, patterns map[string]bool) err
 			return bad("Invalid DLP filter.")
 		}
 		field := map[string]string{"dlp_rule": "rule_id", "dlp_mode": "mode", "dlp_consequence": "consequence", "dlp_outcome": "outcome"}[key]
-		op := "="
 		if patterns[key] {
 			if err := validateShadowRegex(value); err != nil {
 				return err
 			}
-			op = "~*"
+			patternFields = append(patternFields, field)
 		} else {
 			allowed := map[string][]string{
 				"dlp_mode":        {"active", "simulation"},
@@ -81,13 +81,16 @@ func shadowRegexDLP(f *shadowFilter, q url.Values, patterns map[string]bool) err
 				return bad("Invalid DLP filter.")
 			}
 		}
-		f.Args = append(f.Args, value)
-		terms = append(terms, fmt.Sprintf("decision->>'%s' %s $%d", field, op, len(f.Args)))
+		criteria[field] = value
 		f.Criteria[key] = value
 	}
 	// All categories must match the same decision, including when literal and
 	// regex criteria are mixed. Patterns and values never become SQL.
-	f.Where += ` AND EXISTS(SELECT 1 FROM dlp_decisions dd CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(dd.decisions)='array' THEN dd.decisions ELSE '[]'::jsonb END) decision WHERE dd.organization_id=e.organization_id AND dd.device_id=e.device_id AND dd.event_id=e.id AND dd.expires_at>now() AND ` + strings.Join(terms, " AND ") + ")"
+	if len(criteria) == 0 {
+		return nil
+	}
+	f.Args = append(f.Args, dlpJSON(criteria), patternFields)
+	f.Where += fmt.Sprintf(` AND public.retained_dlp_matches(e.organization_id,e.device_id,e.id,$%d::jsonb,$%d::text[],false)`, len(f.Args)-1, len(f.Args))
 	return nil
 }
 
@@ -103,11 +106,14 @@ func shadowGlobalRegexWhere(patternArg, namesArg int) string {
 	}
 	terms = append(terms, fmt.Sprintf("e.device_id = ANY($%d::uuid[])", namesArg))
 	terms = append(terms, fmt.Sprintf("EXISTS(SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(e.labels)='array' THEN e.labels ELSE '[]'::jsonb END) label WHERE label ~* $%d)", patternArg))
-	terms = append(terms, fmt.Sprintf(`EXISTS(SELECT 1 FROM dlp_decisions dd CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(dd.decisions)='array' THEN dd.decisions ELSE '[]'::jsonb END) decision WHERE dd.organization_id=e.organization_id AND dd.device_id=e.device_id AND dd.event_id=e.id AND dd.expires_at>now() AND (decision->>'rule_id' ~* $%d OR decision->>'mode' ~* $%d OR decision->>'consequence' ~* $%d OR decision->>'outcome' ~* $%d))`, patternArg, patternArg, patternArg, patternArg))
+	terms = append(terms, fmt.Sprintf(`public.retained_dlp_matches(e.organization_id,e.device_id,e.id,jsonb_build_object('rule_id',$%d::text,'mode',$%d::text,'consequence',$%d::text,'outcome',$%d::text),ARRAY['rule_id','mode','consequence','outcome']::text[],true)`, patternArg, patternArg, patternArg, patternArg))
 	return " AND (" + strings.Join(terms, " OR ") + ")"
 }
 
 func (a *App) requestShadowFilter(r *http.Request, tx pgx.Tx, s *Session) (shadowFilter, error) {
+	if err := requireInteractivePeriod(r.URL.Query()); err != nil {
+		return shadowFilter{}, err
+	}
 	f, err := parseShadowFilter(r.URL.Query())
 	if err != nil || (f.DeviceNameArg == 0 && f.QueryNameArg == 0) {
 		return f, err
@@ -116,29 +122,54 @@ func (a *App) requestShadowFilter(r *http.Request, tx pgx.Tx, s *Session) (shado
 		return f, err
 	}
 	q := r.URL.Query()
+	globalPattern := ""
+	if f.QueryNameArg > 0 {
+		globalPattern = q.Get("query")
+	}
+	deviceIDs, globalIDs, err := a.resolveShadowDeviceNames(r, tx, s, q["device_name"], slices.Contains(q["regex"], "device_name"), globalPattern)
+	if err != nil {
+		return f, err
+	}
+	if f.DeviceNameArg > 0 {
+		f.Args[f.DeviceNameArg-1] = deviceIDs
+	}
+	if f.QueryNameArg > 0 {
+		f.Args[f.QueryNameArg-1] = globalIDs
+	}
+	return f, nil
+}
+
+func (a *App) resolveShadowDeviceNames(r *http.Request, tx pgx.Tx, s *Session, names []string, regex bool, globalPattern string) ([]string, []string, error) {
+	if r == nil || tx == nil || s == nil {
+		return nil, nil, errors.New(msgPrivacyContextMissing)
+	}
+	if err := requireIndividual(r); err != nil {
+		return nil, nil, err
+	}
 	devicePatterns := []*regexp.Regexp{}
-	for _, pattern := range q["device_name"] {
-		if !slices.Contains(q["regex"], "device_name") {
+	for _, pattern := range names {
+		if !regex {
 			pattern = "^" + regexp.QuoteMeta(pattern) + "$"
 		}
 		compiled, err := regexp.Compile("(?i)" + pattern)
 		if err != nil {
-			return f, invalidShadowRegex()
+			return nil, nil, invalidShadowRegex()
 		}
 		devicePatterns = append(devicePatterns, compiled)
 	}
 	var global *regexp.Regexp
-	if f.QueryNameArg > 0 {
-		global, err = regexp.Compile("(?i)" + q.Get("query"))
+	var err error
+	if globalPattern != "" {
+		global, err = regexp.Compile("(?i)" + globalPattern)
 		if err != nil {
-			return f, invalidShadowRegex()
+			return nil, nil, invalidShadowRegex()
 		}
 	}
 	// Device names are encrypted at rest. Resolve the bounded tenant fleet once,
 	// then keep the event query on device UUIDs; never decrypt every event.
-	rows, err := tx.Query(r.Context(), "SELECT id::text,coalesce(hostname_ciphertext,'') FROM devices WHERE organization_id=$1 ORDER BY id LIMIT 10001", s.OrganizationID)
+	rows, err := tx.Query(r.Context(), `SELECT id::text,coalesce(octet_length(hostname_ciphertext),0)<=16384,CASE WHEN coalesce(octet_length(hostname_ciphertext),0)<=16384 THEN coalesce(hostname_ciphertext,'') ELSE '' END FROM devices WHERE organization_id=$1 ORDER BY id LIMIT 10001`, s.OrganizationID)
 	if err != nil {
-		return f, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	deviceIDs, globalIDs := []string{}, []string{}
@@ -146,18 +177,22 @@ func (a *App) requestShadowFilter(r *http.Request, tx pgx.Tx, s *Session) (shado
 	for rows.Next() {
 		count++
 		if count > 10000 {
-			return f, apiError{413, "read_too_large", "Narrow the search scope."}
+			return nil, nil, apiError{413, "read_too_large", "Narrow the search scope."}
 		}
 		if err := r.Context().Err(); err != nil {
-			return f, err
+			return nil, nil, err
 		}
+		var bounded bool
 		var id, cipher string
-		if err := rows.Scan(&id, &cipher); err != nil {
-			return f, err
+		if err := rows.Scan(&id, &bounded, &cipher); err != nil {
+			return nil, nil, err
+		}
+		if !bounded && hasPermission(s.Permissions, permDevicesRead) && r.URL.Query().Get("identity") != "aliases" {
+			return nil, nil, errors.New("device name ciphertext exceeds its storage limit")
 		}
 		name, err := a.machineName(r, s.OrganizationID, id, cipher)
 		if err != nil {
-			return f, err
+			return nil, nil, err
 		}
 		if name == "" {
 			continue
@@ -173,13 +208,7 @@ func (a *App) requestShadowFilter(r *http.Request, tx pgx.Tx, s *Session) (shado
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return f, err
+		return nil, nil, err
 	}
-	if f.DeviceNameArg > 0 {
-		f.Args[f.DeviceNameArg-1] = deviceIDs
-	}
-	if f.QueryNameArg > 0 {
-		f.Args[f.QueryNameArg-1] = globalIDs
-	}
-	return f, nil
+	return deviceIDs, globalIDs, nil
 }

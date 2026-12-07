@@ -77,6 +77,7 @@ func reportFlag(t *testing.T, body []byte, name string) bool {
 }
 func addPrivacyEvent(t *testing.T, f *observabilityFixture, subject, device string, at time.Time, provider string) string {
 	t.Helper()
+	prepareFixtureFactDay(t, f.admin, at)
 	var id string
 	e := f.admin.QueryRow(context.Background(), "INSERT INTO shadow_events(organization_id,device_id,id,occurred_at,kind,provider,tool,source,action,policy_revision,characters,sensitivity,collaborator_id) VALUES($1,$2,gen_random_uuid(),$3,'prompt',$4,'chrome','browser','observed',1,42,'unknown',$5) RETURNING id", f.org, device, at, provider, subject).Scan(&id)
 	if e != nil {
@@ -286,9 +287,9 @@ func verifyPrivacyFixedWeek(t *testing.T, f *observabilityFixture, subject, devi
 	if e = tx.Commit(ctx); e != nil {
 		t.Fatal(e)
 	}
-	var n int
-	if e = f.admin.QueryRow(ctx, "SELECT count(*) FROM shadow_events").Scan(&n); e != nil || n != 0 {
-		t.Fatal("event links survived expiry", e, n)
+	var n, linked int
+	if e = f.admin.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE collaborator_id IS NOT NULL OR "user"<>'' OR user_key<>'') FROM shadow_events`).Scan(&n, &linked); e != nil || n != 6 || linked != 0 {
+		t.Fatal("identity expiry must preserve six metadata rows without links", e, n, linked)
 	}
 	if !bytes.Equal(before, f.call("GET", path, nil, "").Body.Bytes()) {
 		t.Fatal("historical report changed after purge")
@@ -467,9 +468,8 @@ func testPrivacyBreakdownAvailability(t *testing.T) {
 }
 
 func testPrivacyDefaults(t *testing.T) {
-	// Decision of 2026-09-11: both defaults are 90 days, because detailed events
-	// live at most min(retention, identity link) days; a 90-day link over a 30-day
-	// retention would have been nominal.
+	// Both defaults remain 90 days. Raising the configurable ceiling does not
+	// change existing defaults; event and identity retention are independent.
 	f, _, _ := privacyFixture(t)
 	if p := readPrivacyTest(t, f); p.Config.IdentityDays != 90 {
 		t.Fatal("identity link default", p.Config.IdentityDays)

@@ -416,7 +416,7 @@ func newInstallerServerFixture(t *testing.T, ctx context.Context, profile instal
 		t.Fatal(err)
 	}
 	t.Cleanup(admin.Close)
-	if _, err = admin.Exec(ctx, "DROP SCHEMA public CASCADE; CREATE SCHEMA public"); err != nil {
+	if _, err = admin.Exec(ctx, "DROP SCHEMA IF EXISTS milvago_storage CASCADE; DROP SCHEMA IF EXISTS milvago_legacy CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public"); err != nil {
 		t.Fatal(err)
 	}
 	identity := identityProvider(t)
@@ -430,7 +430,7 @@ func newInstallerServerFixture(t *testing.T, ctx context.Context, profile instal
 		OrganizationName: "Installer verification synthetic organization", BootstrapEmail: "installer@example.test",
 		AppURL: origin.String(), Issuer: identity.server.URL, ClientID: "test-console", ClientSecret: "synthetic-secret",
 		SessionCipher: gcm, ContentKeys: testContentKeys(), ContentVersion: 1, SigningKey: key, UpdatePublicKey: key.Public().(ed25519.PublicKey)}
-	db, err := OpenDatabase(ctx, config)
+	db, err := openFixtureDatabase(ctx, config)
 	if err != nil {
 		t.Fatal(err)
 	}

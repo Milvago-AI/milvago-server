@@ -45,6 +45,7 @@ BEGIN
    -- committed between our first lookup and the full-window observation.
    SELECT hits INTO spent FROM public.rate_counters
     WHERE family=p_family AND window_start=minute AND key_hash=p_key FOR UPDATE;
+   IF NOT FOUND THEN granted:=0; END IF;
   ELSE
    INSERT INTO public.rate_counters(family,window_start,key_hash,hits) VALUES(p_family,minute,p_key,granted)
     ON CONFLICT DO NOTHING RETURNING hits INTO spent;
@@ -55,9 +56,10 @@ BEGIN
      WHERE family=p_family AND window_start=minute AND (keys<16384 OR p_family=3)
      RETURNING keys INTO cardinality;
     IF NOT FOUND THEN
-     -- Another new key took the last slot. Preserve admitted/not-counted
-     -- saturation behavior; this transaction owns this uncommitted row only.
+     -- Another new key took the last slot. Never issue uncharged permits;
+     -- this transaction owns this uncommitted row only.
      DELETE FROM public.rate_counters WHERE family=p_family AND window_start=minute AND key_hash=p_key;
+     granted:=0;
     END IF;
     spent:=NULL;
    ELSE

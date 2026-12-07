@@ -13,8 +13,22 @@ import (
 )
 
 func TestDiscoveryIngestionPagesConsentAndVMEvidence(t *testing.T) {
+	discoveryIngestionPagesConsentAndVMEvidence(t, false)
+}
+
+func TestHistoricalDiscoveryActivationPreservesRealGoReportIngestion(t *testing.T) {
+	discoveryIngestionPagesConsentAndVMEvidence(t, true)
+}
+
+func discoveryIngestionPagesConsentAndVMEvidence(t *testing.T, history bool) {
+	t.Helper()
 	f := newObservabilityFixture(t)
 	ctx := context.Background()
+	if history {
+		if err := initializeHistoricalDiscoveryAdmission(ctx, f.admin, f.a.config.RuntimeRole); err != nil {
+			t.Fatal(err)
+		}
+	}
 	credential := randomToken()
 	var device string
 	if err := f.admin.QueryRow(ctx, `INSERT INTO devices(organization_id,credential_hash,hostname,platform,version,status,kind,capabilities) VALUES($1,$2,'Discovery fixture','test','0.7.0','approved','browser','["discovery-v1"]') RETURNING id`, f.org, hash(credential)).Scan(&device); err != nil {
@@ -89,9 +103,16 @@ func TestDiscoveryIngestionPagesConsentAndVMEvidence(t *testing.T) {
 	if !strings.Contains(environment.Body.String(), "Synthetic guest") {
 		t.Fatal("environment display metadata was not retained")
 	}
-	history := f.call("GET", "/api/discovery/events", nil, "")
-	requireHTTP(t, history, 200)
-	if strings.Contains(history.Body.String(), "hostname") || strings.Contains(history.Body.String(), "CommandLine") || strings.Contains(history.Body.String(), "http_body") {
+	if history {
+		var total, stamped int
+		if err := f.admin.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE admitted_xid>'3'::xid8)
+ FROM public.discovery_events WHERE organization_id=$1 AND device_id=$2`, f.org, device).Scan(&total, &stamped); err != nil || total != 2 || stamped != total {
+			t.Fatal("real report ingress lost idempotency or top-level XID", total, stamped, err)
+		}
+	}
+	historyView := f.call("GET", "/api/discovery/events", nil, "")
+	requireHTTP(t, historyView, 200)
+	if strings.Contains(historyView.Body.String(), "hostname") || strings.Contains(historyView.Body.String(), "CommandLine") || strings.Contains(historyView.Body.String(), "http_body") {
 		t.Fatal("raw collection content escaped into the activity view")
 	}
 	base["complete"] = false

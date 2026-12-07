@@ -869,12 +869,16 @@ func (f *identityScenarioFixture) testKeptActionOutcome(t *testing.T) {
 	w := f.finishLogin(cookie, state, "&kc_action=CONFIGURE_TOTP&kc_action_status=success")
 	var kept *http.Cookie
 	for _, c := range w.Result().Cookies() {
-		if c.Name == cookieName("return") && c.MaxAge > 0 {
+		if c.Name == f.a.cookieName("return") && c.MaxAge > 0 {
 			kept = c
 		}
 	}
 	if kept == nil {
-		t.Fatal("the account action outcome was not kept across the MFA continuation")
+		var names []string
+		for _, c := range w.Result().Cookies() {
+			names = append(names, c.Name)
+		}
+		t.Fatalf("the account action outcome was not kept across the MFA continuation: status=%d cookies=%v", w.Code, names)
 	}
 	cookie, state = f.followMFA(t, w)
 	p.acr = "2"
@@ -884,7 +888,7 @@ func (f *identityScenarioFixture) testKeptActionOutcome(t *testing.T) {
 	for value, want := range map[string]string{"a=%3Cscript%3E&s=success": "/#profile", "a=CONFIGURE_TOTP&s=%3Cx%3E": "/#profile", "s=": "/"} {
 		cookie, state, _ = f.beginLogin(t, "/auth/login?mfa=1")
 		bound := value + "&b=" + bindingTag(cookie.Value)
-		if w = finishWith(cookie, &http.Cookie{Name: cookieName("return"), Value: bound}, state); w.Header().Get("Location") != want {
+		if w = finishWith(cookie, &http.Cookie{Name: f.a.cookieName("return"), Value: bound}, state); w.Header().Get("Location") != want {
 			t.Fatalf("%s: expected %s, got %s", value, want, w.Header().Get("Location"))
 		}
 	}
@@ -895,7 +899,7 @@ func (f *identityScenarioFixture) testKeptActionOutcome(t *testing.T) {
 		t.Fatalf("an outcome kept for another continuation reached a later step-up: %s", w.Header().Get("Location"))
 	}
 	cookie, state, _ = f.beginLogin(t, "/auth/login?mfa=1")
-	if w = finishWith(cookie, &http.Cookie{Name: cookieName("return"), Value: "a=CONFIGURE_TOTP&s=success"}, state); w.Header().Get("Location") != "/" {
+	if w = finishWith(cookie, &http.Cookie{Name: f.a.cookieName("return"), Value: "a=CONFIGURE_TOTP&s=success"}, state); w.Header().Get("Location") != "/" {
 		t.Fatalf("an outcome bound to no continuation was displayed: %s", w.Header().Get("Location"))
 	}
 	// Outside a continuation a leftover value is dropped, never shown.

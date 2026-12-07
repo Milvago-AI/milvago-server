@@ -97,6 +97,10 @@ func (a *App) validateDLPEvent(r *http.Request, tx pgx.Tx, state *ingestBatchSta
 
 // The same frozen attribution is projected into lists, message bubbles, details
 // and exports. A historical row without evidence stays unattributed.
-const dlpTraceProjection = `(SELECT jsonb_build_object('fingerprint',dd.policy_fingerprint,'action',dd.action,'delivery',dd.delivery,'decisions',dd.decisions) FROM dlp_decisions dd WHERE dd.organization_id=e.organization_id AND dd.device_id=e.device_id AND dd.event_id=e.id AND dd.expires_at>now() ORDER BY dd.occurred_at,dd.id LIMIT 1)`
+// Resolve the evidence inside the date-pruned point function; a runtime
+// timestamp in an outer join would still lock the historical partitions.
+const dlpEventDecisionsSQL = `public.retained_dlp_decisions(e.organization_id,e.device_id,e.id) dd`
 
-const dlpHasEvidenceProjection = `EXISTS(SELECT 1 FROM dlp_decisions dd WHERE dd.organization_id=e.organization_id AND dd.device_id=e.device_id AND dd.event_id=e.id AND dd.expires_at>now())`
+const dlpTraceProjection = `(SELECT jsonb_build_object('fingerprint',dd.policy_fingerprint,'action',dd.action,'delivery',dd.delivery,'decisions',dd.decisions) FROM ` + dlpEventDecisionsSQL + ` WHERE dd.expires_at>now() ORDER BY dd.occurred_at,dd.id LIMIT 1)`
+
+const dlpHasEvidenceProjection = `public.retained_dlp_available(e.organization_id,e.device_id,e.id)`

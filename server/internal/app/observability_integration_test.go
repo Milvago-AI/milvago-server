@@ -52,14 +52,14 @@ func newObservabilityFixtureWithTracer(t *testing.T, tracer pgx.QueryTracer) *ob
 		t.Fatal(e)
 	}
 	t.Cleanup(admin.Close)
-	if _, e = admin.Exec(ctx, "DROP SCHEMA public CASCADE; CREATE SCHEMA public"); e != nil {
+	if _, e = admin.Exec(ctx, "DROP SCHEMA IF EXISTS milvago_storage CASCADE; DROP SCHEMA IF EXISTS milvago_legacy CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public"); e != nil {
 		t.Fatal(e)
 	}
 	block, _ := aes.NewCipher(make([]byte, 32))
 	gcm, _ := cipher.NewGCM(block)
 	idp := identityProvider(t)
 	cfg := Config{DatabaseURL: runtimeURL, MigrationURL: migrationURL, RuntimeRole: "milvago_runtime", OrganizationName: "Test organization", BootstrapEmail: "owner@example.test", AppURL: "http://localhost:4020", PublicURL: "http://localhost:4020", Issuer: idp.server.URL, ClientID: "test-console", SessionCipher: gcm, ContentKeys: testContentKeys(), ContentVersion: 1, SigningKey: ed25519.NewKeyFromSeed(make([]byte, 32))}
-	pool, e := OpenDatabase(ctx, cfg)
+	pool, e := openFixtureDatabase(ctx, cfg)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -163,12 +163,12 @@ func TestDefaultLanguageIntegration(t *testing.T) {
 	if e := json.Unmarshal(bootstrap.Body.Bytes(), &public); e != nil {
 		t.Fatal(e)
 	}
-	// Public preferences: the default language and the edition name shown on the
-	// signed-out entry page, and nothing else.
+	// Public preferences also expose the read-only demo flag used by the
+	// signed-out entry page. No private instance configuration belongs here.
 	// English is the instance default (product decision of 2026-09-25); the test then moves
 	// it to French, so that persisting a change is actually observed.
-	if len(public) != 2 || public["default_language"] != "en" || public["edition"] != Edition {
-		t.Fatal("public preferences must contain only the default language and the edition")
+	if len(public) != 3 || public["demo_read_only"] != f.a.config.DemoReadOnly || public["default_language"] != "en" || public["edition"] != Edition {
+		t.Fatal("public preferences must contain only language, edition and the demo flag")
 	}
 	body := map[string]any{"name": "Test organization", "event_retention_days": 90, "public_url": f.a.config.PublicURL, "default_language": "fr"}
 	requireHTTP(t, f.call("PUT", "/api/settings", body, "invalid"), 403)

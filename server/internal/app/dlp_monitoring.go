@@ -89,6 +89,8 @@ func (a *App) dlpDecisions(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s 
 	if len(decisionFilter) > 0 {
 		add("decisions @> $%d::jsonb", dlpJSON([]map[string]string{decisionFilter}))
 	}
+	seek := ""
+	var before *time.Time
 	if cursor := r.URL.Query().Get("before"); cursor != "" {
 		if len(cursor) > 256 {
 			return bad("Invalid DLP cursor.")
@@ -98,12 +100,18 @@ func (a *App) dlpDecisions(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s 
 			At time.Time `json:"at"`
 			ID string    `json:"id"`
 		}
-		if err != nil || json.Unmarshal(raw, &page) != nil || page.At.IsZero() || !uuidPattern.MatchString(page.ID) {
+		if err != nil || json.Unmarshal(raw, &page) != nil || page.At.IsZero() ||
+			(!uuidPattern.MatchString(page.ID) && (!a.config.HistoricalDLP || !historicalSourceUUID(page.ID))) {
 			return bad("Invalid DLP cursor.")
 		}
+		before = &page.At
 		args = append(args, page.At, page.ID)
-		where += fmt.Sprintf(" AND (occurred_at,id)<($%d,$%d::uuid)", len(args)-1, len(args))
+		seek = fmt.Sprintf(" AND (occurred_at,id)<($%d,$%d::uuid)", len(args)-1, len(args))
 	}
+	if a.config.HistoricalDLP {
+		return a.boundedDLPJournal(w, r, tx, s, args, where, seek, before, limit)
+	}
+	where += seek
 	args = append(args, limit+1)
 	rows, err := tx.Query(r.Context(), `SELECT id,occurred_at,channel,policy_fingerprint,device_id,event_id,action,delivery,decisions FROM dlp_decisions WHERE `+where+fmt.Sprintf(` ORDER BY occurred_at DESC,id DESC LIMIT $%d`, len(args)), args...)
 	if err != nil {
@@ -128,7 +136,7 @@ func (a *App) dlpDecisions(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s 
 	next := ""
 	if len(items) > limit {
 		items = items[:limit]
-		next = base64.RawURLEncoding.EncodeToString(dlpJSON(map[string]any{"at": items[len(items)-1].OccurredAt, "id": items[len(items)-1].ID}))
+		next = encodeDLPJournalCursor(items[len(items)-1].OccurredAt, items[len(items)-1].ID)
 	}
 	reply(w, 200, map[string]any{"items": items, "next_cursor": next})
 	return nil

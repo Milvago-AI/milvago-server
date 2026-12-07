@@ -128,6 +128,7 @@ func (a *App) readDLPResolved(ctx context.Context, tx pgx.Tx, org, domain, kind,
 				}
 				return out, err
 			}
+			out.deviceGroup = group
 		} else {
 			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM device_groups WHERE id=$1)`, id).Scan(&found); err != nil {
 				return out, err
@@ -201,6 +202,7 @@ func (a *App) readDLPResolved(ctx context.Context, tx pgx.Tx, org, domain, kind,
 			}
 		}
 		parent.Inherited, parent.InheritedFrom = true, parentKind+":"+parentID
+		parent.deviceGroup = group
 		parent.Revision = max(parent.Revision, localRevision)
 		return parent, nil
 	}

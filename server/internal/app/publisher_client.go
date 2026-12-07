@@ -195,6 +195,9 @@ func (a *App) publisherSnapshotOrganization(ctx context.Context, tx pgx.Tx, org 
 	if _, e = tx.Exec(ctx, "SELECT set_config('milvago.organization_id',$1,true)", org); e != nil {
 		return e
 	}
+	if e = sharedBarrier(ctx, tx, org, true); e != nil {
+		return e
+	}
 	var ownRaw []byte
 	var since time.Time
 	e = tx.QueryRow(ctx, "SELECT configuration,updated_at FROM privacy_settings WHERE organization_id=$1 FOR SHARE", org).Scan(&ownRaw, &since)
@@ -243,16 +246,7 @@ func (state *publisherSnapshotState) publisherAddFleet(ctx context.Context, tx p
 func (state *publisherSnapshotState) publisherAddHealth(ctx context.Context, tx pgx.Tx, since time.Time) error {
 	known, counts, dayEnd := state.known, state.counts, state.dayEnd
 	var e error
-	data, e := tx.Query(ctx, `SELECT c->>'provider',(payload->>'catalog_revision')::bigint,
- count(DISTINCT device_id) FILTER(WHERE window_end >= $3 AND coalesce((c->>'navigations')::bigint,0)>0),
- coalesce(sum((c->>'prompts_network')::bigint) FILTER(WHERE window_end >= $3),0),
- coalesce(sum((c->>'prompts_dom')::bigint) FILTER(WHERE window_end >= $3),0),
- coalesce(sum((c->>'navigations')::bigint) FILTER(WHERE window_end >= $3),0),
- coalesce(sum((c->>'prompts_network')::bigint+(c->>'prompts_dom')::bigint) FILTER(WHERE window_end < $3),0)
- FROM detector_health CROSS JOIN LATERAL jsonb_array_elements(payload->'providers') c
- WHERE window_end < $1 AND window_end >= $4
- AND window_start >= $2
- GROUP BY c->>'provider',(payload->>'catalog_revision')::bigint`, dayEnd, since, dayEnd.Add(-24*time.Hour), dayEnd.Add(-8*24*time.Hour))
+	data, e := queryPublisherHealthCounters(ctx, tx, dayEnd, since)
 	if e != nil {
 		return e
 	}
@@ -472,7 +466,7 @@ type publisherPassState struct {
 }
 
 func (a *App) publisherPass(ctx context.Context) error {
-	tx, e := a.db.Begin(ctx)
+	tx, e := beginDatabaseTx(ctx, a.db)
 	if e != nil {
 		return e
 	}
