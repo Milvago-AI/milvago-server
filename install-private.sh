@@ -7,9 +7,13 @@ set -euo pipefail
 MILVAGO_RELEASE_VERSION='1.1.0'
 SOURCE_COMMIT='@SOURCE_COMMIT@'
 IMAGE='@IMAGE@'
+BACKUP_IMAGE='@BACKUP_IMAGE@'
+BACKUP_NATIVE_DIGEST='@BACKUP_NATIVE_DIGEST@'
+IDENTITY_IMAGE='@IDENTITY_IMAGE@'
+SOURCE_FILES='@SOURCE_FILES@'
 
 # Release assets contain the exact source commit and signed image digest.
-if [[ "$SOURCE_COMMIT" == @* || "$IMAGE" == @* ]]; then
+if [[ "$SOURCE_COMMIT" == @* || "$IMAGE" == @* || "$BACKUP_IMAGE" == @* || "$BACKUP_NATIVE_DIGEST" == @* || "$IDENTITY_IMAGE" == @* || "$SOURCE_FILES" == @* ]]; then
   printf 'Error: download install-private.sh from release v%s. This source template is not an installer.\n' "$MILVAGO_RELEASE_VERSION" >&2
   exit 1
 fi
@@ -94,7 +98,7 @@ ensure_prerequisites() {
   [[ "$OSTYPE" == linux* ]] || fail 'This installer requires Linux and Bash.'
   local tool manager
   local packages=() missing=()
-  for tool in uname dirname mktemp id mkdir mv rm cat env chown chmod ln sleep install sha256sum; do
+  for tool in uname dirname mktemp id mkdir rmdir mv rm cat env chown chmod ln sleep install sha256sum stat readlink timeout sync head od; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       missing+=("$tool")
       [[ " ${packages[*]} " == *' coreutils '* ]] || packages+=(coreutils)
@@ -116,7 +120,7 @@ ensure_prerequisites() {
     printf 'Missing prerequisites:'; printf ' %s' "${missing[@]}"; printf '\n'
     install_packages "${packages[@]}" || return 1
   fi
-  for tool in uname dirname mktemp id mkdir mv rm cat env chown chmod ln sleep install sha256sum tar gzip; do need "$tool"; done
+  for tool in uname dirname mktemp id mkdir rmdir mv rm cat env chown chmod ln sleep install sha256sum stat readlink timeout sync head od tar gzip; do need "$tool"; done
   command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || fail 'Package installation did not provide curl or wget.'
   has_ca_bundle || fail 'Package installation did not provide a trusted CA certificate bundle.'
   if [[ "${host_ip:-}" != 127.0.0.1 && -z "${MILVAGO_HOST_IP:-}" ]]; then
@@ -283,6 +287,17 @@ run_docker() {
   fi
 }
 
+prepare_postgres_operations() {
+  local raw
+  # Compare encoded bytes: Bash command substitution silently removes NULs.
+  raw=$(status=0
+    run_docker "${compose[@]}" exec -T --user 999:999 database sh -c '
+exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin HOME=/tmp LC_ALL=C PGCONNECT_TIMEOUT=5 PGPASSWORD="$POSTGRES_PASSWORD" timeout 25 psql -X -w -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -d "$1"
+' operations-bootstrap milvago < "$root/deploy/postgres-operations.sql" 2>/dev/null | head -c 97 | od -An -v -tx1 | tr -d ' \n' || status=$?
+    printf '.';exit "$status") || return 1
+  [[ "$raw" == '4d494c5641474f2d504f5354475245532d4f5045524154494f4e532f312072656164790a.' ]]
+}
+
 private_ipv4() {
   local address=$1
   [[ "$address" =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
@@ -397,8 +412,8 @@ read_stored_public_origin() {
   local existing_database=$1 ready=0 schema_state origin_row attempt
   [[ -n "$existing_database" ]] || fail 'The database container must be identified before reading its configuration.'
   run_docker start "$existing_database" >/dev/null || fail 'The existing database could not start.'
-  for attempt in {1..30}; do
-    if run_docker exec "$existing_database" pg_isready -U postgres >/dev/null 2>&1; then ready=1; break; fi
+  for attempt in {1..90}; do
+    if run_docker exec "$existing_database" pg_isready -h 127.0.0.1 -U postgres -d milvago >/dev/null 2>&1; then ready=1; break; fi
     sleep 1
   done
   (( ready )) || fail 'The existing database did not become ready; its configuration was not read.'
@@ -433,14 +448,155 @@ select_host_binding
 umask 077
 stage=''
 auth_dir=''
-cleanup() {
-  if [[ -n "$stage" && -d "$stage" ]]; then rm -rf -- "$stage"; fi
-  if [[ -n "$auth_dir" && -d "$auth_dir" ]]; then rm -rf -- "$auth_dir"; fi
+installer_lock=''
+installer_lock_identity=''
+installer_lock_pid=''
+installer_lock_nonce=''
+backup_install_started=0
+trusted_install_parent() {
+  local directory=$1 metadata owner mode
+  while :; do
+    [[ -d "$directory" && ! -L "$directory" ]] || return 1
+    metadata=$(stat -c '%u:%a' -- "$directory") || return 1
+    [[ "$metadata" =~ ^([0-9]+):([0-7]{3,4})$ ]] || return 1
+    owner=${BASH_REMATCH[1]}
+    mode=$((8#${BASH_REMATCH[2]}))
+    [[ "$owner" == 0 || "$owner" == "$EUID" ]] || return 1
+    (( (mode & 0022) == 0 || (mode & 01000) != 0 )) || return 1
+    [[ "$directory" != / ]] || return 0
+    directory=${directory%/*}
+    [[ -n "$directory" ]] || directory=/
+  done
 }
-trap cleanup EXIT
-complete_checkout() {
+trusted_install_directory() {
+  local directory=$1 mode
+  trusted_install_parent "$directory" || return 1
+  mode=$(stat -c '%a' -- "$directory") || return 1
+  [[ "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+  (( (8#$mode & 0022) == 0 ))
+}
+acquire_installer_lock() {
+  local target=$1 parent existing nonce
+  [[ "$target" == /* && "$target" != / && "$target" != *$'\n'* && "$target" != *$'\r'* \
+    && "$(readlink -m -- "$target")" == "$target" ]] || return 1
+  parent=${target%/*}
+  [[ -n "$parent" ]] || parent=/
+  existing=$parent
+  while [[ ! -e "$existing" && ! -L "$existing" ]]; do existing=${existing%/*}; [[ -n "$existing" ]] || existing=/; done
+  trusted_install_parent "$existing" || return 1
+  mkdir -p -- "$parent" || return 1
+  trusted_install_parent "$parent" || return 1
+  [[ ! -e "$target" ]] || trusted_install_directory "$target" || return 1
+  local candidate="$parent/.${target##*/}.milvago-install.lock"
+  read -r nonce < /proc/sys/kernel/random/uuid || return 1
+  nonce=${nonce//-/}
+  [[ "$nonce" =~ ^[a-f0-9]{32}$ && ! "$nonce" =~ ^0+$ ]] || return 1
+  mkdir -m 0700 -- "$candidate" 2>/dev/null || return 1
+  installer_lock=$candidate
+  installer_lock_identity=$(stat -c '%d:%i' -- "$candidate") || return 1
+  installer_lock_pid=$BASHPID
+  installer_lock_nonce=$nonce
+  (umask 077;set -o noclobber; printf '%s %s\n' "$installer_lock_pid" "$installer_lock_nonce" > "$candidate/owner") || return 1
+  timeout --signal=TERM --kill-after=2 10 sync -- "$candidate/owner" "$candidate" "$parent" || return 1
+}
+trusted_installer_file() {
+  local path=$1 metadata owner mode
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  trusted_install_directory "${path%/*}" || return 1
+  metadata=$(stat -c '%u:%a:%h' -- "$path") || return 1
+  [[ "$metadata" =~ ^([0-9]+):([0-7]{3,4}):1$ ]] || return 1
+  owner=${BASH_REMATCH[1]}
+  mode=$((8#${BASH_REMATCH[2]}))
+  [[ "$owner" == 0 || "$owner" == "$EUID" ]] || return 1
+  (( (mode & 0022) == 0 ))
+}
+trusted_install_tree_directory() {
+  local directory=$1 entry bytes
+  trusted_install_directory "$directory" || return 1
+  for entry in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    (( ++trusted_tree_entries <= 1024 )) || return 1
+    [[ ! -L "$entry" ]] || return 1
+    if [[ -d "$entry" ]]; then
+      trusted_install_tree_directory "$entry" || return 1
+    else
+      trusted_installer_file "$entry" || return 1
+      bytes=$(stat -c '%s' -- "$entry") || return 1
+      [[ "$bytes" =~ ^[0-9]{1,8}$ ]] || return 1
+      (( bytes <= 4194304 )) || return 1
+      (( trusted_tree_bytes += bytes, trusted_tree_bytes <= 16777216 )) || return 1
+    fi
+  done
+}
+trusted_install_tree() {
+  local trusted_tree_entries=0 trusted_tree_bytes=0
+  trusted_install_tree_directory "$1"
+}
+release_installer_lock() {
+  [[ -n "$installer_lock" ]] || return 0
+  local owner="$installer_lock/owner" metadata expected entry
+  [[ "${installer_lock_pid:-}" =~ ^[1-9][0-9]*$ && "$BASHPID" == "$installer_lock_pid" \
+    && "${installer_lock_nonce:-}" =~ ^[a-f0-9]{32}$ && ! "$installer_lock_nonce" =~ ^0+$ ]] || return 1
+  expected="$installer_lock_pid $installer_lock_nonce"
+  [[ -d "$installer_lock" && ! -L "$installer_lock" \
+    && "$(stat -c '%d:%i' -- "$installer_lock")" == "$installer_lock_identity" \
+    && "$(stat -c '%u:%a' -- "$installer_lock")" == "$EUID:700" \
+    && -f "$owner" && ! -L "$owner" ]] || return 1
+  metadata=$(stat -c '%u:%a:%h:%s' -- "$owner") || return 1
+  [[ "$metadata" == "$EUID:600:1:$((${#expected} + 1))" && "$(< "$owner")" == "$expected" ]] || return 1
+  # A pending worker receipt must not lose its owner marker during rmdir failure.
+  # Only the acquiring process may close a fully quiescent installation lock.
+  for entry in "$installer_lock"/* "$installer_lock"/.[!.]* "$installer_lock"/..?*;do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    [[ "$entry" == "$owner" ]] || return 1
+  done
+  rm -- "$owner" && rmdir -- "$installer_lock" || return 1
+  timeout --signal=TERM --kill-after=2 10 sync -- "${installer_lock%/*}" || return 1
+  installer_lock=''
+  installer_lock_pid=''
+  installer_lock_nonce=''
+}
+@SOURCE_BOOTSTRAP_WORKERS@
+
+cleanup() {
+  local failed=0
+  if declare -F mvn_cleanup >/dev/null;then mvn_cleanup || failed=1;fi
+  if declare -F mvi_attach_cleanup >/dev/null;then mvi_attach_cleanup || failed=1;fi
+  if (( backup_install_started )); then mvb_cleanup || failed=1
+  elif [[ -n "${mvb_journal_directory:-}" ]];then mvb_worker_journal_cleanup && mvb_worker_journal_close || failed=1;fi
+  if (( failed == 0 ));then
+    if [[ -n "$stage" && -d "$stage" ]]; then rm -rf -- "$stage" || failed=1; fi
+  fi
+  if [[ -n "$auth_dir" && -d "$auth_dir" ]]; then rm -rf -- "$auth_dir" || failed=1; fi
+  # Keep the outer lock if a backup worker could not be contained.
+  if (( failed == 0 )); then release_installer_lock || failed=1; fi
+  return "$failed"
+}
+trap 'installer_exit_status=$?; cleanup || installer_exit_status=1; exit "$installer_exit_status"' EXIT
+trap 'exit 1' HUP INT TERM
+base_checkout() {
   local checkout=$1
   [[ -f "$checkout/compose.yaml" && -f "$checkout/scripts/local-init.mjs" && -f "$checkout/cosign.pub" ]]
+}
+complete_checkout() {
+  local checkout=$1
+  [[ -f "$checkout/compose.yaml" && -f "$checkout/compose.compact.yaml" && -f "$checkout/scripts/compact-runtime.mjs" && -f "$checkout/scripts/postgres-operations.mjs" && -f "$checkout/deploy/postgres-operations.sql" && -f "$checkout/scripts/identity-storage-model.mjs" && -f "$checkout/scripts/local-init.mjs" && -f "$checkout/scripts/projection-credentials.mjs" && -f "$checkout/scripts/projection-database.mjs" && -f "$checkout/deploy/postgres-projector.sql" && -f "$checkout/cosign.pub" ]] || return 1
+  local relative
+  for relative in compose.yaml compose.compact.yaml scripts/compact-runtime.mjs scripts/postgres-operations.mjs deploy/postgres-operations.sql scripts/identity-storage-model.mjs scripts/local-init.mjs scripts/identity-flows.mjs scripts/projection-credentials.mjs scripts/projection-database.mjs deploy/postgres-init.sh deploy/postgres-projector.sql cosign.pub deploy/theme/milvago/login/theme.properties deploy/theme/milvago/email/theme.properties; do
+    trusted_installer_file "$checkout/$relative" || return 1
+  done
+  trusted_install_tree "$checkout/deploy/theme/milvago" || return 1
+  for relative in scripts/pgbackrest-policy.mjs scripts/backup-deployment.mjs scripts/backup-authentication.mjs scripts/backup-runtime.mjs scripts/local-backup-startup.mjs scripts/backup-install-input.mjs scripts/backup-install-state.mjs scripts/backup-install.sh scripts/backup-install-workers.sh compose.backup.yaml deploy/postgres-backup-auth-prepare.sh deploy/postgres-backup-auth-preflight.sql deploy/postgres-backup-auth-check.sql deploy/postgres-backup-hba.conf deploy/postgres-backup-ident.conf deploy/postgres-backup-role.sql; do
+    trusted_installer_file "$checkout/$relative" || return 1
+  done
+}
+refuse_unhandled_backups() {
+  local checkout=$1 name
+  for name in backup-deployment.json backup-initialized.json; do
+    if [[ -e "$checkout/.local/generated/$name" || -L "$checkout/.local/generated/$name" ]]; then
+      fail 'This instance has managed backups. Use its backup-aware startup path until production backup upgrade support is available.'
+    fi
+  done
 }
 script_root=''
 script_file=${BASH_SOURCE[0]:-}
@@ -449,15 +605,34 @@ if [[ -n "$script_file" && -f "$script_file" ]]; then
 fi
 if [[ -n "${MILVAGO_DIR:-}" ]]; then
   root=$MILVAGO_DIR
-elif [[ -n "$script_root" ]] && complete_checkout "$script_root"; then
+elif [[ -n "$script_root" ]] && base_checkout "$script_root"; then
   root=$script_root
 else
   root="$HOME/milvago-community"
 fi
 [[ "$root" == /* ]] || fail 'MILVAGO_DIR must be an absolute path.'
+acquire_installer_lock "$root" || fail 'The installation directory cannot be locked safely. Check for another installer or a stale lock before retrying.'
+refuse_unhandled_backups "$root"
+if base_checkout "$root"; then
+  for preserved in compose.yaml cosign.pub deploy/postgres-init.sh; do
+    trusted_installer_file "$root/$preserved" || fail 'An operator-managed installation file is unsafe. Restore its ownership, permissions and regular-file identity before continuing.'
+  done
+fi
+backup_install_enabled=0
+backup_install_state="$root/.local/production-backup"
+if [[ -v MILVAGO_BACKUP_CLIENT_FILE || -v MILVAGO_BACKUP_GENERATION || -e "$backup_install_state" || -L "$backup_install_state" ]]; then
+  backup_install_enabled=1
+fi
+if [[ -v MILVAGO_BACKUP_CLIENT_FILE && -z "$MILVAGO_BACKUP_CLIENT_FILE" ]]; then
+  fail 'MILVAGO_BACKUP_CLIENT_FILE must name a private client configuration file.'
+fi
 
 needs_source=0
-if ! complete_checkout "$root"; then
+if base_checkout "$root"; then
+  # Refresh downloaded releases; a complete local checkout must still match
+  # every managed helper and verification key pinned by this rendered script.
+  if [[ "$script_root" != "$root" ]] || ! complete_checkout "$root"; then needs_source=2; fi
+elif ! complete_checkout "$root"; then
   [[ ! -e "$root" ]] ||
     fail "The installation directory is incomplete: $root. Set MILVAGO_DIR to a new absolute path or restore this checkout."
   needs_source=1
@@ -486,7 +661,7 @@ if (( install_engine || install_compose )); then
       ;;
   esac
   missing_tools=()
-  for tool in sha256sum install; do
+  for tool in sha256sum install head od; do
     command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
   done
   if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
@@ -528,45 +703,49 @@ fi
 run_docker compose version >/dev/null 2>&1 || fail 'Docker Compose is unavailable.'
 compose_supports_reset || fail 'Docker Compose cannot process the required !reset and !override configuration.'
 
-if (( needs_source )); then
-  parent=$(dirname -- "$root")
-  mkdir -p -- "$parent"
-  stage=$(mktemp -d "$parent/.milvago-source.XXXXXXXX")
-  mkdir -- "$stage/source"
-  cat > "$stage/download.mjs" <<'NODE'
-import { writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
-
-try {
-  const revision = process.argv[2];
-  if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error('Expected an exact source commit');
-  const archive = await fetch('https://codeload.github.com/Milvago-AI/milvago-server/tar.gz/' + revision,
-    { redirect: 'error' });
-  if (!archive.ok) {
-    throw new Error('Community source download returned HTTP ' + archive.status);
-  }
-  writeFileSync('/work/source.tar.gz', Buffer.from(await archive.arrayBuffer()), { mode: 0o600 });
-  const unpack = spawnSync('tar', [
-    '-xzf', '/work/source.tar.gz', '--strip-components=1',
-    '--no-same-owner', '-C', '/work/source',
-  ], { stdio: 'inherit' });
-  if (unpack.status !== 0) throw new Error('Community source extraction failed');
-} catch (error) {
-  console.error('Error: ' + error.message);
-  process.exitCode = 1;
-}
-NODE
-  printf 'Fetching the pinned Community server source into %s...\n' "$root"
-  run_docker run --rm --user "$(id -u):$(id -g)" \
-      -v "$stage:/work:Z" -w /work \
-      "$NODE_IMAGE" node /work/download.mjs "$SOURCE_COMMIT" ||
-    fail 'The public Community source could not be downloaded and extracted. Check network access to GitHub.'
-  complete_checkout "$stage/source" ||
-    fail 'The downloaded Community source is incomplete.'
-  mv -- "$stage/source" "$root"
-  rm -rf -- "$stage"
-  stage=''
+# The rendered verifier is independent of every file in the incoming source.
+mvb_engine=(docker)
+if (( docker_as_root && EUID != 0 ));then mvb_engine=(sudo env "DOCKER_CONFIG=${DOCKER_CONFIG:-$HOME/.docker}" docker);fi
+mvb_state=''
+run_docker pull "$NODE_IMAGE" >/dev/null || fail 'The pinned source verification runtime could not be pulled.'
+parent=$(dirname -- "$root")
+mkdir -p -- "$parent"
+stage=$(mktemp -d "$parent/.milvago-source.XXXXXXXX")
+mkdir -- "$stage/source"
+cat > "$stage/source-program.mjs" <<'MILVAGO_PUBLIC_SOURCE_NODE_1'
+@SOURCE_BOOTSTRAP_NODE@
+MILVAGO_PUBLIC_SOURCE_NODE_1
+if (( needs_source ));then
+  printf 'Fetching and verifying the pinned Community installation assets...\n'
+  public_source_worker download || fail 'The pinned installation assets could not be downloaded and verified.'
+  complete_checkout "$stage/source" || fail 'The verified Community source is incomplete.'
+  if (( needs_source == 2 ));then
+    public_source_worker refresh || fail 'Managed installation helpers could not be refreshed safely.'
+  else
+    mv -- "$stage/source" "$root"
+  fi
 fi
+if ! public_source_worker verify;then
+  (( needs_source == 0 )) || fail 'Managed installation helpers or the image verification key differ from this release.'
+  printf 'Refreshing managed installation assets to the pinned release...\n'
+  public_source_worker download || fail 'The pinned installation assets could not be downloaded and verified.'
+  complete_checkout "$stage/source" || fail 'The verified Community source is incomplete.'
+  public_source_worker refresh || fail 'Managed installation helpers could not be refreshed safely.'
+  public_source_worker verify || fail 'Managed installation helpers or the image verification key differ from this release.'
+fi
+rm -rf -- "$stage"
+stage=''
+complete_checkout "$root" || fail 'The installation source files are unsafe or incomplete.'
+for private_directory in "$root/.local" "$root/.local/generated"; do
+  if [[ -e "$private_directory" || -L "$private_directory" ]]; then
+    trusted_install_directory "$private_directory" || fail 'An installation configuration directory is unsafe.'
+  fi
+done
+for private_file in "$root/.env" "$root/.local/generated/realm.json"; do
+  if [[ -e "$private_file" || -L "$private_file" ]]; then
+    trusted_installer_file "$private_file" || fail 'An installation configuration file is unsafe.'
+  fi
+done
 [[ -e "$root/.env" && -f "$root/.local/generated/realm.json" ]] ||
   [[ ! -e "$root/.env" && ! -e "$root/.local/generated/realm.json" ]] ||
   fail 'Local configuration is incomplete; restore the matching .env and realm.json files before continuing.'
@@ -713,12 +892,75 @@ run_docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
   "$COSIGN_IMAGE" verify --key /cosign.pub --insecure-ignore-tlog=true "$IMAGE" >/dev/null ||
   fail 'The image signature could not be verified.'
 
+printf 'Verifying the backup runtime signature and native binary identity...\n'
+run_docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$auth_dir:/docker-config:ro,Z" \
+  -v "$root/cosign.pub:/cosign.pub:ro,z" \
+  -e DOCKER_CONFIG=/docker-config \
+  "$COSIGN_IMAGE" verify --key /cosign.pub --insecure-ignore-tlog=true "$BACKUP_IMAGE" >/dev/null ||
+  fail 'The backup runtime signature could not be verified.'
+run_docker pull "$BACKUP_IMAGE" >/dev/null || fail 'The verified backup runtime could not be pulled.'
+[[ "$(run_docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$BACKUP_IMAGE")" == "$SOURCE_COMMIT" ]] ||
+  fail 'The backup runtime does not belong to this source release.'
+actual_native_digest=$(run_docker run --rm --network=none --read-only --user=65532:65532 \
+  --cap-drop=ALL --security-opt=no-new-privileges --memory=64m --memory-swap=64m \
+  --cpus=0.5 --pids-limit=16 --ulimit core=0:0 "$BACKUP_IMAGE" binary-digest) ||
+  fail 'The backup runtime could not report its native binary identity.'
+[[ "$actual_native_digest" == "$BACKUP_NATIVE_DIGEST" ]] || fail 'The backup native binary does not match the release.'
+
+printf 'Verifying the identity storage controller signature...\n'
+run_docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$auth_dir:/docker-config:ro,Z" -v "$root/cosign.pub:/cosign.pub:ro,z" -e DOCKER_CONFIG=/docker-config \
+  "$COSIGN_IMAGE" verify --key /cosign.pub --insecure-ignore-tlog=true "$IDENTITY_IMAGE" >/dev/null ||
+  fail 'The identity storage controller signature could not be verified.'
+run_docker pull "$IDENTITY_IMAGE" >/dev/null || fail 'The verified identity storage controller could not be pulled.'
+trusted_installer_file "$root/scripts/identity-install.sh" || fail 'The identity installer helper is unsafe or unavailable.'
+source "$root/scripts/identity-install.sh"
+mvb_engine=(docker)
+if (( docker_as_root && EUID != 0 ));then mvb_engine=(sudo env "DOCKER_CONFIG=$DOCKER_CONFIG" docker);fi
+mvi_source=$root
+mvi_receipts_parent=$installer_lock
+mvi_node_image=$NODE_IMAGE
+mvi_reference=$IDENTITY_IMAGE
+mvi_commit=$SOURCE_COMMIT
+mvi_version=$MILVAGO_RELEASE_VERSION
+mvi_admit_image || fail 'The authenticated identity controller does not match this release or its required confinement.'
+trusted_installer_file "$root/scripts/postgres-native-install.sh" || fail 'The PostgreSQL native installer helper is unsafe or unavailable.'
+source "$root/scripts/postgres-native-install.sh"
+mvn_owned=0;mvn_attach_pid='';mvn_owns_journal=0
+unset mvb_native_support_ready mvb_native_project mvb_native_digest mvn_admitted mvn_installation_id
+mvn_source=$root;mvn_receipts_parent=$installer_lock;mvn_node_image=$NODE_IMAGE;mvn_reference=$BACKUP_IMAGE
+mvn_image=$(run_docker image inspect --format '{{.Id}}' "$BACKUP_IMAGE") || fail 'The authenticated native support image could not be identified.'
+
+if (( backup_install_enabled )); then
+  [[ -f "$root/scripts/backup-install.sh" && ! -L "$root/scripts/backup-install.sh" ]] || fail 'The backup installer helper is unavailable.'
+  trusted_installer_file "$root/scripts/backup-install.sh" && trusted_installer_file "$root/scripts/backup-install-workers.sh" || fail 'The backup installer helpers are unsafe or unavailable.'
+  [[ -n "$installer_lock" && "$BASHPID" == "$installer_lock_pid" ]] || fail 'The backup installer requires the primary installation lock.'
+  source "$root/scripts/backup-install.sh"
+  source "$root/scripts/backup-install-workers.sh"
+  if [[ ! -e "$root/.local" ]]; then mkdir -m 0700 -- "$root/.local"; fi
+  trusted_install_directory "$root/.local" || fail 'The backup configuration parent is unsafe.'
+  if [[ ! -e "$backup_install_state" && ! -L "$backup_install_state" ]]; then mkdir -m 0700 -- "$backup_install_state"; fi
+  mvb_source=$root
+  mvb_state=$backup_install_state
+  mvb_receipts_parent=$installer_lock
+  mvb_node_image=$NODE_IMAGE
+  mvb_client_file=${MILVAGO_BACKUP_CLIENT_FILE:-}
+  mvb_authenticated_image=$BACKUP_IMAGE
+  export MILVAGO_BACKUP_IMAGE=$BACKUP_IMAGE MILVAGO_BACKUP_RUNTIME_ID=$BACKUP_NATIVE_DIGEST
+  mvb_engine=(docker)
+  if (( docker_as_root && EUID != 0 )); then mvb_engine=(sudo env "DOCKER_CONFIG=$DOCKER_CONFIG" docker); fi
+  mvb_compose=(--project-directory "$root" --env-file "$root/.env" -f "$root/compose.yaml" -f "$root/compose.compact.yaml" -f "$root/compose.backup.yaml" --profile backup --profile backup-prepare --profile backup-observe)
+  mvb_lock=''
+  backup_install_started=1
+fi
+
 if [[ ! -e "$root/.env" ]]; then
   printf 'Generating local configuration...\n'
-  run_docker run --rm --network none --user "$(id -u):$(id -g)" \
-    -v "$root:/work:z" -w /work \
-    "$NODE_IMAGE" node scripts/local-init.mjs
 fi
+run_docker run --rm --network none --user "$(id -u):$(id -g)" \
+  -v "$root:/work:z" -w /work \
+  "$NODE_IMAGE" node scripts/local-init.mjs || fail 'Cannot ensure the dedicated projection credential.'
 
 # Existing configurations may predate the first-run setup token.
 run_docker run --rm --network none --user 0 \
@@ -745,6 +987,18 @@ fs.chmodSync(path, 0o600);
 ' || fail 'Cannot ensure MILVAGO_SETUP_TOKEN in .env.'
 
 cd "$root"
+mvn_compose=(--project-directory "$root" --env-file "$root/.env" -f "$root/compose.yaml" -f "$root/compose.compact.yaml")
+mvn_read_project || fail 'The effective PostgreSQL project could not be admitted.'
+mvn_prepare || fail 'The authenticated PostgreSQL native bundle could not be prepared; keep traffic closed.'
+native_directory="$root/.local/production-postgres"
+trusted_install_directory "$root/.local" || fail 'The PostgreSQL native configuration parent is unsafe.'
+if [[ ! -e "$native_directory" && ! -L "$native_directory" ]];then mkdir -m 0700 -- "$native_directory";fi
+mvn_write_overlay "$native_directory" || fail 'The public PostgreSQL native overlay could not be prepared safely.'
+if (( backup_install_enabled )); then
+  mvb_compose+=(-f "$mvn_overlay")
+  printf 'Preparing managed backups before database configuration inspection...\n'
+  mvb_prepare || fail 'Managed backup preparation failed; application startup remains blocked. Preserve the backup configuration and retry with the same release.'
+fi
 database_id=$(resolve_database_container) || fail 'The database could not be prepared for configuration inspection.'
 stored_origin=$(read_stored_public_origin "$database_id") || fail 'The existing configuration could not be read; update stopped.'
 reuse_stored_public_origin "$stored_origin"
@@ -788,10 +1042,67 @@ EOF
 chmod 0644 "$caddyfile"
 override="$root/.local/generated/compose.private.yaml"
 cat > "$override" <<EOF
+x-public-identity-storage: &public-identity-storage
+  image: $IDENTITY_IMAGE
+  build: !reset null
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: "no"
+  stdin_open: true
+  tty: false
+  cpus: 1
+  mem_limit: 256m
+  memswap_limit: 256m
+  pids_limit: 64
+  ulimits:
+    core: 0
+    fsize: 1048576
+  tmpfs: !override ["/scratch:rw,nosuid,nodev,noexec,size=32m,uid=65532,gid=65532,mode=0700"]
+  volumes: !override [identity-state:/state]
+  logging: {driver: none}
+  environment: !override
+    MILVAGO_IDENTITY_SOURCE_HOST: database
+    MILVAGO_IDENTITY_TARGET_HOST: identity-database
+    MILVAGO_IDENTITY_INSTANCE: \${MILVAGO_IDENTITY_INSTANCE:?Run node scripts/local-init.mjs}
+  networks: !override [default]
 services:
   database:
+    image: postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b
+    command: [postgres, -c, max_connections=160, -c, max_locks_per_transaction=1024, -c, multixact_member_buffers=16MB, -c, multixact_offset_buffers=4MB, -c, shared_buffers=1GB, -c, work_mem=16MB, -c, temp_file_limit=256MB, -c, max_wal_size=1GB, -c, wal_compression=lz4, -c, shared_preload_libraries=pg_stat_statements, -c, pg_stat_statements.max=10000, -c, pg_stat_statements.track=all, -c, pg_stat_statements.track_utility=off, -c, pg_stat_statements.track_planning=off, -c, track_io_timing=on, -c, track_wal_io_timing=on, -c, fsync=on, -c, full_page_writes=on, -c, synchronous_commit=on]
+    environment:
+      PROJECTOR_PASSWORD: \${DB_PROJECTOR_PASSWORD:?Run node scripts/local-init.mjs}
+      MILVAGO_IDENTITY_STORAGE: separate
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U postgres -d milvago]
+      interval: 3s
+      timeout: 3s
+      retries: 30
     volumes:
       - ./deploy/postgres-init.sh:/docker-entrypoint-initdb.d/10-milvago.sh:ro,z
+  identity-database:
+    image: postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b
+    command: [postgres, -c, max_connections=48]
+    security_opt: [no-new-privileges:true]
+    environment:
+      POSTGRES_PASSWORD: \${IDENTITY_DB_ADMIN_PASSWORD:?Run node scripts/local-init.mjs}
+      IDENTITY_DB_PASSWORD: \${IDENTITY_DB_PASSWORD:?Run node scripts/local-init.mjs}
+    volumes:
+      - identity-database:/var/lib/postgresql
+      - ./deploy/identity-postgres-init.sh:/docker-entrypoint-initdb.d/10-identity.sh:ro,z
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U postgres -d milvago_identity]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  identity-storage:
+    <<: *public-identity-storage
+    command: [check]
+  identity-storage-install:
+    <<: *public-identity-storage
+    command: [install]
+    profiles: [identity-install]
   mail:
     profiles: !override [development-mail]
     user: "65532:65532"
@@ -799,10 +1110,19 @@ services:
   identity:
     command: [start, --import-realm]
     environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://identity-database:5432/milvago_identity
+      KC_DB_USERNAME: milvago_identity
+      KC_DB_PASSWORD: \${IDENTITY_DB_PASSWORD:?Run node scripts/local-init.mjs}
       KC_HTTP_ENABLED: "true"
       KC_HOSTNAME_STRICT: "true"
       KC_HOSTNAME: $public_origin
       KC_PROXY_HEADERS: xforwarded
+    depends_on: !override
+      identity-database:
+        condition: service_healthy
+      identity-storage:
+        condition: service_completed_successfully
     ports: !override []
     volumes:
       - ${MILVAGO_REALM_FILE:-./.local/generated/realm.json}:/opt/keycloak/data/import/milvago.json:ro,z
@@ -813,12 +1133,49 @@ services:
     environment:
       APP_URL: $public_origin
       PUBLIC_URL: $public_origin
+      MILVAGO_API_CONTROL_CONNECTIONS: "\${MILVAGO_API_CONTROL_CONNECTIONS:-8}"
       OIDC_ISSUER: $public_origin/realms/milvago
       MILVAGO_INSTALLER_DIRECTORY: /installers
       MILVAGO_UPDATE_PUBLIC_KEY: $UPDATE_PUBLIC_KEY
+      DB_PROJECTOR_ROLE: milvago_projector
     ports: !override []
     volumes:
       - ./.local/installers:/installers:ro,z
+  projector:
+    build: !reset null
+    image: $IMAGE
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp:size=256m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 15s
+    cpus: 1
+    mem_limit: 256m
+    pids_limit: 64
+    environment:
+      MILVAGO_ROLE: projector
+      PROJECTOR_DATABASE_URL: postgresql://milvago_projector:\${DB_PROJECTOR_PASSWORD:?Run node scripts/local-init.mjs}@database:5432/milvago
+      DB_PROJECTOR_ROLE: milvago_projector
+      MILVAGO_PROJECTOR_CONNECTIONS: "\${MILVAGO_PROJECTOR_CONNECTIONS:-2}"
+      EDITION: community
+    depends_on:
+      application:
+        condition: service_started
+  partitions:
+    build: !reset null
+    image: $IMAGE
+  migrate:
+    build: !reset null
+    image: $IMAGE
+    environment:
+      APP_URL: $public_origin
+      OIDC_ISSUER: $public_origin/realms/milvago
+  maintenance:
+    build: !reset null
+    image: $IMAGE
+    environment:
+      OIDC_ISSUER: $public_origin/realms/milvago
   gateway:
     image: $CADDY_IMAGE
     user: "65532:65532"
@@ -835,10 +1192,22 @@ services:
     depends_on:
       - identity
       - application
+volumes:
+  identity-database: {}
+  identity-state: {}
 EOF
 
 cd "$root"
-compose=(compose -f compose.yaml -f "$override")
+compose=(compose -f compose.yaml -f compose.compact.yaml -f "$override" -f "$mvn_overlay")
+if (( backup_install_enabled )); then
+  # The archive command and protected mounts must win over the private override.
+  compose+=(-f "$root/compose.backup.yaml" --profile backup --profile backup-prepare --profile backup-observe)
+  mvb_compose=("${compose[@]:1}")
+  mvb_exec 25 "${compose[@]}" config --format json 2>/dev/null | mvb_node input validate-model ||
+    fail 'The final managed backup model is invalid; application startup remains blocked.'
+fi
+mvn_compose=("${compose[@]:1}")
+mvn_verify_model || fail 'The final PostgreSQL native model is invalid; application startup remains blocked.'
 realm_file=${MILVAGO_REALM_FILE:-$root/.local/generated/realm.json}
 if [[ "$realm_file" != /* ]]; then realm_file="$root/${realm_file#./}"; fi
 [[ -f "$realm_file" && ! -L "$realm_file" ]] || fail 'The Keycloak realm file is missing or is a symlink.'
@@ -857,7 +1226,43 @@ printf 'Pulling the verified image and starting Community...\n'
 # Stop an old development mail catcher without removing its captured messages.
 run_docker "${compose[@]}" stop mail || fail 'The development mail service could not be stopped.'
 run_docker "${compose[@]}" pull application gateway
-run_docker "${compose[@]}" up -d database identity
+storage_consumers=(application maintenance projector partitions migrate identity)
+available_services=$(run_docker "${compose[@]}" --profile '*' config --services) || fail 'Storage consumers could not be identified.'
+for optional_consumer in exports historical-worker historical-maintenance identity-maintenance schema-migrate proxy;do
+  if [[ $'\n'"$available_services"$'\n' == *$'\n'"$optional_consumer"$'\n'* ]];then storage_consumers+=("$optional_consumer");fi
+done
+run_docker "${compose[@]}" --profile '*' stop --timeout 120 "${storage_consumers[@]}" || fail 'The old API, identity and storage consumers could not be drained.'
+if (( backup_install_enabled )); then
+  run_docker "${compose[@]}" stop --timeout 120 backup-scheduler || fail 'The backup scheduler could not be drained before final database recreation.'
+fi
+run_docker "${compose[@]}" up -d --no-build --wait --wait-timeout 180 database identity-database || fail 'The two PostgreSQL clusters did not become healthy.'
+mvi_compose=("${compose[@]:1}")
+mvi_run install || fail 'Identity storage installation failed; keep traffic closed and retry with this release.'
+mvi_run check || fail 'Identity storage verification failed; keep traffic closed and retry with this release.'
+# The acknowledged jobs were removed after terminal verification. Keycloak may
+# start without recreating them only after both controller proofs succeeded.
+run_docker "${compose[@]}" up -d --no-deps --no-build --wait --wait-timeout 180 identity || fail 'The verified identity service did not become healthy.'
+database_ready=0
+for attempt in {1..90}; do
+  if run_docker "${compose[@]}" exec -T database pg_isready -h 127.0.0.1 -U postgres -d milvago >/dev/null 2>&1; then database_ready=1; break; fi
+  sleep 1
+done
+(( database_ready )) || fail 'The final PostgreSQL listener did not become ready; role provisioning was not attempted.'
+if (( backup_install_enabled )); then
+  run_docker "${compose[@]}" up -d --no-deps --no-build backup-scheduler || fail 'The backup scheduler could not restart against the final database configuration.'
+fi
+run_docker "${compose[@]}" exec -T database sh -c '
+set -eu
+PGPASSWORD="$POSTGRES_PASSWORD" MILVAGO_PROJECTOR_PASSWORD="$PROJECTOR_PASSWORD" exec psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate \
+  --set=projector_role=milvago_projector --set=database_name=milvago
+' < "$root/deploy/postgres-projector.sql" || fail 'The restricted projection login could not be provisioned; existing credentials were preserved.'
+run_docker "${compose[@]}" exec -T database sh -c '
+set -eu
+PGPASSWORD="$PROJECTOR_PASSWORD" PGCONNECT_TIMEOUT=5 PGOPTIONS="-c statement_timeout=5000" exec psql -X -w -h 127.0.0.1 -U milvago_projector -d milvago -v ON_ERROR_STOP=1 -At -c "SELECT 1"
+' >/dev/null 2>&1 || fail 'The preserved projection login does not accept the configured deployment credential.'
+mvn_admit_database milvago milvago_migration milvago_runtime milvago_projector ||
+  fail 'PostgreSQL native admission failed; keep traffic closed and retry with the authenticated release.'
+[[ "${mvn_admitted:-}" == 1 ]] || fail 'PostgreSQL native admission did not confirm readiness.'
 identity_id=$(run_docker "${compose[@]}" ps -q identity)
 [[ -n "$identity_id" ]] || fail 'The identity container did not start.'
 printf 'Configuring Keycloak redirects and password recovery for %s...\n' "$public_origin"
@@ -992,7 +1397,9 @@ run_docker run --rm --network "container:$identity_id" --user "$(id -u):$(id -g)
   process.exitCode = 1;
 });
 ' || fail 'Keycloak could not be configured for the LAN address and password-only recovery.'
-run_docker "${compose[@]}" up -d --no-build database identity application gateway
+run_docker "${compose[@]}" up --no-deps --force-recreate --no-build --exit-code-from migrate migrate || fail 'The resumable storage migration or instance bootstrap failed; the API remains stopped.'
+prepare_postgres_operations || fail 'PostgreSQL operations preparation failed; the API remains stopped.'
+run_docker "${compose[@]}" up -d --no-build --no-deps database identity application gateway maintenance projector partitions
 # Caddy reads the mounted Caddyfile at startup, so a rerun must reload it.
 run_docker "${compose[@]}" restart gateway || fail 'The Caddy gateway could not reload its configuration.'
 gateway_id=$(run_docker "${compose[@]}" ps -q gateway)
@@ -1000,10 +1407,11 @@ if [[ -z "$gateway_id" ]]; then
   run_docker "${compose[@]}" logs --tail 40 gateway >&2 || true
   fail 'The Caddy gateway did not start.'
 fi
-printf 'Waiting for the Community gateway to become ready...\n'
+printf 'Waiting for Community readiness; storage migration may take up to 30 minutes...\n'
 if ! run_docker run --rm --network host -e "MILVAGO_APP_URL=http://$host_ip:4020" "$NODE_IMAGE" node -e '
 (async () => {
-  for (let attempt = 0; attempt < 45; attempt++) {
+  const deadline = performance.now() + 31 * 60 * 1000;
+  while (performance.now() < deadline) {
     try {
       const response = await fetch(process.env.MILVAGO_APP_URL + "/readyz", {
         signal: AbortSignal.timeout(2000),

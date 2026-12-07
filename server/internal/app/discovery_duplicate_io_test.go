@@ -5,15 +5,48 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+type discoveryDuplicateCommitFailure struct{ calls atomic.Int32 }
+
+type discoveryDuplicateFailureLog struct{ t *testing.T }
+
+func (w discoveryDuplicateFailureLog) Write(value []byte) (int, error) {
+	if bytes.Contains(value, []byte("request failed")) {
+		w.t.Logf("duplicate_fixture_failure deadline=%t canceled=%t engine=%t wasm=%t",
+			bytes.Contains(value, []byte("deadline")), bytes.Contains(value, []byte("canceled")),
+			bytes.Contains(value, []byte("engine")), bytes.Contains(value, []byte("wasm")))
+	}
+	return len(value), nil
+}
+
+func (f *discoveryDuplicateCommitFailure) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.EqualFold(strings.TrimSpace(data.SQL), "commit") {
+		f.calls.Add(1)
+		failed, cancel := context.WithCancel(ctx)
+		cancel()
+		return failed
+	}
+	return ctx
+}
+
+func (*discoveryDuplicateCommitFailure) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {
+}
 
 func TestDiscoveryDuplicateAcknowledgementEndsTransactionBeforeIO(t *testing.T) {
 	f := newObservabilityFixture(t)
+	f.a.log = slog.New(slog.NewTextHandler(discoveryDuplicateFailureLog{t}, nil))
 	ctx := context.Background()
 	credential := randomToken()
 	var device string
@@ -66,6 +99,11 @@ func TestDiscoveryDuplicateAcknowledgementEndsTransactionBeforeIO(t *testing.T) 
 	first := httptest.NewRecorder()
 	f.a.Handler().ServeHTTP(first, request())
 	requireHTTP(t, first, 200)
+	var initialQuotaWindow time.Time
+	var initialCharge int
+	if err = f.admin.QueryRow(ctx, `SELECT window_start,hits FROM device_rate_counters WHERE organization_id=$1 AND device_id=$2 AND route='/v1/discovery/reports'`, f.org, device).Scan(&initialQuotaWindow, &initialCharge); err != nil || initialCharge != 1 {
+		t.Fatal("first report did not commit exactly one admission charge", initialCharge, err)
+	}
 	snapshot := func() map[string]string {
 		out := map[string]string{}
 		for _, table := range []string{"discovery_scans", "discovery_entities", "discovery_identifications", "discovery_events", "discovery_relations", "discovery_coverage", "discovery_communications"} {
@@ -113,8 +151,9 @@ func TestDiscoveryDuplicateAcknowledgementEndsTransactionBeforeIO(t *testing.T) 
 	case <-time.After(5 * time.Second):
 		t.Fatal("duplicate acknowledgement did not reach response I/O")
 	}
-	if f.a.db.Stat().AcquiredConns() != 0 || len(f.a.eventSlots) != 0 {
-		t.Fatal("duplicate acknowledgement retained a transaction or event slot during client I/O", f.a.db.Stat().AcquiredConns(), len(f.a.eventSlots))
+	requireDiscoveryResponsePoolReleased(t, f)
+	if len(f.a.eventSlots) != 0 {
+		t.Fatal("duplicate acknowledgement retained an event slot during client I/O", len(f.a.eventSlots))
 	}
 	probe, err := f.admin.Begin(ctx)
 	if err != nil {
@@ -126,6 +165,9 @@ func TestDiscoveryDuplicateAcknowledgementEndsTransactionBeforeIO(t *testing.T) 
 	}
 	if _, err = probe.Exec(ctx, `SELECT pg_advisory_xact_lock(`+barrierKeySQL+`)`, f.org); err != nil {
 		t.Fatal("duplicate acknowledgement retained the privacy barrier", err)
+	}
+	if _, err = probe.Exec(ctx, recoveryActivationFenceExclusive); err != nil {
+		t.Fatal("duplicate acknowledgement retained the recovery barrier", err)
 	}
 	if err = probe.Commit(ctx); err != nil {
 		t.Fatal(err)
@@ -150,7 +192,54 @@ func TestDiscoveryDuplicateAcknowledgementEndsTransactionBeforeIO(t *testing.T) 
 		}
 	}
 	var charged int
-	if err = f.admin.QueryRow(ctx, `SELECT coalesce(sum(hits),0)::integer FROM rate_counters WHERE family=1 AND key_hash=$1`, hash(device+" /v1/discovery/reports")).Scan(&charged); err != nil || charged != 2 {
+	var quotaWindow time.Time
+	if err = f.admin.QueryRow(ctx, `SELECT window_start,hits FROM device_rate_counters WHERE organization_id=$1 AND device_id=$2 AND route='/v1/discovery/reports'`, f.org, device).Scan(&quotaWindow, &charged); err != nil {
+		t.Fatal(err)
+	}
+	wantCharge := 2
+	if quotaWindow.After(initialQuotaWindow) {
+		wantCharge = 1
+	}
+	if charged != wantCharge || quotaWindow.Before(initialQuotaWindow) {
 		t.Fatal("replay changed independently committed admission charges", charged, err)
+	}
+	// A receipt can be locally visible after an uncertain synchronous commit.
+	// A successful replay must not bypass its own commit. Inject failure at the
+	// actual pgx COMMIT boundary, after the real HTTP handler rereads the receipt.
+	if f.a.ingestDB != nil {
+		t.Fatal("duplicate fixture unexpectedly uses a separate ingestion pool")
+	}
+	fault := &discoveryDuplicateCommitFailure{}
+	cfg := f.a.db.Config().Copy()
+	cfg.ConnConfig.Tracer = fault
+	failedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer failedPool.Close()
+	previousPool := f.a.db
+	f.a.db = failedPool
+	defer func() { f.a.db = previousPool }()
+	failedResponse := httptest.NewRecorder()
+	f.a.Handler().ServeHTTP(failedResponse, request())
+	if failedResponse.Code != http.StatusInternalServerError || fault.calls.Load() != 1 {
+		t.Fatal("duplicate acknowledgement bypassed its failed commit", failedResponse.Code, fault.calls.Load())
+	}
+	if len(f.a.eventSlots) != 0 {
+		t.Fatal("failed duplicate commit retained an admission slot")
+	}
+	// pgx destroys a closed connection asynchronously. Its accounting may still
+	// include that unusable resource briefly, without holding a transaction.
+	cleanupDeadline := time.Now().Add(time.Second)
+	for failedPool.Stat().AcquiredConns() != 0 {
+		if time.Now().After(cleanupDeadline) {
+			t.Fatal("failed duplicate commit did not reclaim its closed pool resource")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for table, after := range snapshot() {
+		if after != before[table] {
+			t.Fatal("failed duplicate commit changed its already retained report", table)
+		}
 	}
 }

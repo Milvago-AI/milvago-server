@@ -50,7 +50,7 @@ ALTER TABLE shadow_events ADD CONSTRAINT shadow_events_decision_reason_check CHE
 // EXCLUSIVE lock, so events keep being written during the scan. It runs at every start until the
 // constraint is validated, so a start interrupted between the two steps finishes the job.
 func validateDecisionReasons(ctx context.Context, pool *pgxpool.Pool) error {
-	tx, e := pool.Begin(ctx)
+	tx, e := beginDatabaseTx(ctx, pool)
 	if e != nil {
 		return e
 	}

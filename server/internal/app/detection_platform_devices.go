@@ -23,8 +23,8 @@ import (
 //     `?identity=aliases` still answers aliases and the name stays sealed at rest.
 //
 // The records are presence events, so the machine is on the row itself and the count
-// is a number of visits. Their window is the organization's own event retention; the
-// answer carries it so the console can say which period it is talking about.
+// is a number of visits. Their window matches the current inventory, at most 31
+// days; the answer discloses it independently of the storage retention policy.
 //
 // What is NOT answered here: the OS account behind a visit. It stays behind the reveal
 // of the conversations view; naming a machine is inventory, naming a person is not.
@@ -40,6 +40,9 @@ func (a *App) knownPlatformDevices(w http.ResponseWriter, r *http.Request, tx pg
 	if p.Config.AggregateOnly {
 		return apiError{403, "aggregate_only", "Aggregate-only reporting is configured: this organization's records never name a machine."}
 	}
+	if e = requireCurrentInventoryPeriod(r.URL.Query()); e != nil {
+		return e
+	}
 	hidden, covered, e := discoveryExclusions(r.Context(), tx)
 	if e != nil {
 		return e
@@ -50,16 +53,28 @@ func (a *App) knownPlatformDevices(w http.ResponseWriter, r *http.Request, tx pg
 		return apiError{404, "platform_not_found", "This platform is not listed by discovery for this organization."}
 	}
 	var retention int
-	if e = tx.QueryRow(r.Context(), `SELECT retention_days FROM settings WHERE organization_id=$1`, s.OrganizationID).Scan(&retention); e != nil {
+	var now time.Time
+	if e = tx.QueryRow(r.Context(), `SELECT retention_days,clock_timestamp() FROM settings WHERE organization_id=$1`, s.OrganizationID).Scan(&retention, &now); e != nil {
 		return e
 	}
-	rows, e := tx.Query(r.Context(), `SELECT e.device_id,d.hostname_ciphertext,count(*) AS visits,max(e.occurred_at) AS last_seen
- FROM shadow_events e
+	retention = min(retention, 31)
+	query := `SELECT e.device_id,d.hostname_ciphertext,count(*) AS visits,max(e.occurred_at) AS last_seen
+ FROM shadow_event_metadata e
  JOIN devices d ON d.id=e.device_id
- WHERE e.detector='presence' AND e.provider=$1
+ WHERE e.detector='presence' AND e.provider=$1 AND e.occurred_at>$2 AND e.occurred_at<=$3
  GROUP BY e.device_id,d.hostname_ciphertext
  ORDER BY visits DESC,last_seen DESC
- LIMIT 200`, host)
+ LIMIT 200`
+	args := []any{host, now.UTC().Add(-time.Duration(retention) * 24 * time.Hour), now.UTC()}
+	if a.config.ProjectorRole != "" && retention >= 1 && retention <= 31 {
+		// Dirty state falls back to current retained facts inside the model
+		// function's statement snapshot, bounded by the same current window.
+		query = `SELECT e.device_id,d.hostname_ciphertext,e.visits,e.last_seen
+ FROM public.read_presence_devices($1,$2,$3,$4) e JOIN public.devices d ON d.organization_id=$1 AND d.id=e.device_id
+ ORDER BY e.visits DESC,e.last_seen DESC,e.device_id LIMIT 200`
+		args = []any{s.OrganizationID, host, now.UTC().Add(-time.Duration(retention) * 24 * time.Hour), now.UTC()}
+	}
+	rows, e := tx.Query(r.Context(), query, args...)
 	if e != nil {
 		return e
 	}

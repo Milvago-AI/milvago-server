@@ -174,7 +174,19 @@ func runDiscoveryLoadProfile(t *testing.T, fleet, objectsPerDevice int, dnsHints
 	f := newObservabilityFixtureWithTracer(t, dbTiming)
 	failureSnapshot := newDiscoveryLoadFailureSnapshot(t)
 	t.Cleanup(func() { dbTiming.logEpoch(t) })
-	t.Logf("RESOURCE PROFILE: CPUs=%d GOMAXPROCS=%d runtime_pool=%d ingest_slots=%d WASM_slots=4", runtime.NumCPU(), runtime.GOMAXPROCS(0), f.a.db.Config().MaxConns, max(1, int(f.a.db.Config().MaxConns)-2))
+	startup, cancelStartup := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := f.a.OpenServingPools(startup); err != nil {
+		cancelStartup()
+		t.Fatal("load fixture could not start production serving pools", err)
+	}
+	cancelStartup()
+	t.Cleanup(f.a.CloseServingPools)
+	_, _, businessSlots := f.a.ingestAdmission.snapshot(false)
+	_, _, technicalSlots := f.a.ingestAdmission.snapshot(true)
+	if f.a.db.Config().MaxConns > controlConnections || f.a.readDB.Config().MaxConns != readConnections || f.a.ingestDB.Config().MaxConns != ingestConnections || businessSlots+technicalSlots != int(ingestConnections) {
+		t.Fatal("load fixture does not use the production connection budget")
+	}
+	t.Logf("RESOURCE PROFILE: CPUs=%d GOMAXPROCS=%d control_pool=%d read_pool=%d ingest_pool=%d business_slots=%d technical_slots=%d WASM_slots=4", runtime.NumCPU(), runtime.GOMAXPROCS(0), f.a.db.Config().MaxConns, f.a.readDB.Config().MaxConns, f.a.ingestDB.Config().MaxConns, businessSlots, technicalSlots)
 	ctx := context.Background()
 	type device struct {
 		ID         string `json:"id"`

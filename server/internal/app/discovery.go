@@ -252,7 +252,11 @@ func (a *App) discoveryApplication(w http.ResponseWriter, r *http.Request, tx pg
 	var count int
 	var status string
 	var first, last any
-	if err := tx.QueryRow(r.Context(), `SELECT count(*),coalesce((SELECT status FROM discovery_reviews WHERE organization_id=$1 AND application_id=$2),'review'),min(first_seen),max(last_seen) FROM `+discoveryInventorySource(s)+` WHERE organization_id=$1 AND application_id=$2 AND expires_at>now()`, s.OrganizationID, id).Scan(&count, &status, &first, &last); err != nil {
+	projected, err := discoveryCurrentInstalled(r.Context(), tx)
+	if err != nil {
+		return err
+	}
+	if err := tx.QueryRow(r.Context(), discoveryApplicationTotalsQuery(s, projected), s.OrganizationID, id).Scan(&count, &status, &first, &last); err != nil {
 		return err
 	}
 	if count == 0 {
@@ -368,7 +372,11 @@ func (a *App) discoverySummary(w http.ResponseWriter, r *http.Request, tx pgx.Tx
 	if k < 1 {
 		k = 1
 	}
-	rows, err := tx.Query(r.Context(), `SELECT application_id,count(DISTINCT device_id) FROM `+discoveryInventorySource(s)+` WHERE organization_id=$1 AND expires_at>now() GROUP BY application_id HAVING count(DISTINCT device_id)>=$2 ORDER BY application_id LIMIT 100`, s.OrganizationID, k)
+	projected, err := discoveryCurrentInstalled(r.Context(), tx)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.Query(r.Context(), discoverySummaryQuery(s, projected), s.OrganizationID, k)
 	if err != nil {
 		return err
 	}

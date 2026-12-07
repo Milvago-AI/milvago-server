@@ -16,7 +16,7 @@ func (a *App) preparePendingInvitation(ctx context.Context, admin *identityAdmin
 	defer cancel()
 	var user string
 	var until time.Time
-	e := a.db.QueryRow(ctx, `INSERT INTO users(subject,email,display_name,identity_type,language,realm,username,pending_invitation_until) VALUES($1,$2,'','local',$3,$4,$2,clock_timestamp()+interval '24 hours') ON CONFLICT(subject) DO NOTHING RETURNING id,pending_invitation_until`, subject, body.Email, body.Language, realm).Scan(&user, &until)
+	e := guardedDatabaseQueryRow(ctx, a.db, `INSERT INTO users(subject,email,display_name,identity_type,language,realm,username,pending_invitation_until) VALUES($1,$2,'','local',$3,$4,$2,clock_timestamp()+interval '24 hours') ON CONFLICT(realm,subject) DO NOTHING RETURNING id,pending_invitation_until`, subject, body.Email, body.Language, realm).Scan(&user, &until)
 	if errors.Is(e, pgx.ErrNoRows) {
 		// An account already used or prepared must not receive a new exemption.
 		return false, nil
@@ -24,7 +24,7 @@ func (a *App) preparePendingInvitation(ctx context.Context, admin *identityAdmin
 	if e != nil {
 		return false, e
 	}
-	tx, e := a.db.Begin(ctx)
+	tx, e := beginDatabaseTx(ctx, a.db)
 	if e != nil {
 		return false, e
 	}
@@ -48,7 +48,7 @@ func (a *App) preparePendingInvitation(ctx context.Context, admin *identityAdmin
 }
 
 func (a *App) expirePendingInvitation(ctx context.Context, user, realm, subject string) error {
-	tx, e := a.db.Begin(ctx)
+	tx, e := beginDatabaseTx(ctx, a.db)
 	if e != nil {
 		return e
 	}

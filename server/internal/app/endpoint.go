@@ -129,6 +129,7 @@ type deviceIdentified struct {
 }
 
 type deviceIdentityKey struct{}
+type groupedHeartbeatPermitKey struct{}
 
 // deviceFirst identifies the device before the handler decodes its body: decoded
 // first, an anonymous 128 KiB body of empty events allocated some two hundred times
@@ -139,6 +140,17 @@ func (a *App) deviceFirst(h http.HandlerFunc) http.HandlerFunc {
 		if e != nil {
 			a.fail(w, e)
 			return
+		}
+		if managed, technical := deviceWorkload(d.route); managed {
+			release, err := a.ingestAdmission.enterRequest(r.Context(), technical, a.workloadCapacity())
+			if err != nil {
+				a.fail(w, err)
+				return
+			}
+			defer release()
+			if d.route == "/v2/heartbeat" {
+				r = r.WithContext(context.WithValue(r.Context(), groupedHeartbeatPermitKey{}, release))
+			}
 		}
 		h(w, r.WithContext(context.WithValue(r.Context(), deviceIdentityKey{}, d)))
 	}
@@ -156,28 +168,28 @@ func (a *App) identifyDevice(r *http.Request) (deviceIdentified, error) {
 		return d, apiError{401, "device_unauthorized", msgDeviceCredentialRequired}
 	}
 	d.digest = hash(strings.TrimPrefix(bearer, "Bearer "))
-	if cached,ok:=a.deviceRouting.get(d.digest,time.Now());ok{
-		d.org,d.id=cached.organization,cached.device
-	}else{
-	if err := a.checkPublicRequest(r, "device-auth", 6000, 60000); err != nil {
-		return d, err
-	}
-	// A live pgx pool can keep retrying connections during a database outage.
-	// Bound admission independently of the collector HTTP timeout.
-	lookup, cancelLookup := context.WithTimeout(r.Context(), 2*time.Second)
-	identityError := a.db.QueryRow(lookup, `SELECT organization_id,device_id FROM device_identity($1)`, d.digest).Scan(&d.org, &d.id)
-	cancelLookup()
-	if e := identityError; e != nil {
-		// Database outages must not revoke the agent's cached authorization.
-		if !errors.Is(e, pgx.ErrNoRows) {
-			if a.log != nil {
-				a.log.Warn("device identity lookup unavailable")
-			}
-			return d, apiError{503, "device_identity_unavailable", "Device authorization is temporarily unavailable."}
+	if cached, ok := a.deviceRouting.get(d.digest, time.Now()); ok {
+		d.org, d.id = cached.organization, cached.device
+	} else {
+		if err := a.checkPublicRequest(r, "device-auth", 6000, 60000); err != nil {
+			return d, err
 		}
-		return d, apiError{401, "device_unauthorized", msgDeviceCredentialRequired}
-	}
-	a.deviceRouting.put(d.digest,d.org,d.id,time.Now())
+		// A live pgx pool can keep retrying connections during a database outage.
+		// Bound admission independently of the collector HTTP timeout.
+		lookup, cancelLookup := context.WithTimeout(r.Context(), 2*time.Second)
+		identityError := a.db.QueryRow(lookup, `SELECT organization_id,device_id FROM device_identity($1)`, d.digest).Scan(&d.org, &d.id)
+		cancelLookup()
+		if e := identityError; e != nil {
+			// Database outages must not revoke the agent's cached authorization.
+			if !errors.Is(e, pgx.ErrNoRows) {
+				if a.log != nil {
+					a.log.Warn("device identity lookup unavailable")
+				}
+				return d, apiError{503, "device_identity_unavailable", "Device authorization is temporarily unavailable."}
+			}
+			return d, apiError{401, "device_unauthorized", msgDeviceCredentialRequired}
+		}
+		a.deviceRouting.put(d.digest, d.org, d.id, time.Now())
 	}
 	// Checked once the device is identified, so the budget cannot be escaped by
 	// presenting a different credential, and before the transaction and the row
@@ -194,8 +206,8 @@ func (a *App) identifyDevice(r *http.Request) (deviceIdentified, error) {
 	if strings.HasPrefix(route, "/v2/update/artifact/") {
 		route = "/v2/update/artifact"
 	}
-	if budget, bounded := deviceBudget[route]; bounded {
-		if err := a.checkIngestRate(r.Context(), d.id+" "+route, budget); err != nil {
+	if _, bounded := deviceBudget[route]; bounded {
+		if err := a.checkDeviceRate(r.Context(), d.org, d.id, d.digest, route); err != nil {
 			return d, err
 		}
 	}
@@ -204,14 +216,18 @@ func (a *App) identifyDevice(r *http.Request) (deviceIdentified, error) {
 }
 
 func (a *App) deviceTx(r *http.Request) (pgx.Tx, string, string, error) {
+	return a.deviceTxWithHeartbeat(r, nil)
+}
+
+func (a *App) deviceTxWithHeartbeat(r *http.Request, comparison *heartbeatComparison) (pgx.Tx, string, string, error) {
 	d, e := a.identifyDevice(r)
 	if e != nil {
 		return nil, "", "", e
 	}
 	org, id, digest, route := d.org, d.id, d.digest, d.route
 	var tx pgx.Tx
-	if route == routeV2Events || route == "/v1/discovery/reports" {
-		tx, e = a.eventTransaction(r.Context(), org)
+	if managed, technical := deviceWorkload(route); managed {
+		tx, e = a.workloadTransaction(r.Context(), org, id, technical)
 	} else {
 		tx, e = tenantTx(r.Context(), a.db, org)
 	}
@@ -225,18 +241,18 @@ func (a *App) deviceTx(r *http.Request) (pgx.Tx, string, string, error) {
 	// enforcement and the v1 events read the policy under it after locking the row,
 	// which deadlocked with a group move or deletion (audit of 2026-09-24).
 	// Event batches read the privacy policy of the device's organization chain first.
-	if route == routeV2Events || route == "/v1/discovery/reports" {
+	if route == routeV2Events || route == "/v1/discovery/reports" || route == "/v1/inventory" || route == "/v2/identity" || route == "/v2/identity/start" {
 		if e = sharedBarrier(r.Context(), tx, org, true); e != nil {
 			tx.Rollback(r.Context())
 			return nil, "", "", e
 		}
 	}
-	if _, e = tx.Exec(r.Context(), `SELECT pg_advisory_xact_lock_shared(7069202)`); e != nil {
-		tx.Rollback(r.Context())
-		return nil, "", "", e
-	}
 	var status string
-	e = tx.QueryRow(r.Context(), `SELECT status FROM devices WHERE id=$1 AND credential_hash=$2 FOR UPDATE`, id, digest).Scan(&status)
+	if comparison == nil {
+		status, e = lockDeviceCredential(r.Context(), tx, id, digest)
+	} else {
+		status, e = lockHeartbeatCredential(r.Context(), tx, id, digest, comparison)
+	}
 	if e != nil || status != "approved" {
 		tx.Rollback(r.Context())
 		if e != nil && !errors.Is(e, pgx.ErrNoRows) {
@@ -305,7 +321,7 @@ func (a *App) devicePolicyRequest(w http.ResponseWriter, r *http.Request) error 
 		return e
 	}
 	signature := ed25519.Sign(a.policyKey(org), raw)
-	if _, e = tx.Exec(r.Context(), `UPDATE devices SET last_seen=now() WHERE id=$1`, id); e != nil {
+	if e = a.touchDevicePresence(r.Context(), tx, org, id); e != nil {
 		return e
 	}
 	if e = tx.Commit(r.Context()); e != nil {
@@ -344,7 +360,7 @@ type InputEvent struct {
 var categoryPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
 
 func validateEvent(v InputEvent, now time.Time) error {
-	if !uuidPattern.MatchString(v.ID) || v.OccurredAt.IsZero() || v.OccurredAt.After(now.Add(5*time.Minute)) || v.OccurredAt.Before(now.AddDate(-1, 0, 0)) {
+	if !validEventIdentityTime(v.ID, v.OccurredAt, now) {
 		return bad("Event identity or timestamp is invalid.")
 	}
 	if !categoryPattern.MatchString(v.Provider) || (v.Action != "observed" && v.Action != "blocked") || v.Source != "browser" || v.Characters < 0 || v.Characters > 10000000 || v.Labels == nil || len(v.Labels) > 16 {
@@ -396,12 +412,12 @@ func (a *App) ingestRequest(w http.ResponseWriter, r *http.Request) error {
 	}
 	for _, v := range body.Events {
 		labels, _ := json.Marshal(v.Labels)
-		if _, e = tx.Exec(r.Context(), `INSERT INTO events(organization_id,device_id,id,occurred_at,provider,action,source,characters,labels) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(organization_id,device_id,id) DO NOTHING`, org, id, v.ID, v.OccurredAt.UTC(), v.Provider, v.Action, v.Source, v.Characters, labels); e != nil {
+		if _, e = tx.Exec(r.Context(), `INSERT INTO events(organization_id,device_id,id,occurred_at,provider,action,source,characters,labels) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`, org, id, v.ID, v.OccurredAt.UTC(), v.Provider, v.Action, v.Source, v.Characters, labels); e != nil {
 			return e
 		}
 		accepted = append(accepted, v.ID)
 	}
-	if _, e = tx.Exec(r.Context(), `UPDATE devices SET last_seen=now() WHERE id=$1`, id); e != nil {
+	if e = a.touchDevicePresence(r.Context(), tx, org, id); e != nil {
 		return e
 	}
 	if e = tx.Commit(r.Context()); e != nil {

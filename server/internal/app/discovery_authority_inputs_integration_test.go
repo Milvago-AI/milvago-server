@@ -139,7 +139,5 @@ func TestDiscoveryAuthorityInputsBatchReturnsLateServerDrainError(t *testing.T) 
 	if err = tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if f.a.db.Stat().AcquiredConns() != 0 {
-		t.Fatal("failed authority batch retained its runtime connection")
-	}
+	requireDiscoveryResponsePoolReleased(t, f)
 }

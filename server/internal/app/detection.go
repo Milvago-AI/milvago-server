@@ -681,6 +681,9 @@ func mutedPlatformSet(ctx context.Context, tx pgx.Tx) (map[string]bool, error) {
 // compare revisions -- and decoding a 26 KiB document strictly, twice, to throw it
 // away was the whole cost of those requests.
 func currentDetectionRaw(ctx context.Context, tx pgx.Tx) (int64, []byte, error) {
+	if snapshot := transactionCatalogSnapshot(ctx, tx); snapshot != nil {
+		return snapshot.readCurrent(ctx, tx)
+	}
 	var rev int64
 	var raw []byte
 	e := tx.QueryRow(ctx, "SELECT revision,content FROM detection_catalogs ORDER BY revision DESC LIMIT 1").Scan(&rev, &raw)
@@ -693,6 +696,10 @@ func currentDetection(ctx context.Context, tx pgx.Tx) (int64, []byte, DetectionC
 		return 0, nil, DetectionContent{}, e
 	}
 	c, e := decodedDetection(raw)
+	if snapshot := transactionCatalogSnapshot(ctx, tx); snapshot != nil && e == nil && snapshot.revision == rev {
+		copy := cloneDetection(c)
+		snapshot.decoded = &copy
+	}
 	return rev, raw, c, e
 }
 func isInstanceOwner(ctx context.Context, tx pgx.Tx, s *Session) bool {
@@ -769,6 +776,9 @@ func (a *App) publishDetectionCatalog(w http.ResponseWriter, r *http.Request, tx
 	return nil
 }
 func (a *App) deviceDetectionCatalog(w http.ResponseWriter, r *http.Request) {
+	// Catalogue delivery touches no temporal facts; its transaction can reuse
+	// plans without caching the credential decision or the returned catalogue.
+	r = r.WithContext(context.WithValue(r.Context(), partitionFreeDeviceSetupKey{}, true))
 	tx, org, _, e := a.deviceTx(r)
 	if e != nil {
 		a.fail(w, e)
@@ -873,15 +883,21 @@ func (a *App) validateDetectorCandidates(b *DetectorBatch, p PrivacyView) error 
 	return nil
 }
 
-func (a *App) acceptDetectorHealth(r *http.Request, tx pgx.Tx, org, device string, batches []DetectorBatch) ([]string, error) {
+func (a *App) acceptDetectorHealth(ctx context.Context, tx pgx.Tx, org, device string, batches []DetectorBatch) ([]string, error) {
 	if len(batches) > 8 {
 		return nil, bad("Too many detector batches.")
 	}
-	ctx := r.Context()
+	if len(batches) == 0 {
+		return []string{}, nil
+	}
 	p, e := a.readPrivacy(ctx, tx, org)
 	if e != nil {
 		return nil, e
 	}
+	return a.acceptDetectorHealthWithPrivacy(ctx, tx, org, device, batches, p)
+}
+
+func (a *App) acceptDetectorHealthWithPrivacy(ctx context.Context, tx pgx.Tx, org, device string, batches []DetectorBatch, p PrivacyView) ([]string, error) {
 	accepted := []string{}
 	now := time.Now()
 	for _, b := range batches {
@@ -910,7 +926,7 @@ func persistDetectorHealthBatch(ctx context.Context, tx pgx.Tx, org, device stri
 	}
 	if tag.RowsAffected() == 0 {
 		var identical bool
-		if e = tx.QueryRow(ctx, "SELECT payload=$4::jsonb FROM detector_health WHERE organization_id=$1 AND device_id=$2 AND id=$3", org, device, b.ID, raw).Scan(&identical); e != nil {
+		if e = tx.QueryRow(ctx, "SELECT public.identical_health_receipt($1,$2,$3,$4::jsonb)", org, device, b.ID, raw).Scan(&identical); e != nil {
 			return false, e
 		}
 		if !identical {
@@ -975,21 +991,10 @@ func (a *App) detectorHealth(w http.ResponseWriter, r *http.Request, tx pgx.Tx, 
 	}
 	window := time.Duration(p.Config.HealthWindowHours) * time.Hour
 	var reporting, approved int64
-	if e = tx.QueryRow(r.Context(), `SELECT (SELECT count(DISTINCT h.device_id) FROM detector_health h JOIN devices d ON d.organization_id=h.organization_id AND d.id=h.device_id WHERE d.status='approved' AND h.received_at>now()-$1::interval),(SELECT count(*) FROM devices WHERE status='approved')`, window).Scan(&reporting, &approved); e != nil {
+	if reporting, approved, e = readHealthTransport(r.Context(), tx, window); e != nil {
 		return e
 	}
-	rows, e := tx.Query(r.Context(), `WITH counters AS (
-  SELECT h.device_id,coalesce((h.payload->>'catalog_revision')::bigint,0) revision,c->>'provider' provider,
-   coalesce((c->>'navigations')::bigint,0) navigations,coalesce((c->>'prompts_network')::bigint,0) network,coalesce((c->>'prompts_dom')::bigint,0) dom,coalesce((c->>'responses_dom')::bigint,0) responses,
-   h.window_end>now()-$1::interval AS current
-  FROM detector_health h CROSS JOIN LATERAL jsonb_array_elements(h.payload->'providers') c
-  WHERE h.window_end>now()-$1::interval-interval '7 days'
-  AND h.window_end<=now()+interval '1 minute')
- SELECT provider,revision,
-  count(DISTINCT device_id) FILTER(WHERE current AND navigations>0),
-  coalesce(sum(navigations) FILTER(WHERE current),0),coalesce(sum(network) FILTER(WHERE current),0),coalesce(sum(dom) FILTER(WHERE current),0),coalesce(sum(responses) FILTER(WHERE current),0),
-  coalesce(sum(network+dom) FILTER(WHERE NOT current),0)
- FROM counters GROUP BY provider,revision ORDER BY provider,revision DESC`, window)
+	rows, e := queryDetectorHealthCounters(r.Context(), tx, s.OrganizationID, p.Config.HealthWindowHours)
 	if e != nil {
 		return e
 	}
@@ -1033,8 +1038,14 @@ func (a *App) detectorHealth(w http.ResponseWriter, r *http.Request, tx pgx.Tx, 
 // its own gates and its own file — candidateDomainDevices in
 // detection_devices_commercial.go — and never widens this listing.
 func (a *App) candidateDomains(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	if e := requireCurrentInventoryPeriod(r.URL.Query()); e != nil {
+		return e
+	}
 	p, e := a.readPrivacy(r.Context(), tx, s.OrganizationID)
 	if e != nil {
+		return e
+	}
+	if e = pinConversationGlobalSourceNowait(r.Context(), tx, s.OrganizationID); e != nil {
 		return e
 	}
 	// Under aggregate-only reporting a platform reached by fewer machines than the
@@ -1048,6 +1059,15 @@ func (a *App) candidateDomains(w http.ResponseWriter, r *http.Request, tx pgx.Tx
 	hidden, covered, e := discoveryExclusions(r.Context(), tx)
 	if e != nil {
 		return e
+	}
+	if a.config.ProjectorRole != "" {
+		var retention int
+		if e = tx.QueryRow(r.Context(), `SELECT retention_days FROM settings WHERE organization_id=$1`, s.OrganizationID).Scan(&retention); e != nil {
+			return e
+		}
+		if retention >= 1 && retention <= maxDataRetentionDays {
+			return readmodelJSONQuery(w, r, tx, candidateDomainsReadmodelsQuery, floor, hidden, covered, p.Config.DiscoveryEnabled, s.OrganizationID, p.Config.IdentityDays)
+		}
 	}
 	return jsonQuery(w, r, tx, candidateDomainsQuery, floor, hidden, covered, p.Config.DiscoveryEnabled)
 }

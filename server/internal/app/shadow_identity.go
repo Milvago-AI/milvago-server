@@ -140,6 +140,10 @@ func (a *App) finishDeviceAssociation(w http.ResponseWriter, r *http.Request, or
 		return e
 	}
 	defer tx.Rollback(r.Context())
+	// Match erasure/rotation order before locking a device or consuming its link.
+	if e = sharedBarrier(r.Context(), tx, org, true); e != nil {
+		return e
+	}
 	var found string
 	if e = tx.QueryRow(r.Context(), `SELECT id FROM devices WHERE id=$1 AND status='approved' FOR UPDATE`, device).Scan(&found); e != nil {
 		return forbidden()
@@ -170,7 +174,7 @@ func (a *App) finishDeviceAssociation(w http.ResponseWriter, r *http.Request, or
 	if tag, e = tx.Exec(r.Context(), "UPDATE collaborators SET team=$2 WHERE id=$1", actor, team); e != nil || tag.RowsAffected() != 1 {
 		return bad("Verified team was not stored.")
 	}
-	if _, e = tx.Exec(r.Context(), `INSERT INTO device_collaborators(organization_id,device_id,collaborator_id,bound_at,expires_at) VALUES($1,$2,$3,$4::timestamptz,$4::timestamptz+interval '8 hours') ON CONFLICT(organization_id,device_id) DO UPDATE SET collaborator_id=excluded.collaborator_id,bound_at=excluded.bound_at,expires_at=excluded.expires_at`, org, device, actor, time.Now().UTC()); e != nil {
+	if e = setVerifiedIdentityBinding(r.Context(), tx, org, device, actor, privacy.Config.IdentityDays); e != nil {
 		return e
 	}
 	if e = audit(r.Context(), tx, org, "collaborator:"+actor, "device.identity.associate", device); e != nil {
@@ -192,8 +196,8 @@ func (a *App) unbindDeviceAssociation(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(r.Context())
 	// Audited only when something was unbound: the log is append-only and a device
 	// repeating the call would otherwise fill it (audit of 2026-09-24).
-	tag, e := tx.Exec(r.Context(), `DELETE FROM device_collaborators WHERE device_id=$1`, device)
-	if e == nil && tag.RowsAffected() > 0 {
+	removed, e := closeVerifiedIdentityBinding(r.Context(), tx, org, device)
+	if e == nil && removed {
 		e = audit(r.Context(), tx, org, "device:"+device, "device.identity.remove", device)
 	}
 	if e == nil {

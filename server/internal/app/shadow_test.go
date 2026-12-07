@@ -505,7 +505,7 @@ func (s *shadowScenarioFixture) observedModel(t *testing.T) {
 	event := s.event
 	batch := s.batch
 	v := event
-	v.ID = "44444444-aaaa-4444-8444-444444444444"
+	v.ID = "45454545-aaaa-4444-8444-444444444444"
 	v.Model = "claude-haiku-4-5-20251001"
 	v.PlatformID = "claude"
 	v.DecisionReason = "model_denied"
@@ -543,7 +543,7 @@ func (s *shadowScenarioFixture) fileNames(t *testing.T) {
 	requireHTTP(t, w, 200)
 	current = getConfig()
 	v := event
-	v.ID = "33333333-aaaa-4333-8333-333333333333"
+	v.ID = "35353535-aaaa-4333-8333-333333333333"
 	v.Files = []string{"synthetic-private.txt"}
 	v.PolicyRevision = current.Revision
 	requireHTTP(t, batch(v), 409)
@@ -947,17 +947,20 @@ func (s *shadowScenarioFixture) endpointOverrides(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &effective)
 	p := effective.Config.Protection
 	p.BlockUploads = true
-	requireHTTP(t, call("PUT", "/api/devices/"+id+"/shadow", map[string]any{"revision": effective.Revision, "config": map[string]any{"protection": p}, "inherit_sections": []string{}}, ""), 200)
+	requireHTTP(t, call("PUT", "/api/devices/"+id+"/shadow", map[string]any{"revision": effective.Revision, "config": map[string]any{"protection": p}, "inherit_sections": []string{}}, ""), 409)
+	collection := effective.Config.Collection
+	collection.ContentRetentionDays++
+	requireHTTP(t, call("PUT", "/api/devices/"+id+"/shadow", map[string]any{"revision": effective.Revision, "config": map[string]any{"collection": collection}, "inherit_sections": []string{}}, ""), 200)
 	w = call("GET", "/api/devices/"+id+"/shadow", nil, "")
 	requireHTTP(t, w, 200)
 	_ = json.Unmarshal(w.Body.Bytes(), &effective)
-	if !effective.Config.Protection.BlockUploads {
+	if effective.Config.Collection.ContentRetentionDays != collection.ContentRetentionDays {
 		t.Fatal("device override not effective")
 	}
-	requireHTTP(t, call("PUT", "/api/devices/"+id+"/shadow", map[string]any{"revision": effective.Revision, "config": map[string]any{}, "inherit_sections": []string{"protection"}}, ""), 200)
+	requireHTTP(t, call("PUT", "/api/devices/"+id+"/shadow", map[string]any{"revision": effective.Revision, "config": map[string]any{}, "inherit_sections": []string{"collection"}}, ""), 200)
 	if Edition == "community" {
 		*cfg = getConfig()
-		requireHTTP(t, call("PUT", "/api/shadow/settings", map[string]any{"revision": cfg.Revision, "config": cfg.Config, "inherit_sections": []string{"protection"}}, ""), 400)
+		requireHTTP(t, call("PUT", "/api/shadow/settings", map[string]any{"revision": cfg.Revision, "config": cfg.Config, "inherit_sections": []string{"collection"}}, ""), 400)
 		return
 	}
 	childID := s.checkOrganizationInheritance(t)
@@ -971,7 +974,7 @@ func (s *shadowScenarioFixture) checkOrganizationInheritance(t *testing.T) strin
 	call, getConfig, cfg, org := s.call, func() ShadowSettings { return s.getConfig(t) }, s.cfg, s.f.org
 	var w *httptest.ResponseRecorder
 	*cfg = getConfig()
-	cfg.Config.Protection.Message = "Synthetic parent policy"
+	cfg.Config.Classification.Browser = []string{"email"}
 	requireHTTP(t, call("PUT", "/api/shadow/settings", map[string]any{"revision": cfg.Revision, "config": cfg.Config, "inherit_sections": []string{}}, ""), 200)
 	w = call("POST", "/api/organizations", map[string]any{"name": "Synthetic child", "parent_id": org}, "")
 	requireHTTP(t, w, 201)
@@ -982,9 +985,9 @@ func (s *shadowScenarioFixture) checkOrganizationInheritance(t *testing.T) strin
 	if !cfg.Capabilities["organization_inheritance"] || len(cfg.InheritSections) != 0 {
 		t.Fatal("new child must advertise inheritance before any section is inherited")
 	}
-	requireHTTP(t, call("PUT", "/api/shadow/settings", map[string]any{"revision": cfg.Revision, "config": cfg.Config, "inherit_sections": []string{"protection"}}, ""), 200)
+	requireHTTP(t, call("PUT", "/api/shadow/settings", map[string]any{"revision": cfg.Revision, "config": cfg.Config, "inherit_sections": []string{"classification"}}, ""), 200)
 	*cfg = getConfig()
-	if cfg.Config.Protection.Message != "Synthetic parent policy" || cfg.InheritedFrom["protection"].OrganizationID != org {
+	if len(cfg.Config.Classification.Browser) != 1 || cfg.Config.Classification.Browser[0] != "email" || cfg.InheritedFrom["classification"].OrganizationID != org {
 		t.Fatal("parent policy not resolved")
 	}
 	return child.ID
@@ -1008,7 +1011,7 @@ func (s *shadowScenarioFixture) checkInheritedContentMFA(t *testing.T, childID s
 	}
 	requireHTTP(t, call("POST", "/api/session/organization", map[string]string{"organization_id": childID}, ""), 200)
 	*cfg = getConfig()
-	requireHTTP(t, call("PUT", "/api/shadow/settings", map[string]any{"revision": cfg.Revision, "config": cfg.Config, "inherit_sections": []string{"protection", "collection"}}, ""), 403)
+	requireHTTP(t, call("PUT", "/api/shadow/settings", map[string]any{"revision": cfg.Revision, "config": cfg.Config, "inherit_sections": []string{"classification", "collection"}}, ""), 403)
 	requireHTTP(t, call("POST", "/api/session/organization", map[string]string{"organization_id": org}, ""), 200)
 	parentConfig = getConfig()
 	parentConfig.Config.Collection.StoreContent = false

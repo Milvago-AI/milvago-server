@@ -13,6 +13,15 @@ import (
 
 func TestDLPPolicyAndHistoricalAttribution(t *testing.T) {
 	f := newDLPFixtureWithoutDefaultRules(t)
+	if _, err := f.admin.Exec(context.Background(), `UPDATE settings SET retention_days=365 WHERE organization_id=$1`, f.org); err != nil {
+		t.Fatal(err)
+	}
+	privacy := defaultPrivacy()
+	privacy.IdentityDays = 7
+	privacyRaw, _ := json.Marshal(privacy)
+	if _, err := f.admin.Exec(context.Background(), `INSERT INTO privacy_settings(organization_id,configuration) VALUES($1,$2) ON CONFLICT(organization_id) DO UPDATE SET configuration=excluded.configuration`, f.org, privacyRaw); err != nil {
+		t.Fatal(err)
+	}
 	credential := randomToken()
 	var device string
 	if err := f.admin.QueryRow(context.Background(), `INSERT INTO devices(organization_id,credential_hash,hostname,platform,version,status,kind,capabilities) VALUES($1,$2,'DLP fixture','test','0.7.0','approved','browser','["dlp-v1"]') RETURNING id`, f.org, hash(credential)).Scan(&device); err != nil {
@@ -46,6 +55,21 @@ func TestDLPPolicyAndHistoricalAttribution(t *testing.T) {
 	requireHTTP(t, f.call("PUT", "/api/dlp/settings", map[string]any{"revision": settings.Revision - 1, "policy": settings.Policy, "inherited": false}, f.csrf), 409)
 	signed := callDevice("GET", "/v4/policy", nil)
 	requireHTTP(t, signed, 200)
+	devicePolicyVersion := func() (int64, string) {
+		t.Helper()
+		var revision int64
+		var writtenBy string
+		if err := f.admin.QueryRow(context.Background(), `SELECT revision,xmin::text FROM public.dlp_device_policy_versions
+WHERE organization_id=$1 AND device_id=$2`, f.org, device).Scan(&revision, &writtenBy); err != nil {
+			t.Fatal(err)
+		}
+		return revision, writtenBy
+	}
+	initialRevision, initialWriter := devicePolicyVersion()
+	requireHTTP(t, callDevice("GET", "/v4/policy", nil), 200)
+	if revision, writer := devicePolicyVersion(); revision != initialRevision || writer != initialWriter {
+		t.Fatalf("unchanged policy rewrote its version: revision %d to %d, transaction %s to %s", initialRevision, revision, initialWriter, writer)
+	}
 	var envelope map[string]string
 	if err := json.Unmarshal(signed.Body.Bytes(), &envelope); err != nil {
 		t.Fatal(err)
@@ -69,11 +93,22 @@ func TestDLPPolicyAndHistoricalAttribution(t *testing.T) {
 	_ = json.Unmarshal(delivered.Config["dlp_fingerprint"], &fingerprint)
 	event := V2Event{ID: "bfe5640b-503d-4c3e-a15d-874091f833df", Kind: "prompt", OccurredAt: time.Now().UTC(), Provider: "claude.ai", Source: "browser", Tool: "chrome", Action: "blocked", Characters: 16, Labels: []string{}, PolicyRevision: delivered.Revision, DLP: &DLPTrace{Fingerprint: fingerprint, Action: "block", Delivery: "not_sent", Decisions: []DLPDecision{{RuleID: "fixture-rule", RuleRevision: 1, RuleName: "Frozen rule name", Mode: "active", Consequence: "block", Condition: "true", Scope: "true", Outcome: "blocked"}}}}
 	requireHTTP(t, callDevice("POST", "/v2/events", map[string]any{"events": []V2Event{event}}), 200)
+	var lifetime float64
+	if err = f.admin.QueryRow(context.Background(), `SELECT extract(epoch FROM expires_at-occurred_at) FROM dlp_decisions WHERE event_id=$1`, event.ID).Scan(&lifetime); err != nil || lifetime != 365*24*3600 {
+		t.Fatal("DLP lifetime was tied to identity or thirty days", lifetime, err)
+	}
 	// The retry is idempotent. No content is necessary for rule attribution.
 	requireHTTP(t, callDevice("POST", "/v2/events", map[string]any{"events": []V2Event{event}}), 200)
 	var count int
 	if err = f.admin.QueryRow(context.Background(), `SELECT count(*) FROM dlp_decisions WHERE event_id=$1`, event.ID).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("decision deduplication: %d %v", count, err)
+	}
+	next := event
+	next.ID = "bfe5640b-503d-4c3e-a15d-874091f833de"
+	requireHTTP(t, callDevice("POST", "/v2/events", map[string]any{"events": []V2Event{event, next}}), 200)
+	if err = f.admin.QueryRow(context.Background(), `SELECT count(*) FROM dlp_decisions
+ WHERE device_id=$1 AND event_id IN ($2,$3) AND policy_fingerprint=$4 AND delivery='not_sent'`, device, event.ID, next.ID, fingerprint).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("batch did not preserve DLP attribution across insert and replay: %d %v", count, err)
 	}
 	detail := f.call("GET", "/api/shadow/events/"+event.ID+"?device_id="+device, nil, "")
 	requireHTTP(t, detail, 200)
@@ -109,6 +144,10 @@ func TestDLPPolicyAndHistoricalAttribution(t *testing.T) {
 	settings.Policy.Rules[0].Name = "Renamed rule"
 	renamed := f.call("PUT", "/api/dlp/settings", map[string]any{"revision": settings.Revision, "policy": settings.Policy, "inherited": false}, f.csrf)
 	requireHTTP(t, renamed, 200)
+	requireHTTP(t, callDevice("GET", "/v4/policy", nil), 200)
+	if revision, writer := devicePolicyVersion(); revision <= initialRevision || writer == initialWriter {
+		t.Fatalf("changed policy did not advance its version: revision %d to %d, transaction %s to %s", initialRevision, revision, initialWriter, writer)
+	}
 	detail = f.call("GET", "/api/shadow/events/"+event.ID+"?device_id="+device, nil, "")
 	requireHTTP(t, detail, 200)
 	if !strings.Contains(detail.Body.String(), "Frozen rule name") || strings.Contains(detail.Body.String(), "Renamed rule") {

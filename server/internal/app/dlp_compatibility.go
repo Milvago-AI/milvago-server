@@ -39,7 +39,11 @@ func (a *App) projectLegacyDLP(r *http.Request, tx pgx.Tx, org, device string, c
 	if sameDLPEnforcement(settings.Policy, migrateLegacyDLP(shadow.Config)) {
 		return shadow.Revision, nil
 	}
-	revision, err := a.enrichDLPPolicy(r, tx, org, device, config, shadow.Revision)
+	var caps []string
+	if err := tx.QueryRow(r.Context(), `SELECT capabilities FROM devices WHERE id=$1`, device).Scan(&caps); err != nil {
+		return 0, err
+	}
+	revision, err := a.enrichDLPPolicy(r, tx, org, device, config, caps, shadow.Revision, settings)
 	if err != nil {
 		return 0, err
 	}
@@ -53,11 +57,7 @@ func (a *App) projectLegacyDLP(r *http.Request, tx pgx.Tx, org, device string, c
 	privacy.Enabled = false
 	config["protection"] = dlpJSON(protection)
 	config["privacy"] = dlpJSON(privacy)
-	var group *string
-	if err = tx.QueryRow(r.Context(), `SELECT group_id FROM devices WHERE id=$1`, device).Scan(&group); err != nil {
-		return 0, err
-	}
-	relevant := dlpPolicyForDevice(settings.Policy, device, group)
+	relevant := dlpPolicyForDevice(settings.Policy, device, settings.deviceGroup)
 	if relevant.Inspection && slices.ContainsFunc(relevant.Rules, func(rule DLPRule) bool {
 		var effect struct {
 			Action string `json:"action"`
