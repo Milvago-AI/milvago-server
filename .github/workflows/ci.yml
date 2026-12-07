@@ -148,7 +148,8 @@ jobs:
 
   discovery-integration:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Package timeouts cover the entire serial suite, including database setup for every test.
+    timeout-minutes: 100
     services:
       database:
         image: postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b
@@ -197,15 +198,15 @@ jobs:
       - run: go run ../scripts/discovery-fixture.go
         working-directory: server
       - name: Verify native privacy pins and migration admission
-        run: go test -race ./internal/app -run '^TestIdentityBindingNative|^TestIdentityBindingProtocol|^TestIdentityBindingIngest|^TestProductionConversationCustody' -count=1 -timeout=3m
+        run: go test -race ./internal/app -run '^TestIdentityBindingNative|^TestIdentityBindingProtocol|^TestIdentityBindingIngest|^TestProductionConversationCustody' -count=1 -timeout=10m
         working-directory: server
       - name: Verify ingestion, retention and content regressions
         working-directory: server
         run: >-
           go test -race ./internal/app
           -run '^Test(ContentEnvelopeDirtyInsertExpiryAndDeleteRemainExact|ContentEnvelopeVersioning|ContentKeysParsing|DLPMatchReadsRejectMalformedScopeAndContractDrift|DatabaseDurabilityGuardKeepsTransactionsAndAutocommitsClosed|HistoricalEventSourceRetentionIncreaseCannotResurrectFrozenPrefix|HistoricalHealthSourceRetentionIncreaseCannotResurrectFrozenPrefix|HistoricalJobsErasureHTTPInvalidatesResultsAndWaitsForBoundedCleanup|HistoricalJobsErasureRefusesWeakenedInvalidatorBeforeAccepting|IdentityBindingBatchRejectsInvalidScopeAndTimes|IngestPipelineContractReadinessAndRepair|IngestQueryCountsKeepsBatchedPrivacyReadsInsideBudget|PrivacyProjections|ConversationGlobalSourceReadHTTPConversationsAndInventoryDeclinePhysicalFence|HealthSourceIndexBuildsOneProtectedLeafPerPassWithRuntimeWrites|HealthSourceIndexRejectsWrongDefinitionAndUnprotectedDefault|PartitionRetirementDrainsDecisionReferencesInBoundedBatches|DLPDecisionLookupResumesAcrossHashPartitions)$'
-          -count=1 -timeout=3m
-      - run: MILVAGO_INVENTORY_LOAD=1 go test ./internal/app -run 'TestDiscovery|TestPrivacyReadLevel|TestRetention|TestTemporalStorage|TestPartitionStatistics|TestIngestRegistry|TestFactStorage|TestHealthStorage|TestDetectorHealthReport|TestPartitionRetirement|TestLegacyStorage|TestIngestAdmission|TestDeviceRate|TestReadmodelOutbox|TestReadmodelWorker|TestPresenceReadmodel|TestBoundedFactPurge|TestBoundedAuxiliaryPurge|TestBoundedAggregateReport|TestBoundedAuthenticationCleanup|TestHeartbeat|TestLoginOutcomeCookie|TestDatabaseSecurityAndHTTP|TestDeviceAuthorizationDatabaseOutage|TestDefaultLanguageIntegration|TestMachineNamesIndependentOfPersonalIdentity|TestDLPMandatory|TestDLPStorage|TestDLPRegistry|TestStorageBackfillTransaction|TestAuditStorage|TestAuditRegistry|TestRuntimeRefusesTablePrivileges|TestEventFactTime|TestPartitionWorker|TestBusinessRetention|TestDLPPolicyAndHistoricalAttribution|TestEventIdentityRetention|TestEraseSubject|TestServingPool|TestEventRegistry|TestStorageBackfill|TestInventoryProjection|TestInventorySearch|TestLegacyConversationPage|TestPaginatedMetadata|TestSharedRate|TestSharedPublicQuota|TestRejectedIngest|TestUpdateReadOnlyResponses|TestAssociationGETEndsTransaction|TestHeartbeatValidationErrors|TestUpdateArtifactErrors|TestIngestionBatchPipeline|TestEventTransactionsPreserveAdmissionCapacity|TestDetectionBuiltin|TestDetectionCatalogPublish|TestPublisherClientDatabase' -count=1 -timeout=8m
+          -count=1 -timeout=10m
+      - run: MILVAGO_INVENTORY_LOAD=1 go test ./internal/app -run 'TestDiscovery|TestPrivacyReadLevel|TestRetention|TestTemporalStorage|TestPartitionStatistics|TestIngestRegistry|TestFactStorage|TestHealthStorage|TestDetectorHealthReport|TestPartitionRetirement|TestLegacyStorage|TestIngestAdmission|TestDeviceRate|TestReadmodelOutbox|TestReadmodelWorker|TestPresenceReadmodel|TestBoundedFactPurge|TestBoundedAuxiliaryPurge|TestBoundedAggregateReport|TestBoundedAuthenticationCleanup|TestHeartbeat|TestLoginOutcomeCookie|TestDatabaseSecurityAndHTTP|TestDeviceAuthorizationDatabaseOutage|TestDefaultLanguageIntegration|TestMachineNamesIndependentOfPersonalIdentity|TestDLPMandatory|TestDLPStorage|TestDLPRegistry|TestStorageBackfillTransaction|TestAuditStorage|TestAuditRegistry|TestRuntimeRefusesTablePrivileges|TestEventFactTime|TestPartitionWorker|TestBusinessRetention|TestDLPPolicyAndHistoricalAttribution|TestEventIdentityRetention|TestEraseSubject|TestServingPool|TestEventRegistry|TestStorageBackfill|TestInventoryProjection|TestInventorySearch|TestLegacyConversationPage|TestPaginatedMetadata|TestSharedRate|TestSharedPublicQuota|TestRejectedIngest|TestUpdateReadOnlyResponses|TestAssociationGETEndsTransaction|TestHeartbeatValidationErrors|TestUpdateArtifactErrors|TestIngestionBatchPipeline|TestEventTransactionsPreserveAdmissionCapacity|TestDetectionBuiltin|TestDetectionCatalogPublish|TestPublisherClientDatabase' -count=1 -timeout=60m
         working-directory: server
 
 
