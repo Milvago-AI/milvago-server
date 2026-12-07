@@ -1048,7 +1048,7 @@ x-public-identity-storage: &public-identity-storage
   user: "65532:65532"
   read_only: true
   cap_drop: [ALL]
-  security_opt: [no-new-privileges:true]
+  security_opt: !override [no-new-privileges:true]
   restart: "no"
   stdin_open: true
   tty: false
@@ -1084,7 +1084,7 @@ services:
   identity-database:
     image: postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b
     command: [postgres, -c, max_connections=48]
-    security_opt: [no-new-privileges:true]
+    security_opt: !override [no-new-privileges:true]
     environment:
       POSTGRES_PASSWORD: \${IDENTITY_DB_ADMIN_PASSWORD:?Run node scripts/local-init.mjs}
       IDENTITY_DB_PASSWORD: \${IDENTITY_DB_PASSWORD:?Run node scripts/local-init.mjs}
@@ -1148,7 +1148,7 @@ services:
     read_only: true
     tmpfs: [/tmp:size=256m]
     cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
+    security_opt: !override [no-new-privileges:true]
     stop_grace_period: 15s
     cpus: 1
     mem_limit: 256m
