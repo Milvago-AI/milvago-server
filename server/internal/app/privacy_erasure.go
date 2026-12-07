@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -28,14 +29,30 @@ CREATE POLICY tenant ON shadow_erased_events
 }
 
 func (a *App) purgeErasedEvents(ctx context.Context, org string) error {
+	for {
+		removed, err := a.purgeErasedEventBatch(ctx, org)
+		if err != nil || removed < 5000 {
+			return err
+		}
+	}
+}
+
+// Release the admission barrier between committed batches. A large expiration
+// wave must not block all device traffic for the duration of the whole purge.
+func (a *App) purgeErasedEventBatch(ctx context.Context, org string) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
 	tx, err := tenantTx(ctx, a.db, org)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	defer tx.Rollback(ctx)
+	defer rollbackReadmodelWork(tx)
+	if err = boundStorageTransaction(ctx, tx); err != nil {
+		return 0, err
+	}
 	chain, err := barrierChain(ctx, tx, org)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// Ingestion validates age after taking the shared barrier. Do not remove a
 	// marker while an already-admitted retry can still use that earlier time.
@@ -45,11 +62,20 @@ func (a *App) purgeErasedEvents(ctx context.Context, org string) error {
 			query = `SELECT pg_advisory_xact_lock(` + barrierKeySQL + `)`
 		}
 		if _, err = tx.Exec(ctx, query, id); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	if _, err = tx.Exec(ctx, `DELETE FROM shadow_erased_events WHERE organization_id=$1 AND expires_at<now()`, org); err != nil {
-		return err
+	// Physical locators are used only within this statement under the exclusive
+	// organization barrier. Include tableoid so no leaf can share another's ctid.
+	tag, err := tx.Exec(ctx, `WITH due AS MATERIALIZED (
+ SELECT e.tableoid,e.ctid FROM public.shadow_erased_events e WHERE e.organization_id=$1 AND e.expires_at<statement_timestamp()
+ ORDER BY e.expires_at LIMIT 5000
+ ) DELETE FROM public.shadow_erased_events e USING due d WHERE e.organization_id=$1 AND e.tableoid=d.tableoid AND e.ctid=d.ctid`, org)
+	if err != nil {
+		return 0, err
 	}
-	return tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }

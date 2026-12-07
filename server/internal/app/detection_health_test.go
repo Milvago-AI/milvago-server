@@ -90,11 +90,19 @@ func detectorHealthState(t *testing.T, out map[string]any, provider string, revi
 
 func (fixture detectorHealthFixture) batch(t *testing.T, ctx context.Context, sample detectorHealthBatch) {
 	t.Helper()
+	fixture.batchReceived(t, ctx, sample, time.Time{})
+}
+
+func (fixture detectorHealthFixture) batchReceived(t *testing.T, ctx context.Context, sample detectorHealthBatch, received time.Time) {
+	t.Helper()
 	end := time.Now().Add(-sample.receivedAgo)
+	if received.IsZero() {
+		received = end
+	}
 	payload, _ := json.Marshal(map[string]any{"id": randomToken(), "tool": "chrome", "extension_version": "0.5.0", "catalog_revision": sample.revision, "catalog_state": "ok",
 		"window_start": end.Add(-time.Hour), "window_end": end,
 		"providers": []map[string]any{{"provider": sample.provider, "navigations": sample.navigations, "prompts_network": sample.network, "prompts_dom": sample.dom, "responses_dom": sample.dom, "candidates": 0}}, "candidates": []any{}})
-	if _, err := fixture.f.admin.Exec(ctx, "INSERT INTO detector_health(organization_id,device_id,id,payload,received_at) VALUES($1,$2,gen_random_uuid(),$3,$4)", fixture.f.org, sample.device, payload, end); err != nil {
+	if _, err := fixture.f.admin.Exec(ctx, "INSERT INTO detector_health(organization_id,device_id,id,payload,received_at) VALUES($1,$2,gen_random_uuid(),$3,$4)", fixture.f.org, sample.device, payload, received); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -157,11 +165,12 @@ func (fixture detectorHealthFixture) assertVerdicts(t *testing.T, ctx context.Co
 
 func (fixture detectorHealthFixture) assertLateDelivery(t *testing.T, ctx context.Context) {
 	for _, device := range fixture.devices {
-		fixture.batch(t, ctx, detectorHealthBatch{device, 99, 72 * time.Hour, "late-provider", 4, 9, 9})
-		fixture.batch(t, ctx, detectorHealthBatch{device, 99, time.Hour, "late-provider", 4, 0, 0})
+		fixture.batchReceived(t, ctx, detectorHealthBatch{device, 99, 72 * time.Hour, "late-provider", 4, 9, 9}, time.Now())
+		fixture.batchReceived(t, ctx, detectorHealthBatch{device, 99, time.Hour, "late-provider", 4, 0, 0}, time.Now())
 	}
-	tag, err := fixture.f.admin.Exec(ctx, "UPDATE detector_health SET received_at=clock_timestamp() WHERE (payload->>'catalog_revision')::int=99")
-	if err != nil || tag.RowsAffected() != 6 {
+	var reports int
+	err := fixture.f.admin.QueryRow(ctx, "SELECT count(*) FROM detector_health WHERE (payload->>'catalog_revision')::int=99").Scan(&reports)
+	if err != nil || reports != 6 {
 		t.Fatal("late receipt fixture missing", err)
 	}
 	if detectorHealthState(t, fixture.report(t, ctx), "late-provider", 99) != "suspect" {

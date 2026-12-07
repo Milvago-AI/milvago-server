@@ -1,0 +1,7 @@
+comment = 'Backend-local advisory lock ownership for Milvago privacy fences'
+default_version = '1.0'
+module_pathname = 'milvago_lockcheck'
+schema = 'pg_catalog'
+relocatable = false
+superuser = true
+trusted = false

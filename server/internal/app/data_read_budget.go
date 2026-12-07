@@ -47,6 +47,15 @@ func dataReadFailure(r *http.Request, err error) error {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) || (errors.As(err, &databaseError) && databaseError.Code == "57014") {
 		return apiError{504, "read_timeout", "The data load took too long. Retry or narrow the selected scope."}
 	}
+	if errors.As(err, &databaseError) && databaseError.Code == "53400" {
+		return apiError{503, "read_capacity", "The selected data exceeds the processing limit. Shorten the period or refine the filters."}
+	}
+	if errors.As(err, &databaseError) && databaseError.Code == "54000" && databaseError.ConstraintName == "milvago_conversation_global_backlog" {
+		return apiError{503, "readmodel_backlog", "The data is being prepared. Retry shortly or narrow the selected scope."}
+	}
+	if errors.As(err, &databaseError) && databaseError.Code == "55000" && (databaseError.ConstraintName == "milvago_conversation_global_coverage" || databaseError.ConstraintName == "milvago_health_not_ready") {
+		return apiError{503, "readmodel_not_ready", "The data is being prepared. Retry shortly."}
+	}
 	return err
 }
 

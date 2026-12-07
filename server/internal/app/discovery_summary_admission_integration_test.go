@@ -278,9 +278,10 @@ func TestDiscoverySummaryAdmissionRevalidatesQueuedBrowserSessions(t *testing.T)
 			case <-time.After(5 * time.Second):
 				t.Fatal("queued credential refusal did not reach response I/O")
 			}
-			if _, entries, _ := summaryTestRefs(&f.a.discoverySummaries, f.org); entries != 0 || f.a.db.Stat().AcquiredConns() != 0 {
-				t.Fatal("credential refusal held resources during I/O")
+			if _, entries, _ := summaryTestRefs(&f.a.discoverySummaries, f.org); entries != 0 {
+				t.Fatal("credential refusal held admission during I/O")
 			}
+			requireDiscoveryResponsePoolReleased(t, f)
 			release()
 			want := 401
 			if mode == "trusted_signin_expired" || mode == "mfa_changed" {

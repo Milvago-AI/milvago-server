@@ -183,9 +183,18 @@ func (a *App) shadowConversations(w http.ResponseWriter, r *http.Request, tx pgx
 	if e != nil {
 		return e
 	}
+	compactKeys, compact := conversationCompactLegacyPageKeys(f)
 	args := append([]any{}, f.Args...)
+	if compact {
+		// Bind the authorized tenant as a value as well as retaining the GUC/RLS
+		// check. The planner can then use this tenant's actual fact statistics.
+		args = append(args, s.OrganizationID)
+	}
 	args, cursorWhere, e := conversationCursorFilter(r, args)
 	if e != nil {
+		return e
+	}
+	if e = pinConversationGlobalSourceNowait(r.Context(), tx, s.OrganizationID); e != nil {
 		return e
 	}
 	// Everything the page and its count share. The count query reuses it verbatim so
@@ -198,16 +207,34 @@ func (a *App) shadowConversations(w http.ResponseWriter, r *http.Request, tx pgx
 	keys := legacyConversationPageKeys(f) + `, list_groups AS (
 	 SELECT organization_id,device_id,group_key,max(occurred_at) AS last_at FROM conversation_keys
 	 GROUP BY organization_id,device_id,group_key HAVING count(*) FILTER(WHERE kind IN ('prompt','response'))>0)`
+	if compact {
+		keys = compactKeys
+		// The policy floor is resolved at execution, so its estimate can badly
+		// underprice sorting every header. Keep this group reduction hashable.
+		if _, e = tx.Exec(r.Context(), `SET LOCAL enable_sort=off`); e != nil {
+			return e
+		}
+	}
 	countQuery := keys + ` SELECT count(*) FROM list_groups`
 	countProjection, totalColumn := "", ""
 	if cursorWhere == "" {
 		countProjection, totalColumn = ",count(*) OVER() AS total", ",g.total"
 	}
 	keys += ", list_page AS MATERIALIZED (SELECT g.*" + countProjection + " FROM list_groups g" + cursorWhere +
-		fmt.Sprintf(` ORDER BY g.last_at DESC,g.device_id DESC,g.group_key DESC LIMIT $%d OFFSET $%d)`, len(args)-1, len(args)) +
-		`, page_keys AS MATERIALIZED (SELECT k.* FROM conversation_keys k JOIN list_page p
+		fmt.Sprintf(` ORDER BY g.last_at DESC,g.device_id DESC,g.group_key DESC LIMIT $%d OFFSET $%d)`, len(args)-1, len(args))
+	if compact {
+		keys += conversationCompactPageEventKeys(f)
+	} else {
+		keys += `, page_keys AS MATERIALIZED (SELECT k.* FROM conversation_keys k JOIN list_page p
 		 ON p.organization_id=k.organization_id AND p.device_id=k.device_id AND p.group_key=k.group_key)`
-	groups := keys + `, keyed AS (SELECT e.organization_id,e.id,e.device_id,e.occurred_at,e.kind,e.action,e.model,e.effort,e.session,jsonb_array_length(e.files)>0 AS has_files,` + dlpHasEvidenceProjection + ` AS has_dlp,k.group_key FROM page_keys k` + conversationPageEventLookup("k", "id", "occurred_at") + `),
+	}
+	keyedFrom := " FROM page_keys k" + conversationPeriodPageEventLookup("k", "id", "occurred_at")
+	hasFiles := "jsonb_array_length(e.files)>0"
+	if compact {
+		keyedFrom = " FROM page_keys k CROSS JOIN LATERAL (SELECT k.*) e"
+		hasFiles = "e.has_files"
+	}
+	groups := keys + `, keyed_metadata AS MATERIALIZED (SELECT e.organization_id,e.id,e.device_id,e.occurred_at,e.kind,e.action,e.model,e.effort,e.session,` + hasFiles + ` AS has_files,k.group_key` + keyedFrom + `)` + conversationPageDLPKeys() + `,
 	g AS (SELECT organization_id,device_id,group_key,min(occurred_at) AS started_at,max(occurred_at) AS last_at,
 		count(*) FILTER (WHERE kind='prompt') AS prompts,
 		count(*) FILTER (WHERE kind='response') AS responses,
@@ -238,7 +265,7 @@ func (a *App) shadowConversations(w http.ResponseWriter, r *http.Request, tx pgx
 	`
 	groups += `, paged AS MATERIALIZED (SELECT g.*` + strings.ReplaceAll(totalColumn, "g.", "p.") + ` FROM g JOIN list_page p ON p.organization_id=g.organization_id AND p.device_id=g.device_id AND p.group_key=g.group_key)`
 	query := groups + ` SELECT ` + shadowProjection + `,g.group_key,g.started_at,g.last_at,g.prompts,g.responses,g.navigations,g.blocked,g.redirected,coalesce(g.has_attachment,false),coalesce(g.model,''),coalesce(g.effort,''),coalesce(g.session,''),g.dlp_events` + totalColumn + `
-	FROM paged g` + conversationPageEventLookup("g", "latest", "last_at") + `
+	FROM paged g` + conversationPeriodPageEventLookup("g", "latest", "last_at") + `
 	JOIN devices d ON d.organization_id=e.organization_id AND d.id=e.device_id
 	LEFT JOIN collaborators c ON c.organization_id=e.organization_id AND c.id=e.collaborator_id ORDER BY g.last_at DESC,g.device_id DESC,g.group_key DESC`
 	rows, e := tx.Query(r.Context(), query, args...)
@@ -310,7 +337,17 @@ func protectShadowDetail(r *http.Request, tx pgx.Tx, v *ShadowEventView) error {
 		return nil
 	}
 	var live bool
-	if e := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=$1 AND organization_id=$2 AND user_id=$3 AND expires_at>clock_timestamp() FOR SHARE)`, s.TokenHash, s.OrganizationID, s.UserID).Scan(&live); e != nil {
+	guard, err := identityErasureDisclosureGuard(r, tx, v.ActorID)
+	if err != nil {
+		return err
+	}
+	query := `SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=$1 AND organization_id=$2 AND user_id=$3 AND expires_at>clock_timestamp() FOR SHARE)`
+	args := []any{s.TokenHash, s.OrganizationID, s.UserID}
+	if guard {
+		query = `SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=$1 AND organization_id=$2 AND user_id=$3 AND expires_at>clock_timestamp() AND NOT public.identity_erasure_pending($2,$4) FOR SHARE)`
+		args = append(args, v.ActorID)
+	}
+	if e := tx.QueryRow(r.Context(), query, args...).Scan(&live); e != nil {
 		return e
 	}
 	if live {
@@ -339,7 +376,7 @@ func (a *App) revealConversationMessage(r *http.Request, tx pgx.Tx, s *Session, 
 		return false, nil
 	}
 	var encrypted []byte
-	if e := tx.QueryRow(r.Context(), `SELECT encrypted FROM shadow_content WHERE event_id=$1 AND device_id=$2 AND expires_at>now()`, m.ID, m.DeviceID).Scan(&encrypted); e != nil {
+	if e := tx.QueryRow(r.Context(), `SELECT encrypted FROM shadow_content WHERE event_id=$1 AND device_id=$2 AND event_occurred_at=$3 AND expires_at>now()`, m.ID, m.DeviceID, m.OccurredAt).Scan(&encrypted); e != nil {
 		// Expiry can land between the projection and this read; the honest
 		// answer is then that no text is retained, not a failure.
 		if e != pgx.ErrNoRows {
@@ -408,6 +445,7 @@ func auditConversationSubjects(r *http.Request, tx pgx.Tx, subjects map[string]i
 
 type conversationDetailRequest struct {
 	key, device, where string
+	grouped            bool
 	limit              int
 	args               []any
 }
@@ -454,7 +492,7 @@ func parseConversationDetailRequest(r *http.Request) (conversationDetailRequest,
 		where += fmt.Sprintf(" AND (e.occurred_at,e.id)<($%d,$%d::uuid)", len(args)-1, len(args))
 	}
 	args = append(args, limit+1)
-	return conversationDetailRequest{key: q.Get("key"), device: device, where: where, limit: limit, args: args}, nil
+	return conversationDetailRequest{key: q.Get("key"), device: device, where: where, limit: limit, args: args, grouped: conversation != ""}, nil
 }
 
 func (a *App) shadowConversation(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
@@ -465,9 +503,16 @@ func (a *App) shadowConversation(w http.ResponseWriter, r *http.Request, tx pgx.
 	if e != nil {
 		return e
 	}
+	if e = pinConversationGlobalSourceNowait(r.Context(), tx, s.OrganizationID); e != nil {
+		return e
+	}
 	device, limit, args, where := request.device, request.limit, request.args, request.where
-	rows, e := tx.Query(r.Context(), conversationKeys("device_id=$1")+`SELECT `+shadowProjection+shadowJoins+` JOIN conversation_keys k ON k.device_id=e.device_id AND k.id=e.id WHERE `+where+
-		fmt.Sprintf(` ORDER BY e.occurred_at DESC,e.id DESC LIMIT $%d`, len(args)), args...)
+	keys, pageFrom := "", " FROM shadow_event_metadata e"
+	if request.grouped {
+		keys = conversationKeys("device_id=$1")
+		pageFrom += " JOIN conversation_keys k ON k.device_id=e.device_id AND k.id=e.id"
+	}
+	rows, e := tx.Query(r.Context(), conversationDetailPageQuery(keys, pageFrom, where, len(args)), args...)
 	if e != nil {
 		return e
 	}

@@ -1,0 +1,68 @@
+# One repository per independent host. Prepare its private material on stdin
+# before starting the server. Another Compose project on this host is not a site.
+x-repository: &repository
+  image: ${MILVAGO_BACKUP_IMAGE:?Configure the verified backup image digest}
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  environment: {}
+  cpus: 2
+  mem_limit: 512m
+  memswap_limit: 512m
+  pids_limit: 64
+  tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=128m"]
+  logging:
+    driver: local
+    options: {max-size: 4m, max-file: "1", compress: "false"}
+
+services:
+  backup-repository-bootstrap:
+    <<: *repository
+    profiles: [backup-prepare]
+    command: [materialize-repository]
+    network_mode: none
+    restart: "no"
+    stdin_open: true
+    mem_limit: 128m
+    memswap_limit: 128m
+    volumes:
+      - type: volume
+        source: repository-credentials
+        target: /run/pgbackrest
+
+  backup-repository-check:
+    <<: *repository
+    command: [check-repository]
+    network_mode: none
+    restart: "no"
+    volumes:
+      - type: volume
+        source: repository-credentials
+        target: /run/pgbackrest
+        read_only: true
+        volume: {nocopy: true}
+
+  backup-repository:
+    <<: *repository
+    command: [serve-repository]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    ports:
+      - "${MILVAGO_BACKUP_BIND_ADDRESS:?Configure the repository listen address}:${MILVAGO_BACKUP_PORT:-8432}:8432"
+    volumes:
+      - type: volume
+        source: repository-credentials
+        target: /run/pgbackrest
+        read_only: true
+        volume: {nocopy: true}
+      - type: volume
+        source: repository-data
+        target: /var/lib/pgbackrest
+    depends_on:
+      backup-repository-check: {condition: service_completed_successfully}
+
+volumes:
+  repository-credentials:
+    name: ${COMPOSE_PROJECT_NAME}_repository_credentials_${MILVAGO_BACKUP_GENERATION:?Prepare private repository credentials}
+  repository-data: {}

@@ -138,7 +138,7 @@ func (a *App) setupSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, csrf := randomToken(), randomToken()
-	if _, e := a.db.Exec(r.Context(), `INSERT INTO setup_sessions(id_hash,csrf,expires_at) VALUES($1,$2,now()+interval '30 minutes')`, hash(id), csrf); e != nil {
+	if _, e := guardedDatabaseExec(r.Context(), a.db, `INSERT INTO setup_sessions(id_hash,csrf,expires_at) VALUES($1,$2,now()+interval '30 minutes')`, hash(id), csrf); e != nil {
 		a.fail(w, e)
 		return
 	}
@@ -630,7 +630,7 @@ func (a *App) completeSetup(ctx context.Context, body setupRequest) (err error) 
 	// alike, and left an account that blocked every later attempt (2026-09-24).
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
-	tx, e := a.db.Begin(ctx)
+	tx, e := beginDatabaseTx(ctx, a.db)
 	if e != nil {
 		return e
 	}

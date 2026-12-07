@@ -69,7 +69,7 @@ func (a *App) recordLoginDeviceTrust(w http.ResponseWriter, r *http.Request) err
 	if e := decode(w, r, &body); e != nil {
 		return e
 	}
-	result, e := a.db.Exec(r.Context(), `UPDATE login_attempts SET remember_device=$3 WHERE state_hash=$1 AND binding_hash=$2 AND expires_at>now() AND allow_trusted_device AND association_device IS NULL`, hash(state), hash(cookie.Value), body.Remember)
+	result, e := guardedDatabaseExec(r.Context(), a.db, `UPDATE login_attempts SET remember_device=$3 WHERE state_hash=$1 AND binding_hash=$2 AND expires_at>now() AND allow_trusted_device AND association_device IS NULL`, hash(state), hash(cookie.Value), body.Remember)
 	if e != nil {
 		return e
 	}

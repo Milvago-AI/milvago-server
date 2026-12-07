@@ -240,6 +240,8 @@ func (p *projectionFixture) routes() []projectionRoute {
 		{pattern: "PUT /api/members/{id}/language", exempt: "mutation"},
 		{pattern: "DELETE /api/members/{id}", exempt: "mutation"},
 		{pattern: "GET /api/audit", path: "/api/audit", expect: 200},
+		{pattern: "GET /api/history/capabilities", path: "/api/history/capabilities", expect: 200, optional: true},
+		{pattern: "GET /api/history/jobs/{id}/pages/{page}/content/{device}/{event}", path: "/api/history/jobs/00000000-0000-4000-8000-000000000001/pages/0/content/" + p.device + "/" + p.event, expect: 404, optional: true},
 		{pattern: "GET /api/settings", path: "/api/settings", expect: 200},
 		{pattern: "PUT /api/settings", exempt: "mutation"},
 		{pattern: "PUT /api/license", exempt: "mutation"},
@@ -259,6 +261,7 @@ func (p *projectionFixture) routes() []projectionRoute {
 		{pattern: "PUT /api/privacy", exempt: "mutation"},
 		{pattern: "POST /api/subjects/{id}/reveal", exempt: "discloses by design under identity.reveal, fresh MFA and audit; covered by TestPrivacyIntegration"},
 		{pattern: "DELETE /api/subjects/{id}", exempt: "mutation"},
+		{pattern: "GET /api/subjects/{id}/erasure", path: "/api/subjects/" + p.subject + "/erasure", expect: 503},
 		{pattern: "POST /api/privacy/alias-key/rotate", exempt: "mutation"},
 		{pattern: "POST " + mcpPath, exempt: "answers an API key, never a browser session: the sweep's console actors cannot reach it, and what it may disclose is settled per tool by the key's own permissions; covered by TestMCPToolCatalogMatchesConsoleRoutes and the mcp_*_commercial tests", optional: true},
 		{pattern: "GET /api/shadow/aggregate", path: "/api/shadow/aggregate", expect: 200, legitimate: []string{p.s.team}},
@@ -291,59 +294,59 @@ func (p *projectionFixture) routes() []projectionRoute {
 		{pattern: "POST /api/organizations/{id}/deployment-key/rotate", exempt: "mutation", optional: true},
 		{pattern: "POST /api/organizations/{id}/deployment-key/revoke", exempt: "mutation", optional: true},
 		{pattern: "GET /api/model-access/status", path: "/api/model-access/status", optional: true},
-        {pattern:"GET /api/dlp/settings",path:"/api/dlp/settings",expect:200},
-        {pattern:"PUT /api/dlp/settings",exempt:"mutation"},
-        {pattern:"GET /api/groups/{id}/dlp",path:"/api/groups/"+p.group+"/dlp",expect:200},
-        {pattern:"PUT /api/groups/{id}/dlp",exempt:"mutation"},
-        {pattern:"GET /api/devices/{id}/dlp",path:"/api/devices/"+p.device+"/dlp",expect:200},
-        {pattern:"PUT /api/devices/{id}/dlp",exempt:"mutation"},
-        {pattern:"POST /api/dlp/compile",exempt:"pure bounded compilation; tested by TestDLPEngineRejectsHostileShapesAndDoesNotLeakPreviousMemory"},
-        {pattern:"POST /api/dlp/evaluate",exempt:"pure sample evaluation without persisted content; tested by TestDLPEngineCanonicalLanguageAndSimulation"},
-        {pattern:"GET /api/dlp/status",path:"/api/dlp/status",expect:200},
-        {pattern:"GET /api/dlp/decisions",path:"/api/dlp/decisions",expect:200},
-        {pattern:"GET /api/discovery/summary",path:"/api/discovery/summary",expect:200},
-        {pattern: "GET /api/discovery/inventory", path: "/api/discovery/inventory", expect: 200},
+		{pattern: "GET /api/dlp/settings", path: "/api/dlp/settings", expect: 200},
+		{pattern: "PUT /api/dlp/settings", exempt: "mutation"},
+		{pattern: "GET /api/groups/{id}/dlp", path: "/api/groups/" + p.group + "/dlp", expect: 200},
+		{pattern: "PUT /api/groups/{id}/dlp", exempt: "mutation"},
+		{pattern: "GET /api/devices/{id}/dlp", path: "/api/devices/" + p.device + "/dlp", expect: 200},
+		{pattern: "PUT /api/devices/{id}/dlp", exempt: "mutation"},
+		{pattern: "POST /api/dlp/compile", exempt: "pure bounded compilation; tested by TestDLPEngineRejectsHostileShapesAndDoesNotLeakPreviousMemory"},
+		{pattern: "POST /api/dlp/evaluate", exempt: "pure sample evaluation without persisted content; tested by TestDLPEngineCanonicalLanguageAndSimulation"},
+		{pattern: "GET /api/dlp/status", path: "/api/dlp/status", expect: 200},
+		{pattern: "GET /api/dlp/decisions", path: "/api/dlp/decisions", expect: 200},
+		{pattern: "GET /api/discovery/summary", path: "/api/discovery/summary", expect: 200},
+		{pattern: "GET /api/discovery/inventory", path: "/api/discovery/inventory", expect: 200},
 		{path: "/api/discovery/inventory?query=" + url.QueryEscape(p.s.host) + "&regex=query&identity=aliases", expect: 200},
 		{path: "/api/discovery/inventory?device=" + url.QueryEscape(p.s.host) + "&regex=device&identity=aliases", expect: 200},
-		{pattern:"GET /api/discovery/applications",path:"/api/discovery/applications",expect:200},
-        {pattern:"GET /api/discovery/applications/{id}",path:"/api/discovery/applications/fixture",expect:404},
-        {pattern:"GET /api/discovery/applications/{id}/instances",path:"/api/discovery/applications/fixture/instances",expect:200},
-        {pattern:"PUT /api/discovery/applications/{id}/review",exempt:"mutation"},
-        {pattern:"GET /api/discovery/environments",path:"/api/discovery/environments",expect:200},
-        {pattern:"GET /api/discovery/environments/{id}",path:"/api/discovery/environments/vm%2Ffixture?device_id="+p.device,expect:404},
-        {pattern:"GET /api/discovery/environments/{id}/evidence",path:"/api/discovery/environments/vm%2Ffixture/evidence?device_id="+p.device+"&scope=host",expect:404},
-        {pattern:"GET /api/discovery/events",path:"/api/discovery/events",expect:200},
-        {pattern:"GET /api/discovery/evidence/{id}",path:"/api/discovery/evidence/"+p.event,expect:404},
-        {pattern:"GET /api/discovery/coverage",path:"/api/discovery/coverage",expect:200},
-        {pattern:"GET /api/discovery/settings",path:"/api/discovery/settings",expect:200},
-        {pattern:"PUT /api/discovery/settings",exempt:"mutation"},
-        {pattern:"GET /api/discovery/catalog",path:"/api/discovery/catalog",expect:200},
-        {pattern:"GET /api/discovery/catalog/draft",path:"/api/discovery/catalog/draft",expect:200},
-        {pattern:"PUT /api/discovery/catalog/draft",exempt:"mutation"},
-        {pattern:"POST /api/discovery/catalog/compile",exempt:"pure bounded compilation; TestDiscoveryFactoryAndYAMLValidation"},
-        {pattern:"POST /api/discovery/catalog/evaluate",exempt:"pure bounded simulation; TestDiscoveryVMNetworkDoesNotIdentifyGuestApplication"},
-        {pattern:"POST /api/discovery/catalog/publish",exempt:"mutation"},
-        {pattern:"GET /api/discovery/runs",path:"/api/discovery/runs",expect:200},
-        {pattern:"GET /api/discovery/runs/{id}",path:"/api/discovery/runs/"+p.event,expect:404},
-        {pattern:"POST /api/discovery/runs",exempt:"mutation"},
-        {pattern:"POST /api/discovery/runs/{id}/cancel",exempt:"mutation"},
-        {pattern:"GET /api/discovery/applications/{id}/locations",path:"/api/discovery/applications/fixture/locations",expect:200},
-        {pattern:"GET /api/discovery/devices/{id}/system-binding",path:"/api/discovery/devices/"+p.device+"/system-binding",expect:409},
-        {pattern:"GET /api/ai-governance/systems",path:"/api/ai-governance/systems",expect:200},
-        {pattern:"POST /api/ai-governance/systems/validate",exempt:"bounded declarative registry validation; TestAIGovernanceRegistry"},
-        {pattern:"PUT /api/ai-governance/systems",exempt:"mutation"},
-        {pattern:"GET /api/ai-governance/framework",path:"/api/ai-governance/framework",expect:200},
-        {pattern:"GET /api/ai-governance/policy",path:"/api/ai-governance/policy",expect:200},
-        {pattern:"POST /api/ai-governance/validate",exempt:"bounded declarative policy validation; TestAIGovernance"},
-        {pattern:"PUT /api/ai-governance/policy",exempt:"mutation"},
-        {pattern:"GET /api/ai-governance/effective",path:"/api/ai-governance/effective?device_id="+p.device+"&application_id=fixture",expect:200},
-        {pattern:"GET /api/ai-governance/approval-options",path:"/api/ai-governance/approval-options?device_id="+p.device+"&application_id=fixture",expect:200},
-        {pattern:"GET /api/ai-governance/exceptions",path:"/api/ai-governance/exceptions?device_id="+p.device,expect:200},
-        {pattern:"POST /api/ai-governance/exceptions",exempt:"mutation"},
-        {pattern:"POST /api/ai-governance/exceptions/{id}/revoke",exempt:"mutation"},
-        {pattern:"GET /api/ai-governance/history",path:"/api/ai-governance/history",expect:200},
+		{pattern: "GET /api/discovery/applications", path: "/api/discovery/applications", expect: 200},
+		{pattern: "GET /api/discovery/applications/{id}", path: "/api/discovery/applications/fixture", expect: 404},
+		{pattern: "GET /api/discovery/applications/{id}/instances", path: "/api/discovery/applications/fixture/instances", expect: 200},
+		{pattern: "PUT /api/discovery/applications/{id}/review", exempt: "mutation"},
+		{pattern: "GET /api/discovery/environments", path: "/api/discovery/environments", expect: 200},
+		{pattern: "GET /api/discovery/environments/{id}", path: "/api/discovery/environments/vm%2Ffixture?device_id=" + p.device, expect: 404},
+		{pattern: "GET /api/discovery/environments/{id}/evidence", path: "/api/discovery/environments/vm%2Ffixture/evidence?device_id=" + p.device + "&scope=host", expect: 404},
+		{pattern: "GET /api/discovery/events", path: "/api/discovery/events", expect: 200},
+		{pattern: "GET /api/discovery/evidence/{id}", path: "/api/discovery/evidence/" + p.event, expect: 404},
+		{pattern: "GET /api/discovery/coverage", path: "/api/discovery/coverage", expect: 200},
+		{pattern: "GET /api/discovery/settings", path: "/api/discovery/settings", expect: 200},
+		{pattern: "PUT /api/discovery/settings", exempt: "mutation"},
+		{pattern: "GET /api/discovery/catalog", path: "/api/discovery/catalog", expect: 200},
+		{pattern: "GET /api/discovery/catalog/draft", path: "/api/discovery/catalog/draft", expect: 200},
+		{pattern: "PUT /api/discovery/catalog/draft", exempt: "mutation"},
+		{pattern: "POST /api/discovery/catalog/compile", exempt: "pure bounded compilation; TestDiscoveryFactoryAndYAMLValidation"},
+		{pattern: "POST /api/discovery/catalog/evaluate", exempt: "pure bounded simulation; TestDiscoveryVMNetworkDoesNotIdentifyGuestApplication"},
+		{pattern: "POST /api/discovery/catalog/publish", exempt: "mutation"},
+		{pattern: "GET /api/discovery/runs", path: "/api/discovery/runs", expect: 200},
+		{pattern: "GET /api/discovery/runs/{id}", path: "/api/discovery/runs/" + p.event, expect: 404},
+		{pattern: "POST /api/discovery/runs", exempt: "mutation"},
+		{pattern: "POST /api/discovery/runs/{id}/cancel", exempt: "mutation"},
+		{pattern: "GET /api/discovery/applications/{id}/locations", path: "/api/discovery/applications/fixture/locations", expect: 200},
+		{pattern: "GET /api/discovery/devices/{id}/system-binding", path: "/api/discovery/devices/" + p.device + "/system-binding", expect: 409},
+		{pattern: "GET /api/ai-governance/systems", path: "/api/ai-governance/systems", expect: 200},
+		{pattern: "POST /api/ai-governance/systems/validate", exempt: "bounded declarative registry validation; TestAIGovernanceRegistry"},
+		{pattern: "PUT /api/ai-governance/systems", exempt: "mutation"},
+		{pattern: "GET /api/ai-governance/framework", path: "/api/ai-governance/framework", expect: 200},
+		{pattern: "GET /api/ai-governance/policy", path: "/api/ai-governance/policy", expect: 200},
+		{pattern: "POST /api/ai-governance/validate", exempt: "bounded declarative policy validation; TestAIGovernance"},
+		{pattern: "PUT /api/ai-governance/policy", exempt: "mutation"},
+		{pattern: "GET /api/ai-governance/effective", path: "/api/ai-governance/effective?device_id=" + p.device + "&application_id=fixture", expect: 200},
+		{pattern: "GET /api/ai-governance/approval-options", path: "/api/ai-governance/approval-options?device_id=" + p.device + "&application_id=fixture", expect: 200},
+		{pattern: "GET /api/ai-governance/exceptions", path: "/api/ai-governance/exceptions?device_id=" + p.device, expect: 200},
+		{pattern: "POST /api/ai-governance/exceptions", exempt: "mutation"},
+		{pattern: "POST /api/ai-governance/exceptions/{id}/revoke", exempt: "mutation"},
+		{pattern: "GET /api/ai-governance/history", path: "/api/ai-governance/history", expect: 200},
 
-        {pattern: "GET /api/shadow/settings", path: "/api/shadow/settings", expect: 200},
+		{pattern: "GET /api/shadow/settings", path: "/api/shadow/settings", expect: 200},
 		{pattern: "PUT /api/shadow/settings", exempt: "mutation"},
 		{pattern: "GET /api/devices/{id}/shadow", path: "/api/devices/" + p.device + "/shadow", expect: 200},
 		{pattern: "PUT /api/devices/{id}/shadow", exempt: "mutation"},
@@ -438,6 +441,47 @@ func (p *projectionFixture) sweepRoute(t *testing.T, label string, aggregateOnly
 		allowed = append(allowed, p.s.file)
 	}
 	p.scan(t, label+": "+actor+" GET "+r.path, w.Body.Bytes(), allowed...)
+}
+
+func TestPrivacyHistoricalEventContentProjection(t *testing.T) {
+	p, id, event, _ := historicalContentHTTPFixture(t, true)
+	route := projectionRoute{pattern: "GET /api/history/jobs/{id}/pages/{page}/content/{device}/{event}",
+		path: "/api/history/jobs/" + id + "/pages/0/content/" + p.device + "/" + event, expect: 200}
+	if !p.registered()[route.pattern] {
+		t.Fatal("historical content route was not registered")
+	}
+	for _, actor := range projectionActors {
+		p.sweepRoute(t, "historical content", false, actor, route)
+	}
+	if _, err := p.admin.Exec(context.Background(), `UPDATE public.privacy_settings SET configuration=jsonb_set(configuration,'{aggregate_only}','true') WHERE organization_id=$1`, p.org); err != nil {
+		t.Fatal(err)
+	}
+	for _, actor := range projectionActors {
+		p.sweepRoute(t, "aggregate historical content", true, actor, route)
+	}
+}
+
+func TestPrivacyHistoricalEventIdentityProjection(t *testing.T) {
+	p, id, event := historicalIdentityHTTPFixture(t, true, false)
+	route := projectionRoute{pattern: "GET /api/history/jobs/{id}/pages/{page}/identity/{device}/{event}",
+		path: "/api/history/jobs/" + id + "/pages/0/identity/" + p.device + "/" + event, expect: 200}
+	if !p.registered()[route.pattern] {
+		t.Fatal("historical identity route was not registered")
+	}
+	for _, actor := range projectionActors {
+		p.sweepRoute(t, "historical identity", false, actor, route)
+	}
+	tx := exclusiveRootIdentityFloorTx(t, p)
+	if _, err := tx.Exec(context.Background(), `UPDATE public.privacy_settings SET configuration=jsonb_set(configuration,'{aggregate_only}','true') WHERE organization_id=$1`, p.org); err != nil {
+		rollbackReadmodelWork(tx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, actor := range projectionActors {
+		p.sweepRoute(t, "aggregate historical identity", true, actor, route)
+	}
 }
 
 func TestPrivacyProjections(t *testing.T) {

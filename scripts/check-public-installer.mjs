@@ -3,6 +3,8 @@ import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeF
 import {spawnSync} from 'node:child_process';
 import {isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {validateBackupRelease,validateIdentityRelease} from './backup-release.mjs';
+import {publicInstallationSourceDescriptor} from './public-install-source.mjs';
 
 const official='https://github.com/Milvago-AI/milvago-server/releases/download/';
 const oldInstallerSHA='1b65b015da35adeb14f11726964c4ee86c9f3bc51ad12baafee057bbd3bdb315';
@@ -27,11 +29,33 @@ export function verifyPublicRelease(version,installer,metadata,sums){
  requireValue(listed.get('install-private.sh')===digest(installer)&&listed.get('release.json')===digest(metadata),'release_checksum_mismatch');
  if(version==='1.0.5')requireValue(digest(installer)===oldInstallerSHA,'old_installer_pin_mismatch');
  const release=JSON.parse(metadata.toString('utf8'));
- requireValue(release&&Object.keys(release).length===3&&['image','source_commit','version'].every(name=>Object.hasOwn(release,name)),'invalid_release_metadata');
+ const hasBackup=release&&Object.hasOwn(release,'backup');
+ const hasIdentity=release&&Object.hasOwn(release,'identity');
+ const hasSource=release&&Object.hasOwn(release,'source');
+ requireValue(release&&Object.keys(release).length===3+Number(hasBackup)+Number(hasIdentity)+Number(hasSource)&&['image','source_commit','version'].every(name=>Object.hasOwn(release,name)),'invalid_release_metadata');
+ requireValue(!hasIdentity||hasBackup,'invalid_release_metadata');
+ requireValue(hasSource===hasIdentity,'invalid_release_source');
+ requireValue(!hasBackup||version!=='1.0.5','invalid_release_metadata');
  requireValue(release.version===version&&/^[a-f0-9]{40}$/.test(release.source_commit),'invalid_release_identity');
  requireValue(new RegExp('^ghcr\\.io/milvago-ai/milvago-server:'+version.replaceAll('.','\\.')+'@sha256:[a-f0-9]{64}$').test(release.image),'invalid_release_image');
  const text=installer.toString('utf8');
- for(const [name,value] of [['MILVAGO_RELEASE_VERSION',version],['SOURCE_COMMIT',release.source_commit],['IMAGE',release.image]]){
+ const bindings=[['MILVAGO_RELEASE_VERSION',version],['SOURCE_COMMIT',release.source_commit],['IMAGE',release.image]];
+ if(hasBackup){
+  release.backup=validateBackupRelease(release.backup,{repository:'ghcr.io/milvago-ai/milvago-server-backup',tag:version,source_commit:release.source_commit});
+  bindings.push(['BACKUP_IMAGE',release.backup.image],['BACKUP_NATIVE_DIGEST',release.backup.native_digest]);
+ }else requireValue(!/^BACKUP_(?:IMAGE|NATIVE_DIGEST)=/m.test(text),'installer_backup_binding_missing');
+ if(hasIdentity){
+  release.identity=validateIdentityRelease(release.identity,{repository:'ghcr.io/milvago-ai/milvago-server-identity',tag:version,source_commit:release.source_commit});
+  requireValue(new Set([release.image.split('@')[1],release.backup.image.split('@')[1],release.identity.image.split('@')[1]]).size===3,'invalid_release_identity');
+  bindings.push(['IDENTITY_IMAGE',release.identity.image]);
+ }else requireValue(!/^IDENTITY_IMAGE=/m.test(text),'installer_identity_binding_missing');
+ if(hasSource){
+  const matches=[...text.matchAll(/^SOURCE_FILES='([^'\r\n]+)'$/gm)];
+  requireValue(matches.length===1,'installer_source_binding_missing');
+  const expected=publicInstallationSourceDescriptor(matches[0][1],release.source_commit),actual=release.source;
+  requireValue(actual&&Object.keys(actual).length===3&&Object.keys(expected).every(key=>Object.hasOwn(actual,key)&&actual[key]===expected[key]),'invalid_release_source');
+ }else requireValue(!/^SOURCE_FILES=/m.test(text),'installer_source_binding_missing');
+ for(const [name,value] of bindings){
   const matches=[...text.matchAll(new RegExp('^'+name+"='([^'\\r\\n]+)'$",'gm'))];
   requireValue(matches.length===1&&matches[0][1]===value,'installer_metadata_mismatch');
  }
@@ -82,7 +106,9 @@ async function main(){
   return result.stdout;
  };
  const docker=(...args)=>run('/usr/bin/docker',args);
- const compose=(...args)=>docker('compose','-p',project,'-f',join(root,'compose.yaml'),'-f',join(root,'.local/generated/compose.private.yaml'),...args);
+ const compose=(...args)=>docker('compose','-p',project,'-f',join(root,'compose.yaml'),
+  ...(existsSync(join(root,'compose.compact.yaml'))?['-f',join(root,'compose.compact.yaml')]:[]),
+  '-f',join(root,'.local/generated/compose.private.yaml'),...args);
  const database=()=>{const id=compose('ps','-q','database').toString().trim();requireValue(/^[a-f0-9]{12,64}$/.test(id),'database_container_missing');return id;};
  const sql=query=>docker('exec','-e','PGCONNECT_TIMEOUT=5','-e','PGOPTIONS=-c statement_timeout=5000',database(),'psql','-X','-v','ON_ERROR_STOP=1','-U','postgres','-d','milvago','-At','-c',query).toString().trim();
  const fileHashes=names=>Object.fromEntries(names.map(name=>[name,digest(readFileSync(join(root,name)))]));
@@ -95,12 +121,12 @@ async function main(){
   requireValue(volume?.Type==='volume'&&typeof volume.Name==='string'&&volume.Name.startsWith(project+'_'),'unexpected_database_volume');
   return volume.Name;
  };
- const state=()=>({files:fileHashes(protectedNames),environment:envEntries(readFileSync(join(root,'.env'))),volume:volumeName(),
+ const state=()=>({files:fileHashes([...protectedNames,...(existsSync(join(root,'compose.compact.yaml'))?['compose.compact.yaml']:[])]),environment:envEntries(readFileSync(join(root,'.env'))),volume:volumeName(),
   origin:sql('SELECT public_url FROM public.app_config WHERE singleton AND public_url_confirmed'),
   marker:sql('SELECT marker FROM public.installer_qualification_marker'),
   image:JSON.parse(compose('config','--format','json')).services.application.image});
  const compareState=(before,after,allFiles)=>{
-  for(const name of allFiles?protectedNames:baseNames)requireValue(before.files[name]===after.files[name],'preserved_configuration_changed');
+  for(const name of allFiles?Object.keys(before.files):baseNames)requireValue(before.files[name]===after.files[name],'preserved_configuration_changed');
   for(const [key,value]of before.environment)requireValue(after.environment.get(key)===value,'existing_environment_value_changed');
   requireValue(before.volume===after.volume&&before.origin===after.origin&&after.origin===origin&&before.marker===after.marker&&after.marker===marker,'database_state_changed');
  };
@@ -127,6 +153,15 @@ async function main(){
   const actual=JSON.parse(docker('inspect',application))[0];
   const image=JSON.parse(docker('image','inspect',release.image))[0];
   requireValue(actual.Config.Image===release.image&&actual.Image===image.Id&&image.Config.Labels?.['org.opencontainers.image.revision']===release.source_commit,'running_image_mismatch');
+  if(existsSync(join(root,'compose.compact.yaml'))){
+   requireValue(config.services.application.environment.MILVAGO_ROLE==='api'&&
+    !('MIGRATION_DATABASE_URL' in config.services.application.environment)&&
+    !actual.Config.Env.some(entry=>entry.startsWith('MIGRATION_DATABASE_URL=')), 'api_ddl_boundary_failed');
+   for(const name of ['migrate','maintenance','projector','partitions'])requireValue(config.services[name].image===release.image,'worker_image_mismatch');
+   const migration=compose('ps','-a','-q','migrate').toString().trim();requireValue(/^[a-f0-9]{12,64}$/.test(migration),'migration_container_missing');
+   const state=JSON.parse(docker('inspect',migration))[0].State;
+   requireValue(state.Status==='exited'&&state.ExitCode===0,'migration_did_not_complete');
+  }
  };
  try{
   requireValue(process.platform==='linux'&&process.env.GITHUB_ACTIONS==='true'&&process.env.RUNNER_OS==='Linux','hosted_linux_required');
@@ -170,6 +205,7 @@ async function main(){
   if(root&&project&&existsSync(join(root,'compose.yaml'))){
    // Destructive cleanup is confined to this random project and its owned checkout.
    const args=['compose','-p',project,'-f',join(root,'compose.yaml')];
+   if(existsSync(join(root,'compose.compact.yaml')))args.push('-f',join(root,'compose.compact.yaml'));
    if(existsSync(join(root,'.local/generated/compose.private.yaml')))args.push('-f',join(root,'.local/generated/compose.private.yaml'));
    args.push('--profile','development-mail','down','-v','--remove-orphans');
    const result=spawnSync('/usr/bin/docker',args,{cwd:root,env,stdio:'ignore',timeout:120000,killSignal:'SIGKILL'});cleanupOK=!result.error&&result.status===0;

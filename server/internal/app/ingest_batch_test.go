@@ -17,19 +17,33 @@ import (
 
 type ingestQueryCounts struct {
 	queries, catalogues, batches, writes atomic.Int32
+	catalogueBodies                      atomic.Int32
+	privacyReads                         atomic.Int32
 }
 
 func (c *ingestQueryCounts) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	c.queries.Add(1)
-	if strings.HasPrefix(data.SQL, "SELECT content FROM detection_catalogs") {
+	if data.SQL == "SELECT configuration,revision FROM privacy_settings WHERE organization_id=$1" {
+		c.privacyReads.Add(1)
+	}
+	if strings.HasPrefix(data.SQL, "SELECT content FROM detection_catalogs") || strings.HasPrefix(data.SQL, "SELECT content_hash,xmin::text FROM detection_catalogs") {
 		c.catalogues.Add(1)
+	}
+	if strings.HasPrefix(data.SQL, "SELECT content FROM detection_catalogs") || strings.HasPrefix(data.SQL, "SELECT revision,content") {
+		c.catalogueBodies.Add(1)
 	}
 	return ctx
 }
 func (*ingestQueryCounts) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 func (c *ingestQueryCounts) TraceBatchStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
 	queries := data.Batch.QueuedQueries
-	if len(queries) == 2 && queries[0].SQL == sqlSetOrganizationContext && queries[1].SQL == "SELECT configuration,revision FROM privacy_settings WHERE organization_id=$1" {
+	for _, query := range queries {
+		if query.SQL == "SELECT configuration,revision FROM privacy_settings WHERE organization_id=$1" {
+			c.privacyReads.Add(1)
+		}
+	}
+	if len(queries) == 2 && ((queries[0].SQL == sqlSetOrganizationContext && queries[1].SQL == "SELECT configuration,revision FROM privacy_settings WHERE organization_id=$1") ||
+		(queries[0].SQL == devicePolicyBarrierSQL && queries[1].SQL == deviceCredentialLockSQL)) {
 		// Transport batching must not hide per-event policy reads from the budget.
 		c.queries.Add(int32(len(queries)))
 		return ctx
@@ -45,6 +59,8 @@ func (c *ingestQueryCounts) reset() {
 	c.catalogues.Store(0)
 	c.batches.Store(0)
 	c.writes.Store(0)
+	c.catalogueBodies.Store(0)
+	c.privacyReads.Store(0)
 }
 
 func TestIngestQueryCountsKeepsBatchedPrivacyReadsInsideBudget(t *testing.T) {
@@ -52,13 +68,19 @@ func TestIngestQueryCountsKeepsBatchedPrivacyReadsInsideBudget(t *testing.T) {
 	var privacy pgx.Batch
 	privacy.Queue(sqlSetOrganizationContext, "synthetic-organization")
 	privacy.Queue("SELECT configuration,revision FROM privacy_settings WHERE organization_id=$1", "synthetic-organization")
+	var credential pgx.Batch
+	credential.Queue(devicePolicyBarrierSQL)
+	credential.Queue(deviceCredentialLockSQL, "synthetic-device", hash("synthetic-key"))
 	ctx := context.Background()
 	for range 100 {
 		if counts.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{Batch: &privacy}) != ctx {
 			t.Fatal("read tracing changed its request context")
 		}
+		if counts.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{Batch: &credential}) != ctx {
+			t.Fatal("credential tracing changed its request context")
+		}
 	}
-	if counts.queries.Load() != 200 || counts.batches.Load() != 0 || counts.writes.Load() != 0 {
+	if counts.queries.Load() != 400 || counts.batches.Load() != 0 || counts.writes.Load() != 0 {
 		t.Fatal("batched per-event reads escaped the query budget")
 	}
 	counts.reset()
@@ -74,6 +96,8 @@ func TestIngestQueryCountsKeepsBatchedPrivacyReadsInsideBudget(t *testing.T) {
 	for _, queries := range [][]string{
 		{sqlSetOrganizationContext, "SELECT configuration,revision FROM privacy_settings WHERE organization_id=$1", "SELECT 1"},
 		{"SELECT configuration,revision FROM privacy_settings WHERE organization_id=$1", sqlSetOrganizationContext},
+		{deviceCredentialLockSQL, devicePolicyBarrierSQL},
+		{devicePolicyBarrierSQL, deviceCredentialLockSQL, "SELECT 1"},
 	} {
 		counts.reset()
 		var unknown pgx.Batch
@@ -173,6 +197,11 @@ func (x ingestBatchFixture) call(t *testing.T, values []V2Event, status int) *ht
 	credential := x.credential
 	counts := x.counts
 	t.Helper()
+	for _, event := range values {
+		if !event.OccurredAt.IsZero() {
+			prepareFixtureFactDay(t, f.admin, event.OccurredAt)
+		}
+	}
 	body, err := json.Marshal(map[string]any{"events": values})
 	if err != nil {
 		t.Fatal(err)
@@ -192,6 +221,26 @@ func TestIngestionBatchPipeline(t *testing.T) {
 	t.Run("one bounded pipeline preserves identity content and temporal association", x.assertBoundedPipeline)
 	t.Run("replay never overwrites records or recreates purged content", x.assertReplay)
 	t.Run("late database failure rolls back the entire pipeline", x.assertRollback)
+	t.Run("invalid body is rejected before writes", x.assertMalformed)
+}
+
+func (x ingestBatchFixture) assertMalformed(t *testing.T) {
+	for _, raw := range []string{
+		`{"events":[]}`,
+		`{"events":[{"provider":{"image":"synthetic.png"}},{}]}`,
+	} {
+		request := httptest.NewRequest("POST", "/v2/events", strings.NewReader(raw))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+x.credential)
+		response := httptest.NewRecorder()
+		x.counts.reset()
+		x.f.a.Handler().ServeHTTP(response, request)
+		requireHTTP(t, response, 400)
+		if x.counts.writes.Load() != 0 || strings.Contains(response.Body.String(), "accepted_ids") {
+			t.Fatal("malformed input wrote or acknowledged events")
+		}
+	}
+	x.call(t, append(append([]V2Event(nil), x.events...), x.events[0]), 400)
 }
 
 func (x ingestBatchFixture) assertBoundedPipeline(t *testing.T) {
@@ -217,7 +266,11 @@ func (x ingestBatchFixture) assertBoundedPipeline(t *testing.T) {
 			t.Fatal("acknowledgement identity changed")
 		}
 	}
-	if counts.queries.Load() > 45 || counts.catalogues.Load() != 1 || counts.batches.Load() != 1 || counts.writes.Load() != 100 {
+	// All 100 facts share one statement, followed by the presence update.
+	if counts.privacyReads.Load() != 1 {
+		t.Fatal("ingestion reread a privacy policy already pinned by its barriers", counts.privacyReads.Load())
+	}
+	if counts.queries.Load() > 45 || counts.catalogues.Load() != 1 || counts.catalogueBodies.Load() != 1 || counts.batches.Load() != 1 || counts.writes.Load() != 2 {
 		t.Fatalf("unbounded per-event reads or non-pipelined writes: queries=%d catalogues=%d batches=%d writes=%d",
 			counts.queries.Load(), counts.catalogues.Load(), counts.batches.Load(), counts.writes.Load())
 	}

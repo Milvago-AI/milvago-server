@@ -177,12 +177,25 @@ const licenseGateTTL = 30 * time.Second
 // licenseStatus reads the stored licence now. Handlers use it; the gate uses
 // licenseLocked.
 func (a *App) licenseStatus(ctx context.Context) (licenseStatus, error) {
+	return a.licenseStatusFrom(ctx, a.db)
+}
+
+func (a *App) licenseStatusFrom(ctx context.Context, db rowQuerier) (licenseStatus, error) {
 	var raw, instance string
-	if e := a.db.QueryRow(ctx, `SELECT c.license,p.instance_id FROM app_config c CROSS JOIN publisher_client_state p`).Scan(&raw, &instance); e != nil {
+	if e := db.QueryRow(ctx, `SELECT c.license,p.instance_id FROM app_config c CROSS JOIN publisher_client_state p`).Scan(&raw, &instance); e != nil {
 		return licenseStatus{}, e
 	}
 	if licenseTestGrant != nil {
 		return statusOf(licenseTestGrant, instance, time.Now()), nil
+	}
+	if _, transaction := db.(pgx.Tx); transaction {
+		// A transaction can see its own uncommitted licence update. Never let
+		// that snapshot replace the process gate's committed-data memo.
+		var claims *licenseClaims
+		if raw != "" {
+			claims, _ = verifyLicense(raw, instance)
+		}
+		return statusOf(claims, instance, time.Now()), nil
 	}
 	m := &a.license
 	m.mu.Lock()
@@ -271,7 +284,7 @@ func (a *App) licenseGatedRequest(r *http.Request) bool {
 // licensed wraps a route that a restricted Community instance does not offer.
 func (a *App) licensed(h apiHandler) apiHandler {
 	return func(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-		l, e := a.licenseStatus(r.Context())
+		l, e := a.licenseStatusFrom(r.Context(), tx)
 		if e != nil {
 			return e
 		}
@@ -287,7 +300,7 @@ func (a *App) licensed(h apiHandler) apiHandler {
 // lock so that concurrent enrollments cannot both take the last place. tx is the
 // tenant transaction of org, whose context it restores.
 func (a *App) checkDeviceQuota(ctx context.Context, tx pgx.Tx, org string) error {
-	l, e := a.licenseStatus(ctx)
+	l, e := a.licenseStatusFrom(ctx, tx)
 	if e != nil {
 		return e
 	}

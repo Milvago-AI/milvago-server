@@ -103,8 +103,8 @@ func TestSharedRateConcurrentLastSlotKeepsExactQuotaAndCardinality(t *testing.T)
 		if !currentRateWindow(t, f.admin).Equal(window) {
 			continue
 		}
-		if accepted != 32 || limited != 0 {
-			t.Fatal("full window changed admitted/not-counted semantics", accepted, limited)
+		if accepted != 0 || limited != 32 {
+			t.Fatal("full window granted uncounted permits", accepted, limited)
 		}
 		var keys, counters, orphans int
 		if err := f.admin.QueryRow(ctx, `SELECT keys,(SELECT count(*) FROM rate_counters WHERE family=1 AND window_start=$1),(SELECT count(*) FROM rate_counters c WHERE c.family=1 AND c.window_start=$1 AND NOT EXISTS(SELECT 1 FROM rate_windows w WHERE w.family=c.family AND w.window_start=c.window_start)) FROM rate_windows WHERE family=1 AND window_start=$1`, window).Scan(&keys, &counters, &orphans); err != nil || keys != 16384 || counters != 16384 || orphans != 0 {
@@ -165,8 +165,8 @@ func TestSharedRateConcurrentDistinctKeysKeepCardinality(t *testing.T) {
 		if !currentRateWindow(t, f.admin).Equal(window) {
 			continue
 		}
-		if accepted != 32 || limited != 0 {
-			t.Fatal("distinct contenders changed admitted/not-counted semantics", accepted, limited)
+		if accepted != 1 || limited != 31 {
+			t.Fatal("distinct contenders did not preserve the final charged slot", accepted, limited)
 		}
 		var keys, counters int
 		if err := f.admin.QueryRow(ctx, `SELECT keys,(SELECT count(*) FROM rate_counters WHERE family=1 AND window_start=$1) FROM rate_windows WHERE family=1 AND window_start=$1`, window).Scan(&keys, &counters); err != nil || keys != 16384 || counters != 16384 {
@@ -175,4 +175,21 @@ func TestSharedRateConcurrentDistinctKeysKeepCardinality(t *testing.T) {
 		return
 	}
 	t.Fatal("distinct admission regression could not finish within one database minute")
+}
+
+func TestSharedRateSaturationCannotSpendUntrackedPermits(t *testing.T) {
+	f := newObservabilityFixture(t)
+	for range 3 {
+		window := currentRateWindow(t, f.admin)
+		seedFullRateWindow(t, f.admin, window)
+		accepted, limited := concurrentSharedRateResults(t, f, func(int) string { return "synthetic-untracked-replay" }, 1)
+		if !currentRateWindow(t, f.admin).Equal(window) {
+			continue
+		}
+		if accepted != 0 || limited != 32 {
+			t.Fatal("saturated cardinality admitted uncharged permits", accepted, limited)
+		}
+		return
+	}
+	t.Fatal("saturation attack did not finish within a database minute")
 }
