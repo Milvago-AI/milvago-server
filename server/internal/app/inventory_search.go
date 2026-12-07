@@ -183,15 +183,30 @@ const inventoryEmptyRows = `SELECT ''::text family,''::text id,''::text name,'':
  ''::text state,0::bigint observations,NULL::timestamptz first_seen,NULL::timestamptz last_seen,''::text status,false attributed,NULL::text account,false blocked WHERE false`
 
 const inventoryPlatformRows = `SELECT 'platform'::text family,e.provider id,coalesce(nullif($2::jsonb->e.provider->>'name',''),e.provider) name,''::text vendor,'web'::text type,
- e.device_id,e.id::text object_key,ARRAY[e.provider] services,ARRAY['browser']::text[] environments,ARRAY['presence']::text[] sources,
+ e.device_id,e.device_id::text||'/'||e.id::text object_key,ARRAY[e.provider] services,ARRAY['browser']::text[] environments,ARRAY['presence']::text[] sources,
  'presence'::text state,1::bigint observations,e.occurred_at first_seen,e.occurred_at last_seen,''::text status,true attributed,e.user_key::text account,(e.action='blocked') blocked
- FROM shadow_events e WHERE e.organization_id=$1 AND e.detector='presence' AND e.occurred_at>now()-make_interval(days=>$4)
+ FROM shadow_event_metadata e WHERE e.organization_id=$1 AND e.detector='presence' AND e.occurred_at>now()-make_interval(days=>$4) AND e.occurred_at<=now()
  AND e.provider<>ALL($3::text[])`
 
 const inventoryCandidateRows = `SELECT 'candidate'::text family,c.domain id,c.domain name,''::text vendor,'web'::text type,
  NULL::uuid device_id,c.domain object_key,ARRAY[c.domain] services,ARRAY['browser']::text[] environments,ARRAY['candidate']::text[] sources,
  c.status state,c.count::bigint observations,c.first_seen,c.last_seen,c.status,false attributed,NULL::text account,false blocked
  FROM candidate_domains c WHERE c.organization_id=$1 AND c.domain<>ALL($3::text[])`
+
+// Every filter in this path is invariant across a provider's observations.
+// Device predicates keep the observation-level reader until their own model
+// exists; applying them to a global count would silently change its meaning.
+const inventoryPlatformSummaries = `SELECT 'platform'::text family,p.provider id,
+ coalesce(nullif($2::jsonb->p.provider->>'name',''),p.provider) name,''::text vendor,'web'::text type,
+ NULL::uuid device_id,ARRAY[p.provider] services,ARRAY['browser']::text[] environments,ARRAY['presence']::text[] sources,
+ 'presence'::text state,''::text status,p.visits,p.blocked,p.devices,p.accounts,p.first_seen,p.last_seen
+ FROM public.read_current_presence_inventory($1,$6,0,$3::text[]) p`
+
+const inventoryAggregatedRows = `SELECT family,id,max(name) name,max(vendor) vendor,max(type) type,
+ CASE WHEN bool_or(attributed) THEN count(DISTINCT device_id) ELSE NULL END devices,
+ count(DISTINCT object_key) instances,sum(observations) observations,count(DISTINCT account) accounts,count(*) FILTER(WHERE blocked) blocked,
+ array_agg(DISTINCT state ORDER BY state) states,max(status) status,min(first_seen) first_seen,max(last_seen) last_seen
+ FROM matched JOIN page_keys USING(family,id) GROUP BY family,id`
 
 // Match individual fields before expanding optional observation arrays. Building
 // one combined array forced every correlated provider/evidence projection for
@@ -258,7 +273,13 @@ func (a *App) inventorySearch(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 	r = r.WithContext(ctx)
 	// JIT setup dominated these bounded interactive reads on the runner. Keep
 	// both settings local to this request's transaction, including on rollback.
-	if _, err := tx.Exec(ctx, "SELECT set_config('statement_timeout','5s',true),set_config('jit','off',true)"); err != nil {
+	if err := boundStorageTransaction(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "SELECT set_config('jit','off',true)"); err != nil {
+		return err
+	}
+	if err := requireCurrentInventoryPeriod(r.URL.Query()); err != nil {
 		return err
 	}
 	f, err := parseInventorySearch(r.URL.Query())
@@ -296,6 +317,11 @@ func (a *App) inventorySearch(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 	if err != nil {
 		return err
 	}
+	if web || native {
+		if err = pinConversationGlobalSourceNowait(ctx, tx, s.OrganizationID); err != nil {
+			return err
+		}
+	}
 	raw := json.RawMessage(`{"signatures":[]}`)
 	if local {
 		raw, err = currentDiscoveryCatalog(ctx, tx, s.OrganizationID)
@@ -326,10 +352,12 @@ func (a *App) inventorySearch(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 			return err
 		}
 	}
+	retention = min(retention, 31)
 	metadata, err := inventoryApplicationMetadata(raw, nativeMetadata)
 	if err != nil {
 		return err
 	}
+	globalPlatforms := web && a.config.ProjectorRole != "" && retention <= 31 && len(f.values["device"]) == 0 && len(global) == 0
 	sources := []string{inventoryEmptyRows}
 	if local {
 		sources = append(sources, inventoryLocalRows)
@@ -338,32 +366,45 @@ func (a *App) inventorySearch(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 		sources = append(sources, inventoryNativeRows())
 	}
 	if web {
-		sources = append(sources, inventoryPlatformRows, inventoryCandidateSearchRows())
+		if !globalPlatforms {
+			sources = append(sources, inventoryPlatformRows)
+		}
+		sources = append(sources, inventoryCandidateSearchRows())
 	}
 	localDetails := hasPermission(s.Permissions, permDevicesRead) && r.URL.Query().Get("identity") != "aliases"
 	args := []any{s.OrganizationID, metadata, hidden, retention, localDetails}
+	if globalPlatforms {
+		args = append(args, privacyFor(r).view.Config.IdentityDays)
+	}
 	where := f.where(&args, devices, global)
 	args = append(args, afterFamily, afterID, limit)
 	familyArg, idArg, limitArg := len(args)-2, len(args)-1, len(args)
+	platformCTE := ""
+	platformKeys, platformPage := "", ""
+	preparing := "false"
+	if globalPlatforms {
+		preparing = `NOT public.current_presence_ready($1,$6,true)`
+		platformCTE = `platform_observations AS (` + inventoryPlatformSummaries + `),
+ global_platforms AS MATERIALIZED (SELECT family,id,name,vendor,type,devices,visits instances,visits::numeric observations,accounts,blocked,
+ ARRAY[state] states,status,first_seen,last_seen FROM platform_observations o WHERE ` + where + `),`
+		platformKeys = ` UNION SELECT family,id FROM global_platforms`
+		platformPage = ` UNION ALL SELECT p.* FROM global_platforms p JOIN page_keys USING(family,id)`
+	}
 	query := `WITH parameters AS (SELECT $2::jsonb metadata,$3::text[] hidden,$4::int retention,$5::boolean device_details),
  observations AS (` + strings.Join(sources, " UNION ALL ") + `),
  matched AS MATERIALIZED (SELECT family,id,name,vendor,type,device_id,object_key,attributed,account,blocked,state,status,first_seen,last_seen,observations FROM observations o WHERE ` + where + `),
- matching_keys AS MATERIALIZED (SELECT DISTINCT family,id FROM matched),
+ ` + platformCTE + `matching_keys AS MATERIALIZED (SELECT DISTINCT family,id FROM matched` + platformKeys + `),
  page_keys AS MATERIALIZED (SELECT family,id FROM matching_keys WHERE (family,id)>($` + fmt.Sprint(familyArg) + `,$` + fmt.Sprint(idArg) + `) ORDER BY family,id LIMIT $` + fmt.Sprint(limitArg) + `),
- applications AS (
- SELECT family,id,max(name) name,max(vendor) vendor,max(type) type,
- CASE WHEN bool_or(attributed) THEN count(DISTINCT device_id) ELSE NULL END devices,
- count(DISTINCT object_key) instances,sum(observations) observations,count(DISTINCT account) accounts,count(*) FILTER(WHERE blocked) blocked,
- array_agg(DISTINCT state ORDER BY state) states,max(status) status,min(first_seen) first_seen,max(last_seen) last_seen
- FROM matched JOIN page_keys USING(family,id) GROUP BY family,id),
+ applications AS (` + inventoryAggregatedRows + platformPage + `),
  page AS (SELECT * FROM applications)
- SELECT jsonb_build_object('items',coalesce((SELECT jsonb_agg(to_jsonb(p) ORDER BY family,id) FROM page p),'[]'::jsonb),
+ SELECT jsonb_build_object('preparing',` + preparing + `,'items',coalesce((SELECT jsonb_agg(to_jsonb(p) ORDER BY family,id) FROM page p),'[]'::jsonb),
  'total',(SELECT count(*) FROM matching_keys),
  'has_more',(SELECT count(*) FROM matching_keys WHERE (family,id)>($` + fmt.Sprint(familyArg) + `,$` + fmt.Sprint(idArg) + `))>$` + fmt.Sprint(limitArg) + `)`
 	var out struct {
-		Items   []map[string]any `json:"items"`
-		Total   int64            `json:"total"`
-		HasMore bool             `json:"has_more"`
+		Preparing bool             `json:"preparing"`
+		Items     []map[string]any `json:"items"`
+		Total     int64            `json:"total"`
+		HasMore   bool             `json:"has_more"`
 	}
 	var result []byte
 	if err := tx.QueryRow(ctx, query, args...).Scan(&result); err != nil {
@@ -371,6 +412,10 @@ func (a *App) inventorySearch(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 	}
 	if err := json.Unmarshal(result, &out); err != nil {
 		return err
+	}
+	if out.Preparing {
+		replyReadmodelPreparing(w)
+		return nil
 	}
 	for _, item := range out.Items {
 		if item["family"] == "candidate" {
@@ -383,6 +428,6 @@ func (a *App) inventorySearch(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 		last := out.Items[len(out.Items)-1]
 		next = discoveryCursor(last["family"].(string), last["id"].(string))
 	}
-	reply(w, 200, map[string]any{"items": out.Items, "total": out.Total, "next_cursor": next, "discovery": local, "web": web, "native": native, "discovery_enabled": privacyFor(r).view.Config.DiscoveryEnabled})
+	reply(w, 200, map[string]any{"items": out.Items, "total": out.Total, "next_cursor": next, "discovery": local, "web": web, "native": native, "discovery_enabled": privacyFor(r).view.Config.DiscoveryEnabled, "window_days": retention})
 	return nil
 }

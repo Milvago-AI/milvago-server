@@ -827,7 +827,7 @@ func testAPIKeyHumanGrantCeiling(t *testing.T, s *apiKeyTestState) {
 	want(t, owner("POST", "/api/roles", map[string]any{"name": "high authority", "permissions": []string{"organizations.manage"}}), 201)
 	// Managing roles stays with the built-in owner role: a custom role cannot carry it.
 	want(t, owner("POST", "/api/roles", map[string]any{"name": "role manager", "permissions": []string{"roles.manage"}}), 400)
-	want(t, owner("POST", "/api/roles", map[string]any{"name": "role operator", "permissions": []string{"members.manage", "overview.read", "events.read", "devices.read", "reports.aggregate"}}), 201)
+	want(t, owner("POST", "/api/roles", map[string]any{"name": "role operator", "permissions": []string{"members.manage", "overview.read", "events.read", "devices.read", "reports.aggregate", "discovery.read"}}), 201)
 	var second string
 	if e := admin.QueryRow(ctx, "INSERT INTO users(subject,email,display_name) VALUES($1,$2,$3) RETURNING id", "synthetic-rbac", "synthetic-rbac@example.test", "Synthetic RBAC member").Scan(&second); e != nil {
 		t.Fatal(e)
@@ -938,7 +938,7 @@ func seedAPIKeyContentFixture(t *testing.T, s *apiKeyTestState) (device, event, 
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e := admin.Exec(ctx, "INSERT INTO shadow_content(organization_id,device_id,event_id,encrypted,expires_at) VALUES($1,$2,$3,$4,now()+interval '1 hour')", org, device, event, []byte(sealed)); e != nil {
+	if _, e := admin.Exec(ctx, "INSERT INTO shadow_content(event_occurred_at,organization_id,device_id,event_id,encrypted,expires_at) VALUES(public.retained_event_time($1,$2,$3),$1,$2,$3,$4,now()+interval '1 hour')", org, device, event, []byte(sealed)); e != nil {
 		t.Fatal(e)
 	}
 	return device, event, prompt

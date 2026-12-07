@@ -108,7 +108,7 @@ func newSetupWizardFixture(t *testing.T) *setupWizardFixture {
 		t.Fatal(e)
 	}
 	t.Cleanup(admin.Close)
-	if _, e = admin.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); e != nil {
+	if _, e = admin.Exec(ctx, `DROP SCHEMA IF EXISTS milvago_storage CASCADE; DROP SCHEMA IF EXISTS milvago_legacy CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public`); e != nil {
 		t.Fatal(e)
 	}
 	p := identityProvider(t)
@@ -116,7 +116,7 @@ func newSetupWizardFixture(t *testing.T) *setupWizardFixture {
 	gcm, _ := cipher.NewGCM(block)
 	const token = "synthetic-setup-token-of-sufficient-length"
 	config := Config{DatabaseURL: runtimeURL, MigrationURL: migrationURL, RuntimeRole: "milvago_runtime", OrganizationName: "Milvago", AppURL: "http://localhost:4020", Issuer: p.server.URL, ClientID: "test-console", ClientSecret: "synthetic-secret", AdminClientID: "test-management", AdminClientSecret: "test-secret", SetupTokenHash: hash(token), SessionCipher: gcm, ContentKeys: testContentKeys(), ContentVersion: 1, SigningKey: ed25519.NewKeyFromSeed(make([]byte, 32))}
-	db, e := OpenDatabase(ctx, config)
+	db, e := openFixtureDatabase(ctx, config)
 	if e != nil {
 		t.Fatal(e)
 	}

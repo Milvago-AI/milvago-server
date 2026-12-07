@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestDiscoveryDNSHintsAreNotContactsAndRequireNetworkConsent(t *testing.T) {
@@ -63,7 +65,7 @@ func TestDiscoveryDNSHintsAreNotContactsAndRequireNetworkConsent(t *testing.T) {
 	requireHTTP(t, call("POST", "/v1/discovery/reports", makeReport(2)), 200)
 	var count, contacts, matches int
 	var retention float64
-	if err := f.admin.QueryRow(ctx, `SELECT count(*),coalesce(max(extract(epoch FROM expires_at-occurred_at)),0) FROM discovery_events WHERE organization_id=$1 AND device_id=$2 AND kind='provider_domain_queried'`, f.org, device).Scan(&count, &retention); err != nil || count != 1 || retention != 48*3600 {
+	if err := f.admin.QueryRow(ctx, `SELECT count(*),coalesce(max(extract(epoch FROM expires_at-occurred_at)),0) FROM discovery_events WHERE organization_id=$1 AND device_id=$2 AND kind='provider_domain_queried'`, f.org, device).Scan(&count, &retention); err != nil || count != 1 || retention != 90*24*3600 {
 		t.Fatal("DNS dedup/retention", count, retention, err)
 	}
 	if err := f.admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM discovery_communications WHERE organization_id=$1 AND device_id=$2),(SELECT count(*) FROM discovery_identifications WHERE organization_id=$1 AND device_id=$2)`, f.org, device).Scan(&contacts, &matches); err != nil || contacts != 0 || matches != 0 {
@@ -136,4 +138,26 @@ func TestDiscoveryDNSHintsAreNotContactsAndRequireNetworkConsent(t *testing.T) {
 	rev = revision()
 	w = call("POST", "/v1/discovery/reports", makeReport(34))
 	requireHTTP(t, w, 403)
+
+	// Late DNS evidence may precede a nearly 48-hour-old report by one hour.
+	// Its event day must be ready independently of the retention setting.
+	if _, err := f.admin.Exec(ctx, `UPDATE discovery_settings SET revision=revision+1,configuration=jsonb_set(configuration,'{network}','true') WHERE organization_id=$1`, f.org); err != nil {
+		t.Fatal(err)
+	}
+	rev = revision()
+	if err := resumeTemporalStorage(ctx, f.admin, pgx.Identifier{f.a.config.RuntimeRole}.Sanitize(), maxDataRetentionDays); err != nil {
+		t.Fatal(err)
+	}
+	late := makeReport(40)
+	observed := time.Now().Unix() - 48*3600 + 60
+	proofAt := observed - 3600
+	late["observed_at"] = observed
+	late["result"].(map[string]any)["queries"].([]any)[0].(map[string]any)["evidence"].(map[string]any)["observed_at"] = proofAt
+	for range 2 {
+		requireHTTP(t, call("POST", "/v1/discovery/reports", late), 200)
+	}
+	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM discovery_events WHERE organization_id=$1 AND device_id=$2
+ AND kind='provider_domain_queried' AND occurred_at=to_timestamp($3)`, f.org, device, proofAt).Scan(&count); err != nil || count != 1 {
+		t.Fatal("late DNS event or its retry was lost or duplicated", count, err)
+	}
 }

@@ -31,6 +31,9 @@ func initializeConversationPaging(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, conversationPageStorage); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, conversationAttachmentLookupStorage()); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, `SELECT set_config('lock_timeout',$1,true),set_config('statement_timeout',$2,true)`, lock, statement)
 	return err
 }

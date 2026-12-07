@@ -33,7 +33,7 @@ func TestLegacyConversationPageMetadataBounded(t *testing.T) {
 	trace.Unlock()
 	var query *dataReadTraceEntry
 	for _, entry := range queries {
-		if strings.HasPrefix(entry.sql, "WITH candidate_events") {
+		if strings.HasPrefix(entry.sql, "WITH candidate_events") || strings.HasPrefix(entry.sql, "WITH compact_candidate_groups") {
 			query = entry
 		}
 	}
@@ -59,9 +59,15 @@ func TestLegacyConversationPageMetadataBounded(t *testing.T) {
 	if err = json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
 		t.Fatalf("missing legacy plan: %v", err)
 	}
-	pageRows, metadataRows := -1.0, -1.0
+	pageRows, metadataRows, compactRows, candidateRows := -1.0, -1.0, -1.0, -1.0
 	var visit func(map[string]any)
 	visit = func(node map[string]any) {
+		if node["Subplan Name"] == "CTE compact_candidate_groups" {
+			compactRows, _ = node["Actual Rows"].(float64)
+		}
+		if node["Subplan Name"] == "CTE candidate_events" {
+			candidateRows, _ = node["Actual Rows"].(float64)
+		}
 		if node["Subplan Name"] == "CTE list_page" {
 			pageRows, _ = node["Actual Rows"].(float64)
 		}
@@ -79,6 +85,9 @@ func TestLegacyConversationPageMetadataBounded(t *testing.T) {
 	t.Logf("8000 legacy groups: selected=%.0f metadata=%.0f logical=%.0f SQL=%.3fms", pageRows, metadataRows, hits+reads, plans[0].ExecutionTime)
 	if pageRows != 21 || metadataRows != 42 || hits+reads > 10000 {
 		t.Fatalf("legacy metadata must be bounded by page size: selected=%.0f metadata=%.0f logical=%.0f", pageRows, metadataRows, hits+reads)
+	}
+	if compactRows != 8000 || candidateRows > 0 {
+		t.Fatalf("named routing must store groups without materializing message headers: groups=%.0f headers=%.0f", compactRows, candidateRows)
 	}
 }
 
@@ -108,11 +117,11 @@ func TestLegacyConversationPageStorageIsolation(t *testing.T) {
 	addThreadEvent(t, f, subject, device, threadEvent{now, "prompt", "synthetic-correlated", "synthetic-correlation", "observed", ""})
 	var safe int
 	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-	 WHERE n.nspname='public' AND p.proname IN ('milvago_conversation_candidates','milvago_conversation_correlation_keys','milvago_conversation_scope_headers')
+ WHERE n.nspname='public' AND p.proname IN ('milvago_conversation_candidates','milvago_conversation_correlation_keys','milvago_conversation_correlation_bulk_keys','milvago_conversation_scope_headers','milvago_conversation_chronology_ready','milvago_conversation_chronology_keys','milvago_conversation_chronology_members','milvago_conversation_chronology_bulk_keys','milvago_conversation_chronology_bulk_members','milvago_conversation_chronology_bulk_projection')
 	 AND p.provolatile='s' AND p.proisstrict AND NOT p.prosecdef
 	 AND p.proconfig @> ARRAY['search_path=pg_catalog, public','enable_sort=off']
 	 AND NOT EXISTS(SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE')
-	 AND NOT has_function_privilege('milvago_lookup',p.oid,'EXECUTE') AND has_function_privilege($1,p.oid,'EXECUTE')`, f.a.config.RuntimeRole).Scan(&safe); err != nil || safe != 3 {
+	 AND NOT has_function_privilege('milvago_lookup',p.oid,'EXECUTE') AND has_function_privilege($1,p.oid,'EXECUTE')`, f.a.config.RuntimeRole).Scan(&safe); err != nil || safe != 10 {
 		t.Fatalf("unsafe page functions: %d (%v)", safe, err)
 	}
 	for _, tenant := range []string{f.org, "00000000-0000-4000-8000-000000000011"} {
