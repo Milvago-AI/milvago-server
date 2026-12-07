@@ -4,7 +4,7 @@ package app
 // when the opening exchange falls outside the selected period. RLS bounds every
 // input to the current organization. Scope is a server-owned SQL expression.
 func conversationKeys(scope string) string {
-	return conversationKeysFrom(scope, "shadow_events", "conversation_keys")
+	return conversationKeysFrom(scope, "conversation_eligible_metadata", "conversation_keys")
 }
 
 func conversationKeysFrom(scope, source, name string) string {

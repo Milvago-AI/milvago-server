@@ -1,0 +1,246 @@
+# Apply only through the backup preparation path, after its authentication and
+# private client material have been installed. This file never authorizes PITR.
+x-backup-job: &backup-job
+  image: ${MILVAGO_BACKUP_IMAGE:?Configure the verified backup image digest}
+  user: "999:999"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  environment: {}
+  restart: "no"
+  cpus: 1
+  mem_limit: 512m
+  memswap_limit: 512m
+  pids_limit: 64
+  tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=128m"]
+  logging:
+    driver: none
+
+services:
+  backup-client-bootstrap:
+    <<: *backup-job
+    profiles: [backup-prepare]
+    command: [materialize-client-volume]
+    network_mode: none
+    stdin_open: true
+    mem_limit: 128m
+    memswap_limit: 128m
+    volumes:
+      - type: volume
+        source: backup-client-material
+        target: /var/lib/milvago/pgbackrest/client
+
+  backup-runtime-install:
+    <<: *backup-job
+    profiles: [backup]
+    command: [install-runtime]
+    network_mode: none
+    mem_limit: 128m
+    memswap_limit: 128m
+    volumes:
+      - type: volume
+        source: backup-runtime-public
+        target: /var/lib/milvago/pgbackrest/runtime
+
+  backup-credentials-check:
+    <<: *backup-job
+    profiles: [backup]
+    command: [check-client]
+    network_mode: none
+    mem_limit: 128m
+    memswap_limit: 128m
+    volumes:
+      - type: volume
+        source: backup-client-material
+        target: /run/pgbackrest
+        read_only: true
+        volume: {nocopy: true}
+
+  backup-spool-prepare:
+    <<: *backup-job
+    profiles: [backup]
+    command: [prepare-archive-spool]
+    network_mode: none
+    mem_limit: 128m
+    memswap_limit: 128m
+    volumes:
+      - type: volume
+        source: backup-archive-spool
+        target: /var/lib/milvago/pgbackrest/spool
+
+  database:
+    command: !override
+      - postgres
+      - -c
+      - max_connections=160
+      - -c
+      - max_locks_per_transaction=1024
+      - -c
+      - multixact_member_buffers=16MB
+      - -c
+      - multixact_offset_buffers=4MB
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - temp_file_limit=256MB
+      - -c
+      - max_wal_size=1GB
+      - -c
+      - wal_compression=lz4
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.max=10000
+      - -c
+      - pg_stat_statements.track=all
+      - -c
+      - pg_stat_statements.track_utility=off
+      - -c
+      - pg_stat_statements.track_planning=off
+      - -c
+      - track_io_timing=on
+      - -c
+      - track_wal_io_timing=on
+      - -c
+      - fsync=on
+      - -c
+      - full_page_writes=on
+      - -c
+      - synchronous_commit=on
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=60s
+      - -c
+      - 'archive_command=env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp LC_ALL=C /opt/pgbackrest/pgbackrest --config=/run/pgbackrest/pgbackrest.conf --stanza=milvago archive-push "%p"'
+    volumes:
+      - type: volume
+        source: backup-runtime-public
+        target: /opt/pgbackrest
+        read_only: true
+        volume: {nocopy: true}
+      - type: volume
+        source: backup-client-material
+        target: /run/pgbackrest
+        read_only: true
+        volume: {nocopy: true}
+      - type: volume
+        source: backup-pg-socket
+        target: /var/run/postgresql
+      - type: volume
+        source: backup-archive-spool
+        target: /var/spool/pgbackrest
+        volume: {nocopy: true}
+    depends_on:
+      backup-runtime-install: {condition: service_completed_successfully}
+      backup-credentials-check: {condition: service_completed_successfully}
+      backup-spool-prepare: {condition: service_completed_successfully}
+
+  backup-stanza:
+    <<: *backup-job
+    profiles: [backup]
+    entrypoint: [/usr/local/bin/pgbackrest]
+    command: [--config=/run/pgbackrest/pgbackrest.conf, --stanza=milvago, stanza-create]
+    networks: [backup-egress]
+    volumes: &backup-client-mounts
+      - type: volume
+        source: database
+        target: /var/lib/postgresql
+        read_only: true
+        volume: {nocopy: true}
+      - type: volume
+        source: backup-pg-socket
+        target: /var/run/postgresql
+        read_only: true
+        volume: {nocopy: true}
+      - type: volume
+        source: backup-client-material
+        target: /run/pgbackrest
+        read_only: true
+        volume: {nocopy: true}
+    depends_on:
+      database: {condition: service_healthy}
+
+  backup-scheduler:
+    <<: *backup-job
+    profiles: [backup]
+    command: [schedule-backups]
+    restart: unless-stopped
+    logging:
+      driver: local
+      options: {max-size: 4m, max-file: "1", compress: "false"}
+    stop_grace_period: 15s
+    networks: [backup-egress]
+    volumes: &backup-schedule-mounts
+      - type: volume
+        source: database
+        target: /var/lib/postgresql
+        read_only: true
+        volume: {nocopy: true}
+      - type: volume
+        source: backup-pg-socket
+        target: /var/run/postgresql
+        read_only: true
+        volume: {nocopy: true}
+      - type: volume
+        source: backup-client-material
+        target: /run/pgbackrest
+        read_only: true
+        volume: {nocopy: true}
+      - type: volume
+        source: backup-schedule
+        target: /var/lib/milvago/pgbackrest/schedule
+    depends_on:
+      backup-stanza: {condition: service_completed_successfully}
+
+  backup-initial-cycle:
+    <<: *backup-job
+    profiles: [backup]
+    command: [backup-cycle]
+    stop_grace_period: 15s
+    networks: [backup-egress]
+    volumes: *backup-schedule-mounts
+    depends_on:
+      database: {condition: service_healthy}
+
+  # Expensive, one-time initial provisioning; never use as an HTTP health probe.
+  backup-initial-check:
+    <<: *backup-job
+    profiles: [backup]
+    command: [check-initial-backups]
+    networks: [backup-egress]
+    volumes: *backup-client-mounts
+    depends_on:
+      database: {condition: service_healthy}
+
+  backup-metrics:
+    <<: *backup-job
+    profiles: [backup-observe]
+    command: [backup-metrics]
+    network_mode: none
+    mem_limit: 96m
+    memswap_limit: 96m
+    volumes:
+      - type: volume
+        source: backup-schedule
+        target: /var/lib/milvago/pgbackrest/schedule
+        read_only: true
+        volume: {nocopy: true}
+
+networks:
+  backup-egress: {}
+
+volumes:
+  backup-runtime-public:
+    name: ${COMPOSE_PROJECT_NAME}_backup_runtime_${MILVAGO_BACKUP_RUNTIME_ID:?Configure the native binary digest}
+  backup-client-material:
+    name: ${COMPOSE_PROJECT_NAME}_backup_client_${MILVAGO_BACKUP_GENERATION:?Prepare private backup credentials}
+  # A new credential generation starts with an untrusted checkpoint and a full.
+  backup-schedule:
+    name: ${COMPOSE_PROJECT_NAME}_backup_schedule_${MILVAGO_BACKUP_GENERATION:?Prepare private backup credentials}
+  backup-pg-socket: {}
+  # Rebuildable acknowledgements, outside PGDATA; recovery uses a new generation.
+  backup-archive-spool:
+    name: ${COMPOSE_PROJECT_NAME}_backup_spool_${MILVAGO_BACKUP_GENERATION:?Prepare private backup credentials}

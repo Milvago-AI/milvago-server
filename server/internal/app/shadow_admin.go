@@ -54,12 +54,23 @@ func (a *App) saveShadowFilter(w http.ResponseWriter, r *http.Request, tx pgx.Tx
 	if e != nil {
 		return e
 	}
+	if actors, ok := f.Criteria["actor_id"].([]string); ok {
+		for _, subject := range actors {
+			pending, err := identityErasurePending(r, tx, subject)
+			if err != nil {
+				return err
+			}
+			if pending {
+				return apiError{409, "identity_erasure_pending", "Identity erasure is still in progress."}
+			}
+		}
+	}
 	raw, _ := json.Marshal(f.Criteria)
 	id := r.PathValue("id")
 	status := 200
 	if id == "" {
 		if e = tx.QueryRow(r.Context(), `INSERT INTO shadow_saved_filters(organization_id,user_id,name,shared,filters) VALUES($1,$2,$3,$4,$5) RETURNING id`, s.OrganizationID, s.UserID, body.Name, body.Shared, raw).Scan(&id); e != nil {
-			return e
+			return identityBindingProtocolError(e)
 		}
 		status = 201
 	} else {
@@ -68,7 +79,7 @@ func (a *App) saveShadowFilter(w http.ResponseWriter, r *http.Request, tx pgx.Tx
 		}
 		tag, e := tx.Exec(r.Context(), `UPDATE shadow_saved_filters SET name=$1,shared=$2,filters=$3,updated_at=now() WHERE id=$4 AND (user_id=$5 OR (shared AND $6))`, body.Name, body.Shared, raw, id, s.UserID, hasPermission(s.Permissions, permPolicyManage))
 		if e != nil {
-			return e
+			return identityBindingProtocolError(e)
 		}
 		if tag.RowsAffected() == 0 {
 			return apiError{404, "not_found", "Filter not found or not editable."}
@@ -124,7 +135,10 @@ func (a *App) purgeContent(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s 
 	if body.Before.IsZero() || body.Before.After(time.Now().Add(time.Minute)) {
 		return bad("Provide a valid cutoff date.")
 	}
-	tag, e := tx.Exec(r.Context(), `DELETE FROM shadow_content c USING shadow_events e WHERE c.organization_id=e.organization_id AND c.device_id=e.device_id AND c.event_id=e.id AND e.occurred_at<$1`, body.Before)
+	if e := pinConversationGlobalSourceScope(r.Context(), tx, s.OrganizationID); e != nil {
+		return e
+	}
+	tag, e := tx.Exec(r.Context(), `DELETE FROM shadow_content c USING shadow_events e WHERE c.organization_id=e.organization_id AND c.device_id=e.device_id AND c.event_id=e.id AND c.event_occurred_at=e.occurred_at AND e.occurred_at<$1`, body.Before)
 	if e != nil {
 		return e
 	}
@@ -168,16 +182,19 @@ func (a *App) shadowMetrics(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s
 	if !a.config.ShadowMetrics {
 		return apiError{404, "metrics_disabled", "Metrics are disabled on this server."}
 	}
+	if e := pinConversationGlobalSourceNowait(r.Context(), tx, s.OrganizationID); e != nil {
+		return e
+	}
 	if r.URL.Query().Get("format") == "prometheus" {
 		var prompts, responses, navigations, blocked int64
-		if e := tx.QueryRow(r.Context(), `SELECT count(*) FILTER(WHERE kind='prompt'),count(*) FILTER(WHERE kind='response'),count(*) FILTER(WHERE kind='navigation'),count(*) FILTER(WHERE action='blocked') FROM shadow_events e WHERE occurred_at>=now()-interval '24 hours' AND NOT `+attachmentOnly("e")).Scan(&prompts, &responses, &navigations, &blocked); e != nil {
+		if e := tx.QueryRow(r.Context(), `SELECT count(*) FILTER(WHERE kind='prompt'),count(*) FILTER(WHERE kind='response'),count(*) FILTER(WHERE kind='navigation'),count(*) FILTER(WHERE action='blocked') FROM shadow_event_metadata e WHERE occurred_at>=now()-interval '24 hours' AND NOT `+attachmentOnly("e")).Scan(&prompts, &responses, &navigations, &blocked); e != nil {
 			return e
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_, e := fmt.Fprintf(w, "# HELP milvago_shadow_events_24h Events in this organization over the last 24 hours.\n# TYPE milvago_shadow_events_24h gauge\nmilvago_shadow_events_24h{kind=\"prompt\"} %d\nmilvago_shadow_events_24h{kind=\"response\"} %d\nmilvago_shadow_events_24h{kind=\"navigation\"} %d\n# TYPE milvago_shadow_blocked_24h gauge\nmilvago_shadow_blocked_24h %d\n", prompts, responses, navigations, blocked)
 		return e
 	}
-	return jsonQuery(w, r, tx, `SELECT jsonb_build_object('events',count(*),'prompts',count(*) FILTER(WHERE kind='prompt'),'responses',count(*) FILTER(WHERE kind='response'),'navigations',count(*) FILTER(WHERE kind='navigation'),'blocked',count(*) FILTER(WHERE action='blocked')) FROM shadow_events e WHERE occurred_at>=now()-interval '24 hours' AND NOT `+attachmentOnly("e"))
+	return jsonQuery(w, r, tx, `SELECT jsonb_build_object('events',count(*),'prompts',count(*) FILTER(WHERE kind='prompt'),'responses',count(*) FILTER(WHERE kind='response'),'navigations',count(*) FILTER(WHERE kind='navigation'),'blocked',count(*) FILTER(WHERE action='blocked')) FROM shadow_event_metadata e WHERE occurred_at>=now()-interval '24 hours' AND NOT `+attachmentOnly("e"))
 }
 func (a *App) registerShadowRoutes() {
 	a.mux.HandleFunc("GET /v4/policy", a.v4Policy)

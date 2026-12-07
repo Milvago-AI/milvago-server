@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -35,4 +36,21 @@ func setTenant(t *testing.T, admin *pgxpool.Pool, org string) {
 			t.Errorf("could not restore the tenant context: %v", e)
 		}
 	})
+}
+
+// pgx runs AfterRelease asynchronously, including the recovery borrow fence.
+// A bounded wait distinguishes that cleanup from a genuinely retained borrow.
+func requireFixturePoolAcquiredConns(t *testing.T, pool *pgxpool.Pool, want int32) {
+	t.Helper()
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for pool.Stat().AcquiredConns() != want {
+		select {
+		case <-deadline.C:
+			t.Fatalf("pool retained %d acquired connections after cleanup; want %d", pool.Stat().AcquiredConns(), want)
+		case <-tick.C:
+		}
+	}
 }

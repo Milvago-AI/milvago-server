@@ -10,6 +10,13 @@ import (
 // Migrations install read indexes; API processes keep their existing non-DDL role.
 // Keep operator limits when stricter, and restore both settings in this transaction.
 func initializeDataReadIndexes(ctx context.Context, tx pgx.Tx) error {
+	var projected bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('public.shadow_events_presence_device_time') IS NOT NULL`).Scan(&projected); err != nil {
+		return err
+	}
+	if projected {
+		return validatePresenceSourceIndex(ctx, tx)
+	}
 	var originalLock, originalStatement string
 	if err := tx.QueryRow(ctx, `SELECT current_setting('lock_timeout'), current_setting('statement_timeout')`).Scan(&originalLock, &originalStatement); err != nil {
 		return err

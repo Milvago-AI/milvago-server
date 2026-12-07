@@ -16,14 +16,14 @@ jobs:
   discovery-load:
     name: discovery-load (${{ matrix.profile }}, managed Compose)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         profile: [Smoke, FleetSmoke, FleetDenseSmoke, DNSHintsSmoke]
     services:
       database:
-        image: postgres:18.4@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
+        image: postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b
         env:
           POSTGRES_USER: fixture_admin
           POSTGRES_PASSWORD: fixture-only
@@ -39,6 +39,8 @@ jobs:
       TEST_DATABASE_URL: postgres://milvago_runtime:fixture-runtime@127.0.0.1/milvago_test?sslmode=disable&pool_max_conns=12
       TEST_MIGRATION_DATABASE_URL: postgres://milvago_migration:fixture-migration@127.0.0.1/milvago_test?sslmode=disable
       MILVAGO_REQUIRE_INTEGRATION: '1'
+      MILVAGO_NATIVE_FIXTURE: '1'
+      MILVAGO_NATIVE_FIXTURE_DIRECTORY: /opt/milvago/postgres
       MILVAGO_DISCOVERY_LOAD_SMOKE: '1'
       MILVAGO_DISCOVERY_EXPECT_WAL_COMPRESSION: 'off'
       DISCOVERY_LOAD_PROFILE: ${{ matrix.profile }}
@@ -52,6 +54,23 @@ jobs:
           cache-dependency-path: server/go.sum
       - run: rustup toolchain install 1.96.1 --profile minimal --target wasm32-unknown-unknown
       - run: sh scripts/build-dlp.sh && sh scripts/build-discovery.sh
+      - name: Compile the production native PostgreSQL fixture
+        env:
+          FIXTURE_DATABASE_CONTAINER: ${{ job.services.database.id }}
+        run: |
+          set -euo pipefail
+          native_stage=$(mktemp -d "$RUNNER_TEMP/milvago-native.XXXXXXXX")
+          trap 'rm -rf -- "$native_stage"' EXIT
+          sh scripts/postgres-native-fixture-dockerfile.sh > "$native_stage/Dockerfile"
+          docker build --file "$native_stage/Dockerfile" --target postgres-fixture --output "type=local,dest=$native_stage/bundle" .
+          docker exec --user 0 "$FIXTURE_DATABASE_CONTAINER" install -d -m 0755 /opt/milvago/postgres/extension
+          docker cp "$native_stage/bundle/extension/." "$FIXTURE_DATABASE_CONTAINER:/opt/milvago/postgres/extension/"
+      - name: Configure the disposable partition lock budget
+        env:
+          FIXTURE_DATABASE_CONTAINER: ${{ job.services.database.id }}
+        run: |
+          docker exec "$FIXTURE_DATABASE_CONTAINER" psql -U fixture_admin -d milvago_test -v ON_ERROR_STOP=1 -c 'ALTER SYSTEM SET max_locks_per_transaction=1024'
+          docker restart "$FIXTURE_DATABASE_CONTAINER"
       - run: go run ../scripts/discovery-fixture.go
         working-directory: server
       # Each unchanged load profile owns a fresh fixture and its own bounded budget.

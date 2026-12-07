@@ -9,7 +9,7 @@ import (
 // The background path owns a fresh tenant transaction. Its arguments contain
 // only a bounded aggregate key and an edition-selected constant SQL fragment.
 func (a *App) refreshDiscoveryApplications(ctx context.Context, key discoveryReadKey, additional string) (json.RawMessage, error) {
-	tx, err := a.db.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := beginDatabaseTxOptions(ctx, a.consoleDatabase(), pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, err
 	}
@@ -24,24 +24,35 @@ func readDiscoveryApplications(ctx context.Context, tx pgx.Tx, key discoveryRead
 	// Seek distinct application keys without rereading every identification.
 	// Deduplicate entities within each indexed device/scope group so dense
 	// fleets never produce an intermediate aggregate row for every entity.
-	rows, err := tx.Query(ctx, `WITH RECURSIVE identification_keys AS (
- (SELECT application_id,1 ordinal FROM discovery_identifications
+	projected, err := discoveryCurrentInstalled(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	identificationKeys := ` (SELECT application_id,1 ordinal FROM discovery_identifications
  WHERE organization_id=$1 AND expires_at>now() AND application_id>$2 AND strpos(lower(application_id),lower($3))>0
  ORDER BY application_id LIMIT 1)
  UNION ALL
  SELECT next.application_id,previous.ordinal+1 FROM identification_keys previous CROSS JOIN LATERAL (
  SELECT application_id FROM discovery_identifications WHERE organization_id=$1 AND expires_at>now()
  AND application_id>previous.application_id AND strpos(lower(application_id),lower($3))>0
- ORDER BY application_id LIMIT 1) next WHERE previous.ordinal<$4
+ ORDER BY application_id LIMIT 1) next WHERE previous.ordinal<$4`
+	scopesQuery := ` SELECT application_id,device_id,scope,count(DISTINCT entity_id) instances,min(first_seen) first_seen,max(last_seen) last_seen,
+ bool_or(state='executed') executed,bool_or(state='indication') indication,bool_or(state='installed') installed,bool_or(state='interface_recognized') interface
+ FROM discovery_identifications WHERE organization_id=$1 AND expires_at>now() AND application_id IN (SELECT application_id FROM page_keys)
+ GROUP BY application_id,device_id,scope`
+	if projected {
+		identificationKeys = `SELECT application_id FROM public.read_discovery_current_keys($1,$2,$3,$4)`
+		scopesQuery = `SELECT application_id,device_id,scope,instances,first_seen,last_seen,executed,indication,installed,interface
+ FROM public.read_discovery_current_scopes($1,ARRAY(SELECT application_id FROM page_keys),false)`
+	}
+	rows, err := tx.Query(ctx, `WITH RECURSIVE identification_keys AS (
+`+identificationKeys+`
  ), page_keys AS MATERIALIZED (
  SELECT application_id FROM (
  SELECT application_id FROM identification_keys
  UNION `+discoveryAdditionalInventoryKeys(key.inventory)+`
  ) selected ORDER BY application_id LIMIT $4), scopes AS (
- SELECT application_id,device_id,scope,count(DISTINCT entity_id) instances,min(first_seen) first_seen,max(last_seen) last_seen,
- bool_or(state='executed') executed,bool_or(state='indication') indication,bool_or(state='installed') installed,bool_or(state='interface_recognized') interface
- FROM discovery_identifications WHERE organization_id=$1 AND expires_at>now() AND application_id IN (SELECT application_id FROM page_keys)
- GROUP BY application_id,device_id,scope),
+`+scopesQuery+`),
  additional_devices AS (SELECT * FROM (`+additional+`) selected WHERE application_id IN (SELECT application_id FROM page_keys)),
  devices AS (
  SELECT application_id,device_id,sum(instances) instances,min(first_seen) first_seen,max(last_seen) last_seen,

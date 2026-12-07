@@ -91,12 +91,15 @@ CREATE TABLE IF NOT EXISTS setup_sessions (
  id_hash bytea PRIMARY KEY, csrf text NOT NULL, expires_at timestamptz NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
- organization_id uuid PRIMARY KEY REFERENCES organizations, retention_days integer NOT NULL DEFAULT 90 CHECK (retention_days BETWEEN 1 AND 365),
+ organization_id uuid PRIMARY KEY REFERENCES organizations, retention_days integer NOT NULL DEFAULT 90 CHECK (retention_days BETWEEN 1 AND 1095),
  require_mfa boolean NOT NULL DEFAULT false
 );
--- Detailed events live at most min(retention_days, identity_link_days) days. Both
--- default to 90 so the default identity link is effective, not nominal.
+-- Event and identity-link retention are independent. Expired links leave the
+-- metadata available for its own retention period; both default to 90 days.
 ALTER TABLE settings ALTER COLUMN retention_days SET DEFAULT 90;
+ALTER TABLE settings DROP CONSTRAINT IF EXISTS settings_retention_days_check;
+ALTER TABLE settings ADD CONSTRAINT settings_retention_days_check CHECK(retention_days BETWEEN 1 AND 1095);
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS audit_retention_days integer NOT NULL DEFAULT 730 CHECK(audit_retention_days BETWEEN 730 AND 1095);
 CREATE TABLE IF NOT EXISTS policies (
  organization_id uuid PRIMARY KEY REFERENCES organizations, revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
  rules jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(rules)='array'), updated_at timestamptz NOT NULL DEFAULT now()
@@ -133,7 +136,7 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 -- Which API key performed the action, when it was not an interactive session.
 -- Nullable: a console session leaves it NULL. Deliberately NOT a foreign key -- the
--- cascade loop in db.go rewrites every single-column foreign key to ON DELETE CASCADE,
+-- legacy cascade migration rewrites runtime-managed foreign keys to ON DELETE CASCADE,
 -- and a cascade into audit is refused by the append-only trigger below, which would
 -- make the hourly purge of a retired key fail permanently.
 ALTER TABLE audit ADD COLUMN IF NOT EXISTS api_key_id uuid;
@@ -169,7 +172,7 @@ BEGIN
  IF TG_OP = 'DELETE'
   AND coalesce(current_setting('milvago.purge_audit_before', true),'') <> ''
   AND OLD.occurred_at < current_setting('milvago.purge_audit_before', true)::timestamptz
-  AND OLD.occurred_at < now()-interval '730 days' THEN
+  AND OLD.occurred_at < now()-make_interval(days => coalesce((SELECT s.audit_retention_days FROM public.settings s WHERE s.organization_id=OLD.organization_id),1095)) THEN
   RETURN OLD;
  END IF;
  RAISE EXCEPTION 'audit is append only';
@@ -255,7 +258,7 @@ REVOKE ALL ON FUNCTION effective_access(uuid,uuid) FROM PUBLIC;
 ALTER TABLE memberships DROP COLUMN IF EXISTS content_access;
 DROP FUNCTION IF EXISTS subtree_members(uuid,uuid);
 CREATE OR REPLACE FUNCTION subtree_members(identity_id uuid, root_org uuid)
-RETURNS TABLE(organization_id uuid, organization_name text, member_id uuid, email text, display_name text, role text, identity_type text, language text)
+RETURNS TABLE(organization_id uuid, organization_name text, member_id uuid, email text, display_name text, role text, identity_type text, language text, membership_generation uuid)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=public,pg_temp
 AS $$ BEGIN
  IF NOT EXISTS(SELECT 1 FROM effective_access(identity_id,root_org) WHERE 'members.read'=ANY(permissions)) THEN
@@ -268,7 +271,7 @@ AS $$ BEGIN
    UNION ALL
    SELECT o.id FROM public.organizations o JOIN sub s ON o.parent_id=s.org
   )
-  SELECT o.id,o.name,u.id,u.email,u.display_name,m.role,u.identity_type,u.language
+  SELECT o.id,o.name,u.id,u.email,u.display_name,m.role,u.identity_type,u.language,m.recovery_generation
   FROM sub s JOIN public.organizations o ON o.id=s.org
   JOIN public.memberships m ON m.organization_id=o.id
   JOIN public.users u ON u.id=m.user_id

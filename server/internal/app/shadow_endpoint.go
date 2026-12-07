@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -126,6 +127,8 @@ func (a *App) openShadow(org, purpose, encoded string) ([]byte, error) {
 }
 
 type V2Event struct {
+	DeliveryIntent string    `json:"delivery_intent,omitempty"`
+	DeliveryFormat int       `json:"delivery_format,omitempty"`
 	DLP            *DLPTrace `json:"dlp,omitempty"`
 	PlatformID     string    `json:"platform_id,omitempty"`
 	DecisionReason string    `json:"decision_reason,omitempty"`
@@ -269,7 +272,7 @@ func validEventDecision(v *V2Event) bool {
 }
 
 func validateEventIdentity(v *V2Event, now time.Time) error {
-	if !uuidPattern.MatchString(v.ID) || v.OccurredAt.IsZero() || v.OccurredAt.After(now.Add(5*time.Minute)) || v.OccurredAt.Before(now.AddDate(-1, 0, 0)) || v.PolicyRevision < 1 {
+	if !validEventIdentityTime(v.ID, v.OccurredAt, now) || !validEventDeliveryIntent(*v, now) || v.PolicyRevision < 1 {
 		return bad("Invalid event identity, time or policy revision.")
 	}
 	if !slices.Contains(eventKinds, v.Kind) || !slices.Contains(eventActions, v.Action) || !slices.Contains(eventSources, v.Source) || !categoryPattern.MatchString(v.Tool) || !domainPattern.MatchString(v.Provider) || len(v.Provider) > 100 || v.Characters < 0 || v.Characters > 10000000 || v.Labels == nil || len(v.Labels) > 16 {
@@ -353,6 +356,10 @@ func (a *App) v2PolicyRequest(w http.ResponseWriter, r *http.Request) error {
 	return a.versionedPolicyRequest(w, r, 2)
 }
 func (a *App) versionedPolicyRequest(w http.ResponseWriter, r *http.Request, version int) error {
+	// Policy delivery reads configuration and catalogue metadata, without a
+	// temporal fact lookup. Reuse its plans while retaining live credential,
+	// policy and receipt-hook checks in the request's own transaction.
+	r = r.WithContext(context.WithValue(r.Context(), partitionFreeDeviceSetupKey{}, true))
 	tx, org, id, e := a.deviceTx(r)
 	if e != nil {
 		return e
@@ -377,6 +384,13 @@ func (a *App) versionedPolicyRequest(w http.ResponseWriter, r *http.Request, ver
 	_ = json.Unmarshal(rawConfig, &config)
 	delete(config, "operations")
 	delete(config, "enrollment")
+	deliveryReady, e := eventDeliveryIntentReady(r.Context(), tx)
+	if e != nil {
+		return e
+	}
+	if deliveryReady {
+		config["ingestion"] = json.RawMessage(`{"delivery_intent":1,"fact_identity":2}`)
+	}
 	if !detectionEngineCapable(engineVersion) {
 		delete(config, "discovery")
 	}
@@ -396,7 +410,11 @@ func (a *App) versionedPolicyRequest(w http.ResponseWriter, r *http.Request, ver
 		}
 	}
 	if version >= 4 {
-		settings.Revision, e = a.enrichDLPPolicy(r, tx, org, id, config, settings.Revision)
+		dlp, err := a.readDLP(r.Context(), tx, org, "endpoint", "device", id, 0)
+		if err != nil {
+			return err
+		}
+		settings.Revision, e = a.enrichDLPPolicy(r, tx, org, id, config, caps, settings.Revision, dlp)
 		if e != nil {
 			return e
 		}
@@ -407,7 +425,7 @@ func (a *App) versionedPolicyRequest(w http.ResponseWriter, r *http.Request, ver
 		return e
 	}
 	signature := ed25519.Sign(a.policyKey(org), raw)
-	if _, e = tx.Exec(r.Context(), `UPDATE devices SET last_seen=now() WHERE id=$1`, id); e != nil {
+	if e = a.touchDevicePresence(r.Context(), tx, org, id); e != nil {
 		return e
 	}
 	if e = tx.Commit(r.Context()); e != nil {
@@ -429,6 +447,8 @@ func (a *App) v2Ingest(w http.ResponseWriter, r *http.Request) {
 // agent already stored.
 type V2Completion struct {
 	ID             string `json:"id"`
+	DeliveryIntent string `json:"delivery_intent,omitempty"`
+	DeliveryFormat int    `json:"delivery_format,omitempty"`
 	Model          string `json:"model,omitempty"`
 	Effort         string `json:"effort,omitempty"`
 	ConversationID string `json:"conversation_id,omitempty"`
@@ -449,6 +469,18 @@ func (a *App) v2Complete(w http.ResponseWriter, r *http.Request) {
 // out of reach entirely, and a replay changes nothing. The "fill only when empty"
 // shape follows the one already in service for invitations (invitations.go).
 func validateCompletion(c V2Completion) error {
+	if c.DeliveryFormat != 0 && c.DeliveryFormat != 2 {
+		return bad("Invalid completion capture format.")
+	}
+	if c.DeliveryFormat == 0 && c.DeliveryIntent != "" {
+		return bad("Invalid completion capture binding.")
+	}
+	if c.DeliveryFormat == 2 {
+		_, valid := eventIdentityCreatedAt(c.DeliveryIntent)
+		if !valid || !uuidPattern.MatchString(c.ID) || c.ID[14] != '8' || !strings.ContainsRune("89abAB", rune(c.ID[19])) || !strings.EqualFold(c.ID[:13], c.DeliveryIntent[:13]) {
+			return bad("Invalid completion capture binding.")
+		}
+	}
 	for _, s := range []string{c.Model, c.Effort, c.ConversationID} {
 		if s != "" && !validMetadata(s, 200) {
 			return bad("Invalid optional metadata.")
@@ -499,10 +531,20 @@ func (a *App) v2CompleteRequest(w http.ResponseWriter, r *http.Request) error {
 		return e
 	}
 	defer tx.Rollback(r.Context())
+	if e = pinConversationGlobalSourceScope(r.Context(), tx, org); e != nil {
+		return e
+	}
 	// Observing which model answered is inventory in every edition; the decision is
 	// not, and a completion carries none. Community keeps the model, like ingestion.
 	applied := []string{}
 	for _, c := range body.Completions {
+		at, err := retainedEventCompletionAnchor(r.Context(), tx, org, device, c)
+		if err != nil {
+			return err
+		}
+		if at == nil {
+			continue
+		}
 		tag, e := tx.Exec(r.Context(), `UPDATE shadow_events SET
 			model=CASE WHEN model='' AND $4<>'' THEN $4 ELSE model END,
 			effort=CASE WHEN effort='' AND $5<>'' THEN $5 ELSE effort END,
@@ -510,15 +552,15 @@ func (a *App) v2CompleteRequest(w http.ResponseWriter, r *http.Request) error {
 			body_bytes=CASE WHEN body_bytes IS NULL THEN $7 ELSE body_bytes END,
 			session=CASE WHEN session='' AND $8<>'' THEN $8 ELSE session END,
 			detector=CASE WHEN detector='dom' THEN 'both' ELSE detector END
-			WHERE organization_id=$1 AND device_id=$2 AND id=$3`,
-			org, device, c.ID, c.Model, c.Effort, c.ConversationID, c.BodyBytes, c.Session)
+			WHERE organization_id=$1 AND device_id=$2 AND id=$3 AND occurred_at=$9`,
+			org, device, c.ID, c.Model, c.Effort, c.ConversationID, c.BodyBytes, c.Session, *at)
 		if e != nil {
 			return e
 		}
 		// An unknown identity is not an error: the event may have been purged by
 		// retention between the send and the completion. It simply applies to nothing.
 		if tag.RowsAffected() > 0 {
-			if e = completeDLPObservation(r, tx, org, device, c.ID); e != nil {
+			if e = completeDLPObservation(r, tx, org, device, c.ID, *at); e != nil {
 				return e
 			}
 			applied = append(applied, c.ID)
@@ -535,10 +577,10 @@ func validateIngestEvents(events []V2Event, deviceKind string, now time.Time) ([
 	seen := map[string]bool{}
 	for i := range events {
 		v := &events[i]
-		if !uuidPattern.MatchString(v.ID) || seen[v.ID] {
+		if !uuidPattern.MatchString(v.ID) || seen[strings.ToLower(v.ID)] {
 			return nil, bad("Event identities must be valid and unique within a batch.")
 		}
-		seen[v.ID] = true
+		seen[strings.ToLower(v.ID)] = true
 		if v.Source == "native" && deviceKind != "native" {
 			return nil, forbidden()
 		}
@@ -575,12 +617,15 @@ func eventSensitivity(v V2Event, cfg ShadowSettings) string {
 }
 
 type ingestBatchState struct {
+	deliveryIntents         map[string]string
+	deliveryFormats         map[string]int
 	org, device, deviceKind string
 	cfg                     ShadowSettings
 	dlpRetention            int
 	v4Revision              int64
 	dlpPolicies             map[string]DLPPolicy
 	retainedAfter           time.Time
+	identityRetainedAfter   time.Time
 	aliasKey                []byte
 	catalogues              detectionEventBatch
 	writes                  pgx.Batch
@@ -618,6 +663,9 @@ func (a *App) queueIngestEvent(r *http.Request, tx pgx.Tx, state *ingestBatchSta
 }
 
 func (a *App) sealAndQueueIngestEvent(r *http.Request, tx pgx.Tx, state *ingestBatchState, v V2Event) error {
+	if v.OccurredAt.Before(state.identityRetainedAfter) {
+		v.User = ""
+	}
 	labels, _ := json.Marshal(v.Labels)
 	if v.Files == nil {
 		v.Files = []string{}
@@ -650,10 +698,6 @@ func (a *App) sealAndQueueIngestEvent(r *http.Request, tx pgx.Tx, state *ingestB
 		}
 		content = []byte(encrypted)
 	}
-	// Pipeline bounded writes on this transaction's connection. The CTE's
-	// RETURNING set keeps content and DLP attribution conditional on a NEW event, so a
-	// replay cannot recreate purged content or overwrite the original record.
-	// Association remains resolved at the event's timestamp under tenant RLS.
 	var traceFingerprint, traceAction, traceDelivery, traceDecisions any
 	if v.DLP != nil {
 		traceFingerprint = v.DLP.Fingerprint
@@ -661,24 +705,16 @@ func (a *App) sealAndQueueIngestEvent(r *http.Request, tx pgx.Tx, state *ingestB
 		traceDelivery = v.DLP.Delivery
 		traceDecisions = dlpJSON(v.DLP.Decisions)
 	}
-	state.writes.Queue(`WITH inserted AS (
- INSERT INTO shadow_events(organization_id,device_id,id,occurred_at,kind,provider,source,tool,model,effort,conversation_id,correlation_id,url,action,characters,labels,policy_revision,collaborator_id,sensitivity,platform_id,decision_reason,files,"user",user_key,detector,catalog_revision,input_tokens,output_tokens,body_bytes,characters_known,session)
- SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-  (SELECT collaborator_id FROM device_collaborators WHERE device_id=$2 AND bound_at<=$18::timestamptz AND expires_at>$18::timestamptz AND expires_at>now()),
-  $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$33
- WHERE NOT EXISTS(SELECT 1 FROM shadow_erased_events erased
- WHERE erased.organization_id=$1 AND erased.device_id=$2 AND erased.event_id=$3)
- ON CONFLICT DO NOTHING RETURNING organization_id,device_id,id
-)
- , content_written AS (
- INSERT INTO shadow_content(organization_id,device_id,event_id,encrypted,expires_at)
- SELECT organization_id,device_id,id,$31::bytea,now()+make_interval(days=>$32)
- FROM inserted WHERE $31::bytea IS NOT NULL RETURNING event_id
- )
- INSERT INTO dlp_decisions(organization_id,channel,policy_fingerprint,device_id,event_id,action,delivery,decisions,occurred_at,expires_at)
- SELECT organization_id,$7,$34::text,device_id,id,$35::text,$36::text,$37::jsonb,$4::timestamptz,$4::timestamptz+make_interval(days=>$38)
- FROM inserted WHERE $34::text IS NOT NULL ON CONFLICT DO NOTHING`, state.org, state.device, v.ID, v.OccurredAt, v.Kind, v.Provider, v.Source, v.Tool, v.Model, v.Effort, v.ConversationID, v.CorrelationID, v.URL, v.Action, v.Characters, labels, v.PolicyRevision, v.OccurredAt, sensitivity, v.PlatformID, v.DecisionReason, files, v.User, userKey, v.Detector, v.CatalogRevision, v.InputTokens, v.OutputTokens, v.BodyBytes, v.CharactersKnown == nil || *v.CharactersKnown, content, state.cfg.Config.Collection.ContentRetentionDays, v.Session, traceFingerprint, traceAction, traceDelivery, traceDecisions, state.dlpRetention)
+	state.writes.Queue(ingestPipelineCallSQL,
+		state.org, state.device, v.ID, v.OccurredAt, v.Kind, v.Provider, v.Source, v.Tool, v.Model, v.Effort,
+		v.ConversationID, v.CorrelationID, v.URL, v.Action, v.Characters, labels, v.PolicyRevision, v.OccurredAt,
+		sensitivity, v.PlatformID, v.DecisionReason, files, v.User, userKey, v.Detector, v.CatalogRevision,
+		v.InputTokens, v.OutputTokens, v.BodyBytes, v.CharactersKnown == nil || *v.CharactersKnown,
+		content, state.cfg.Config.Collection.ContentRetentionDays, v.Session, traceFingerprint,
+		traceAction, traceDelivery, traceDecisions, state.dlpRetention, state.identityRetainedAfter,
+	)
 
+	state.keepDeliveryIntent(v)
 	state.accepted = append(state.accepted, v.ID)
 	return nil
 }
@@ -690,9 +726,36 @@ func (a *App) writeIngestBatch(r *http.Request, tx pgx.Tx, state *ingestBatchSta
 		}
 	}
 	if state.writes.Len() == 0 {
-		return nil
+		return a.touchDevicePresence(r.Context(), tx, state.org, state.device)
 	}
-	return tx.SendBatch(r.Context(), &state.writes).Close()
+	if len(state.deliveryIntents) > 0 {
+		if err := requireEventDeliveryIntentReady(r.Context(), tx); err != nil {
+			return err
+		}
+	}
+	intentContext, err := state.deliveryIntentContext()
+	if err != nil {
+		return err
+	}
+	formatContext, err := state.deliveryFormatContext()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(r.Context(), `SELECT set_config('plan_cache_mode','force_custom_plan',true),set_config('milvago.event_delivery_intents',$1,true),set_config('milvago.event_delivery_formats',$2,true)`, string(intentContext), string(formatContext)); err != nil {
+		return err
+	}
+	var writes pgx.Batch
+	if err := queueIngestFacts(&writes, state); err != nil {
+		return err
+	}
+	writes.Queue(ingestPipelinePresenceCallSQL, state.org, state.device)
+	if err := tx.SendBatch(r.Context(), &writes).Close(); err != nil {
+		return eventDeliveryIntentWriteError(err)
+	}
+	if len(state.deliveryIntents) > 0 {
+		return requireEventDeliveryIntentReady(r.Context(), tx)
+	}
+	return nil
 }
 
 func (a *App) v2IngestRequest(w http.ResponseWriter, r *http.Request) error {
@@ -705,11 +768,15 @@ func (a *App) v2IngestRequest(w http.ResponseWriter, r *http.Request) error {
 	if len(body.Events) < 1 || len(body.Events) > 100 {
 		return bad("Submit between 1 and 100 events.")
 	}
+	// Policy and credential setup only touches bounded, non-temporal tables.
+	// writeIngestBatch restores custom plans before sending any fact writes.
+	r = r.WithContext(context.WithValue(r.Context(), partitionFreeDeviceSetupKey{}, true))
 	tx, org, device, e := a.deviceTx(r)
 	if e != nil {
 		return e
 	}
 	defer tx.Rollback(r.Context())
+	r = r.WithContext(withIngestCatalogSnapshot(r.Context(), tx))
 	cfg, e := a.effectiveShadow(r.Context(), tx, org, device)
 	if e != nil {
 		return e
@@ -723,10 +790,11 @@ func (a *App) v2IngestRequest(w http.ResponseWriter, r *http.Request) error {
 			return apiError{403, "collection_disabled", "Collection is disabled for this installation."}
 		}
 	}
-	var deviceKind string
-	if e = tx.QueryRow(r.Context(), `SELECT kind FROM devices WHERE id=$1`, device).Scan(&deviceKind); e != nil {
+	metadata, e := readIngestDeviceMetadata(r.Context(), tx, org, device)
+	if e != nil {
 		return e
 	}
+	deviceKind := metadata.Kind
 	// Only authenticated, approved devices receive permanent per-event rejects.
 	// Policy, authorization and envelope errors never authorize queue deletion.
 	now := time.Now()
@@ -745,31 +813,21 @@ func (a *App) v2IngestRequest(w http.ResponseWriter, r *http.Request) error {
 	}
 	// The request holds the privacy and policy barriers until commit. Resolve
 	// their effective values once for this bounded batch, not once per event.
-	privacy, e := a.readPrivacy(r.Context(), tx, org)
+	privacy, e := a.readIngestPrivacy(r.Context(), tx, org)
 	if e != nil {
 		return e
 	}
-	var retentionDays int
-	if e = tx.QueryRow(r.Context(), "SELECT retention_days FROM settings WHERE organization_id=$1 FOR SHARE", org).Scan(&retentionDays); e != nil {
-		return e
-	}
-	retainedAfter := now.Add(-time.Duration(min(retentionDays, privacy.Config.IdentityDays)) * 24 * time.Hour)
-	var v4Revision int64
-	e = tx.QueryRow(r.Context(), `SELECT revision FROM dlp_device_policy_versions WHERE device_id=$1`, device).Scan(&v4Revision)
-	if e != nil && e != pgx.ErrNoRows {
-		return e
-	}
+	retentionDays := metadata.RetentionDays
+	retainedAfter := now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
+	v4Revision := metadata.DLPRevision
 	state := ingestBatchState{
 		org: org, device: device, deviceKind: deviceKind, cfg: cfg,
-		dlpRetention: min(30, retentionDays, privacy.Config.IdentityDays),
+		dlpRetention: retentionDays,
 		v4Revision:   v4Revision, dlpPolicies: map[string]DLPPolicy{},
-		retainedAfter: retainedAfter, accepted: make([]string, 0, len(body.Events)),
+		retainedAfter: retainedAfter, identityRetainedAfter: now.Add(-time.Duration(privacy.Config.IdentityDays) * 24 * time.Hour), accepted: make([]string, 0, len(body.Events)),
 	}
 	if e = a.writeIngestBatch(r, tx, &state, body.Events); e != nil {
-		return e
-	}
-	if _, e = tx.Exec(r.Context(), `UPDATE devices SET last_seen=now() WHERE id=$1`, device); e != nil {
-		return e
+		return rejectEventDeliveryIdentityConflict(r.Context(), tx, w, body.Events, e)
 	}
 	if e = tx.Commit(r.Context()); e != nil {
 		return e

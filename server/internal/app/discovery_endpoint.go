@@ -45,6 +45,7 @@ type discoveryReport struct {
 	Page             int     `json:"page"`
 	Pages            int     `json:"pages"`
 	ObservedAt       int64   `json:"observed_at"`
+	ObservedAtMicros *int64  `json:"observed_at_micros,omitempty"`
 	Complete         bool    `json:"complete"`
 	Entities         []struct {
 		ID      string          `json:"id"`
@@ -192,6 +193,9 @@ func (a *App) ingestDiscoveryReportRequest(w http.ResponseWriter, r *http.Reques
 	if err = decodeDiscoveryRaw(raw, &report); err != nil {
 		return err
 	}
+	if report.ObservedAtMicros != nil || !externalDiscoveryScopeAllowed(report.Scope) {
+		return bad("Unsupported discovery observation scope.")
+	}
 	// Reuse only the request's identified credential and already charged budget.
 	// Both transactions still verify its current device row and every authority.
 	identity, err := a.identifyDevice(r)
@@ -267,7 +271,13 @@ func (a *App) ingestDiscoveryReportRequest(w http.ResponseWriter, r *http.Reques
 		if previous != hash {
 			return apiError{409, "snapshot_conflict", "Discovery page changed during retry."}
 		}
-		if err = tx.Rollback(r.Context()); err != nil {
+		if err = a.captureDiscoveryObservation(r.Context(), tx, org, device, raw, report.ObservedAt); err != nil {
+			return err
+		}
+		// The admission charge can precede the original page's uncertain commit.
+		// Commit the credential/scan row locks after rereading its receipt, so
+		// synchronous replication also gates this acknowledgement's WAL.
+		if err = tx.Commit(r.Context()); err != nil {
 			return err
 		}
 		reply(w, 200, map[string]bool{"ok": true, "duplicate": true})
@@ -278,6 +288,9 @@ func (a *App) ingestDiscoveryReportRequest(w http.ResponseWriter, r *http.Reques
 		if errors.As(err, &capacity) && capacity.code == "discovery_capacity" {
 			return rejectDiscoveryCapacity(r, tx, org, device, report.Sequence)
 		}
+		return err
+	}
+	if err = a.captureDiscoveryObservation(r.Context(), tx, org, device, raw, report.ObservedAt); err != nil {
 		return err
 	}
 	hashes[page] = hash

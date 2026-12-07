@@ -90,7 +90,7 @@ func TestBuiltinRolePermissionsConverge(t *testing.T) {
 	if int(tag.RowsAffected()) < holders {
 		t.Fatalf("the strip reached %d role(s), expected at least %d: the negative control did not happen", tag.RowsAffected(), holders)
 	}
-	pool, e := OpenDatabase(ctx, f.a.config)
+	pool, e := openFixtureDatabase(ctx, f.a.config)
 	if e != nil {
 		t.Fatal(e)
 	}

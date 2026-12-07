@@ -189,8 +189,8 @@ func checkFullRateWindow(t *testing.T, f *observabilityFixture) time.Time {
 		if !currentRateWindow(t, f.admin).Equal(window) {
 			continue
 		}
-		// A full family admits a new key without adding a counter, while an existing
-		// key still spends its remaining budget.
+		// A full family refuses new uncounted keys, while an existing key
+		// still spends its remaining budget.
 		newKeyErr := f.a.sharedRate(ctx, 1, "one-more-key", 2)
 		existingKeyErr := f.a.sharedRate(ctx, 1, "capacity-1", 2)
 		existingKeyStatus := rateStatus(f.a.sharedRate(ctx, 1, "capacity-1", 2))
@@ -221,8 +221,8 @@ func seedFullRateWindow(t *testing.T, admin *pgxpool.Pool, window time.Time) {
 
 func assertFullRateWindow(t *testing.T, admin *pgxpool.Pool, window time.Time, newKeyErr, existingKeyErr error, existingKeyStatus int) {
 	t.Helper()
-	if newKeyErr != nil {
-		t.Fatalf("a full window refused a new key: %v", newKeyErr)
+	if rateStatus(newKeyErr) != 429 {
+		t.Fatalf("a full window admitted an uncounted key: %v", newKeyErr)
 	}
 	var keys, rows int
 	if err := admin.QueryRow(context.Background(), "SELECT keys,(SELECT count(*) FROM rate_counters WHERE family=1 AND window_start=w.window_start) FROM rate_windows w WHERE family=1 AND window_start=$1", window).Scan(&keys, &rows); err != nil || keys != 16384 || rows != 16384 {

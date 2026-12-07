@@ -43,7 +43,7 @@ func newRetentionPurgeFixture(t *testing.T) *retentionPurgeFixture {
 	}
 	// Registered first so it runs last: setTenant's restore needs a live pool.
 	t.Cleanup(func() { admin.Close() })
-	if _, e = admin.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); e != nil {
+	if _, e = admin.Exec(ctx, `DROP SCHEMA IF EXISTS milvago_storage CASCADE; DROP SCHEMA IF EXISTS milvago_legacy CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public`); e != nil {
 		t.Fatal(e)
 	}
 	identity := identityProvider(t)
@@ -51,7 +51,7 @@ func newRetentionPurgeFixture(t *testing.T) *retentionPurgeFixture {
 	gcm, _ := cipher.NewGCM(block)
 	key := ed25519.NewKeyFromSeed(make([]byte, 32))
 	config := Config{DatabaseURL: runtimeURL, MigrationURL: migrationURL, RuntimeRole: "milvago_runtime", OrganizationName: "Retention test organization", BootstrapEmail: "retention@example.test", AppURL: "http://localhost:4021", Issuer: identity.server.URL, ClientID: "test-console", ClientSecret: "synthetic-secret", SessionCipher: gcm, ContentKeys: testContentKeys(), ContentVersion: 1, SigningKey: key, UpdatePublicKey: key.Public().(ed25519.PublicKey)}
-	db, e := OpenDatabase(ctx, config)
+	db, e := openFixtureDatabase(ctx, config)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -115,10 +115,10 @@ func seedRetentionShadowRows(t *testing.T, f *retentionPurgeFixture) {
 	if e = admin.QueryRow(ctx, `INSERT INTO shadow_events(organization_id,device_id,id,occurred_at,kind,provider,tool,source,action,policy_revision,characters,sensitivity) VALUES($1,$2,gen_random_uuid(),now(),'navigation','chatgpt.com','chrome','browser','observed',1,0,'normal') RETURNING id`, org, device).Scan(&freshEvent); e != nil {
 		t.Fatal(e)
 	}
-	if tag, e := admin.Exec(ctx, `INSERT INTO shadow_content(organization_id,device_id,event_id,encrypted,expires_at) VALUES($1,$2,$3,'\x0102'::bytea,now()+interval '1 day')`, org, device, oldEvent); e != nil || tag.RowsAffected() != 1 {
+	if tag, e := admin.Exec(ctx, `INSERT INTO shadow_content(event_occurred_at,organization_id,device_id,event_id,encrypted,expires_at) VALUES(public.retained_event_time($1,$2,$3),$1,$2,$3,'\x0102'::bytea,now()+interval '1 day')`, org, device, oldEvent); e != nil || tag.RowsAffected() != 1 {
 		t.Fatal("old event content fixture missing", e)
 	}
-	if tag, e := admin.Exec(ctx, `INSERT INTO shadow_content(organization_id,device_id,event_id,encrypted,expires_at) VALUES($1,$2,$3,'\x0102'::bytea,now()-interval '1 hour')`, org, device, freshEvent); e != nil || tag.RowsAffected() != 1 {
+	if tag, e := admin.Exec(ctx, `INSERT INTO shadow_content(event_occurred_at,organization_id,device_id,event_id,encrypted,expires_at) VALUES(public.retained_event_time($1,$2,$3),$1,$2,$3,'\x0102'::bytea,now()-interval '1 hour')`, org, device, freshEvent); e != nil || tag.RowsAffected() != 1 {
 		t.Fatal("expired content fixture missing", e)
 	}
 	f.oldEvent, f.freshEvent = oldEvent, freshEvent

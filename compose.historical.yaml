@@ -1,0 +1,113 @@
+# Explicit overlay after compose.yaml and compose.compact.yaml. Audit and Shadow
+# event metadata are enabled; other history sources require separate opt-ins.
+# Owner DSNs are trusted storage credentials. Never mount them in the API.
+x-historical-worker: &historical-worker
+  image: ${MILVAGO_APPLICATION_IMAGE:-milvago-community-local:build}
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m"]
+  restart: unless-stopped
+  cpus: 1
+  mem_limit: 256m
+  pids_limit: 64
+  stop_grace_period: 15s
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+services:
+  schema-migrate:
+    <<: *historical-worker
+    restart: "no"
+    mem_limit: 512m
+    logging: {driver: none}
+    depends_on:
+      database: {condition: service_healthy}
+    environment:
+      MILVAGO_ROLE: schema-migrate
+      MILVAGO_PRODUCTION_READMODELS: "true"
+      DATABASE_URL: postgresql://milvago_runtime:${DB_RUNTIME_PASSWORD}@database:5432/milvago?pool_max_conns=1
+      MIGRATION_DATABASE_URL: postgresql://milvago_migration:${DB_MIGRATION_PASSWORD}@database:5432/milvago?pool_max_conns=1
+      DB_RUNTIME_ROLE: milvago_runtime
+      DB_PROJECTOR_ROLE: milvago_projector
+      APP_URL: http://localhost:${MILVAGO_APP_PORT:-4020}
+      BOOTSTRAP_EMAIL: ${MILVAGO_BOOTSTRAP_EMAIL:-}
+      COMMUNITY_ORG_NAME: ${MILVAGO_ORG_NAME:-Milvago}
+      EDITION: community
+      MILVAGO_HISTORICAL_JOBS: "true"
+      MILVAGO_HISTORICAL_HEALTH: ${MILVAGO_HISTORICAL_HEALTH:-false}
+      MILVAGO_HISTORICAL_DLP: ${MILVAGO_HISTORICAL_DLP:-false}
+      MILVAGO_HISTORICAL_DISCOVERY: ${MILVAGO_HISTORICAL_DISCOVERY:-false}
+      MILVAGO_HISTORICAL_INVENTORY: ${MILVAGO_HISTORICAL_INVENTORY:-false}
+      MILVAGO_HISTORICAL_CONVERSATIONS: ${MILVAGO_HISTORICAL_CONVERSATIONS:-false}
+      HISTORICAL_JOB_RESERVATION_BYTES: ${HISTORICAL_JOB_RESERVATION_BYTES:-16777216}
+      HISTORICAL_LIMITS_FILE: /run/secrets/historical-limits
+    secrets: [historical-limits]
+  identity-maintenance:
+    <<: *historical-worker
+    environment:
+      MILVAGO_ROLE: identity-maintenance
+      IDENTITY_MAINTENANCE_DATABASE_URL: postgresql://milvago_migration:${DB_MIGRATION_PASSWORD}@database:5432/milvago?pool_max_conns=1
+      EDITION: community
+  application:
+    environment:
+      MILVAGO_HISTORICAL_JOBS: "true"
+      MILVAGO_HISTORICAL_HEALTH: ${MILVAGO_HISTORICAL_HEALTH:-false}
+      MILVAGO_HISTORICAL_DLP: ${MILVAGO_HISTORICAL_DLP:-false}
+      MILVAGO_HISTORICAL_DISCOVERY: ${MILVAGO_HISTORICAL_DISCOVERY:-false}
+      MILVAGO_HISTORICAL_INVENTORY: ${MILVAGO_HISTORICAL_INVENTORY:-false}
+      MILVAGO_HISTORICAL_CONVERSATIONS: ${MILVAGO_HISTORICAL_CONVERSATIONS:-false}
+      HISTORICAL_JOB_RESERVATION_BYTES: ${HISTORICAL_JOB_RESERVATION_BYTES:-16777216}
+      HISTORICAL_ENCRYPTION_KEYS_FILE: /run/secrets/historical-keys
+      RECOVERY_JOURNAL_ENCRYPTION_KEYS_FILE: /run/secrets/historical-journal-purpose-keys
+    secrets: [historical-keys, historical-journal-purpose-keys]
+  migrate:
+    depends_on:
+      schema-migrate: {condition: service_completed_successfully}
+    environment:
+      MILVAGO_HISTORICAL_JOBS: "true"
+      MILVAGO_HISTORICAL_HEALTH: ${MILVAGO_HISTORICAL_HEALTH:-false}
+      MILVAGO_HISTORICAL_DLP: ${MILVAGO_HISTORICAL_DLP:-false}
+      MILVAGO_HISTORICAL_DISCOVERY: ${MILVAGO_HISTORICAL_DISCOVERY:-false}
+      MILVAGO_HISTORICAL_INVENTORY: ${MILVAGO_HISTORICAL_INVENTORY:-false}
+      MILVAGO_HISTORICAL_CONVERSATIONS: ${MILVAGO_HISTORICAL_CONVERSATIONS:-false}
+      HISTORICAL_JOB_RESERVATION_BYTES: ${HISTORICAL_JOB_RESERVATION_BYTES:-16777216}
+      HISTORICAL_LIMITS_FILE: /run/secrets/historical-limits
+    secrets: [historical-limits]
+  historical-worker:
+    <<: *historical-worker
+    environment:
+      MILVAGO_ROLE: historical-worker
+      HISTORICAL_WORKER_DATABASE_URL_FILE: /run/secrets/historical-worker-dsn
+      HISTORICAL_ENCRYPTION_KEYS_FILE: /run/secrets/historical-keys
+      HISTORICAL_WORKER_EVENTS: "true"
+      MILVAGO_HISTORICAL_HEALTH: ${MILVAGO_HISTORICAL_HEALTH:-false}
+      MILVAGO_HISTORICAL_DLP: ${MILVAGO_HISTORICAL_DLP:-false}
+      MILVAGO_HISTORICAL_DISCOVERY: ${MILVAGO_HISTORICAL_DISCOVERY:-false}
+      MILVAGO_HISTORICAL_INVENTORY: ${MILVAGO_HISTORICAL_INVENTORY:-false}
+      MILVAGO_HISTORICAL_CONVERSATIONS: ${MILVAGO_HISTORICAL_CONVERSATIONS:-false}
+      EDITION: community
+    secrets: [historical-worker-dsn, historical-keys]
+  historical-maintenance:
+    <<: *historical-worker
+    environment:
+      MILVAGO_ROLE: historical-maintenance
+      HISTORICAL_MAINTENANCE_DATABASE_URL_FILE: /run/secrets/historical-maintenance-dsn
+      EDITION: community
+    secrets: [historical-maintenance-dsn]
+
+secrets:
+  historical-keys:
+    file: ${HISTORICAL_ENCRYPTION_KEYS_FILE:?Supply the dedicated historical key ring file}
+  historical-journal-purpose-keys:
+    file: ${RECOVERY_JOURNAL_ENCRYPTION_KEYS_FILE:?Supply the actual journal encryption key ring file}
+  historical-limits:
+    file: ${HISTORICAL_LIMITS_FILE:?Supply the historical payload and job limits file}
+  historical-worker-dsn:
+    file: ${HISTORICAL_WORKER_DATABASE_URL_FILE:?Supply the trusted historical worker owner DSN file}
+  historical-maintenance-dsn:
+    file: ${HISTORICAL_MAINTENANCE_DATABASE_URL_FILE:?Supply the trusted keyless cleanup owner DSN file}

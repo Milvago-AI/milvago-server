@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -62,14 +63,26 @@ func (a *App) changeMemberRole(w http.ResponseWriter, r *http.Request, tx pgx.Tx
 	return a.mutateMember(w, r, tx, s, body.Role)
 }
 func (a *App) removeMember(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	return a.mutateMember(w, r, tx, s, "")
+
+	var body struct {
+		Generation string `json:"generation"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(w, r, &body); err != nil {
+			return err
+		}
+	}
+	if body.Generation != "" && !recoveryJournalUUID(body.Generation) {
+		return bad("Invalid membership version.")
+	}
+	return a.mutateMemberVersion(w, r, tx, s, "", body.Generation)
 }
 
 // changeMemberLanguage sets the console language of a member of the current
 // organization. It grants nothing, so — unlike role and removal — it is also
 // allowed on one's own account and leaves existing sessions alone.
 func (a *App) changeMemberLanguage(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	id := r.PathValue("id")
+	id := strings.ToLower(r.PathValue("id"))
 	if !uuidPattern.MatchString(id) {
 		return bad("Invalid member ID.")
 	}
@@ -161,7 +174,10 @@ func checkLastMemberOwner(r *http.Request, tx pgx.Tx, previous, newRole string) 
 }
 
 func (a *App) mutateMember(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session, newRole string) error {
-	id := r.PathValue("id")
+	return a.mutateMemberVersion(w, r, tx, s, newRole, "")
+}
+func (a *App) mutateMemberVersion(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session, newRole, generation string) error {
+	id := strings.ToLower(r.PathValue("id"))
 	if !uuidPattern.MatchString(id) {
 		return bad("Invalid member ID.")
 	}
@@ -173,12 +189,22 @@ func (a *App) mutateMember(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s 
 	if _, e := tx.Exec(r.Context(), `SELECT id FROM organizations WHERE id=$1 FOR UPDATE`, s.OrganizationID); e != nil {
 		return e
 	}
+
+	if newRole == "" && a.recoveryJournal != nil {
+		if generation == "" {
+			return memberVersionConflict()
+		}
+		return a.removeMemberWithRecoveryJournal(w, r, tx, s, id, generation)
+	}
 	// The acting role/permissions were resolved (with hierarchy) by console().
-	var previous string
-	if e := tx.QueryRow(r.Context(), `SELECT role FROM memberships WHERE organization_id=$1 AND user_id=$2 FOR UPDATE`, s.OrganizationID, id).Scan(&previous); e == pgx.ErrNoRows {
+	var previous, currentGeneration string
+	if e := tx.QueryRow(r.Context(), `SELECT role,recovery_generation::text FROM memberships WHERE organization_id=$1 AND user_id=$2 FOR UPDATE`, s.OrganizationID, id).Scan(&previous, &currentGeneration); e == pgx.ErrNoRows {
 		return apiError{404, "member_not_found", "This member does not belong to the organization."}
 	} else if e != nil {
 		return e
+	}
+	if generation != "" && generation != currentGeneration {
+		return memberVersionConflict()
 	}
 	if e := checkMemberAuthority(r, tx, s, id, previous, newRole); e != nil {
 		return e
@@ -199,8 +225,7 @@ func (a *App) mutateMember(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s 
 	}
 	// Access is resolved on every request, so this is belt and braces; it stays within
 	// the acting subtree, never the sessions a person holds in another tenant.
-	if _, e := tx.Exec(r.Context(), `WITH RECURSIVE down(org) AS (SELECT $2::uuid UNION ALL SELECT o.id FROM organizations o JOIN down ON o.parent_id=down.org)
-DELETE FROM sessions WHERE user_id=$1 AND organization_id IN (SELECT org FROM down)`, id, s.OrganizationID); e != nil {
+	if e := invalidateMemberSubtreeSessions(r.Context(), tx, s.OrganizationID, id); e != nil {
 		return e
 	}
 	if e := audit(r.Context(), tx, s.OrganizationID, s.UserID, action, id); e != nil {

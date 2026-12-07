@@ -25,6 +25,7 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/oauth2"
 )
@@ -32,12 +33,18 @@ import (
 const logoutPath = "/auth/logout"
 
 type App struct {
-	config   Config
-	db       *pgxpool.Pool
-	log      *slog.Logger
-	mux      *http.ServeMux
-	oauth    oauth2.Config
-	verifier *oidc.IDTokenVerifier
+	config               Config
+	db                   *pgxpool.Pool
+	readDB               *pgxpool.Pool
+	ingestDB             *pgxpool.Pool
+	recoveryJournal      *recoveryJournalMutationAuthority
+	historicalMu         sync.Mutex
+	historicalKeys       *historicalKeyRing
+	historicalRegistered bool
+	log                  *slog.Logger
+	mux                  *http.ServeMux
+	oauth                oauth2.Config
+	verifier             *oidc.IDTokenVerifier
 	// mcpVerifier validates the access tokens presented to the MCP endpoint: another
 	// audience -- the endpoint itself as an OAuth resource -- on the same keys and the
 	// same rotation as the console's verifier. Built once at boot, and only in
@@ -56,8 +63,11 @@ type App struct {
 	exportHTTP            exportHTTPClient
 	ingestRate            ingestLimiter
 	deviceRouting         deviceRoutingCache
+	deviceRates           *deviceRateBatcher
+	heartbeatGroups       *heartbeatGroup
 	discoveryReads        discoveryReadCache
 	discoveryCompiles     discoveryCompileCache
+	dlpValidations        validationCache
 	discoveryFingerprints discoveryFingerprintCache
 	discoverySummaries    discoverySummaryRegistry
 	publicRate            ingestLimiter
@@ -82,6 +92,7 @@ type App struct {
 	quotaReservations quotaReservations
 	eventSlotsOnce    sync.Once
 	eventSlots        chan struct{}
+	ingestAdmission   ingestAdmission
 	// routes records every console route as it is registered, so a test can prove
 	// that each one is covered by the identity-projection audit. A route that is
 	// added later and not listed there fails that test instead of silently
@@ -253,8 +264,24 @@ func (e apiError) Error() string { return e.message }
 func bad(message string) error   { return apiError{400, "invalid_request", message} }
 func forbidden() error           { return apiError{403, "forbidden", "This operation is not permitted."} }
 func (a *App) fail(w http.ResponseWriter, e error) {
+	if errors.Is(e, errDatabaseCommitUncertain) {
+		w.Header().Set("Retry-After", "2")
+		reply(w, http.StatusServiceUnavailable, map[string]string{"error": "database_commit_uncertain", "message": "The operation could not be confirmed. Refresh before retrying."})
+		return
+	}
+	var databaseError *pgconn.PgError
+	if errors.As(e, &databaseError) && ((databaseError.Code == "55000" && databaseError.ConstraintName == "milvago_partition_ready") ||
+		(databaseError.Code == "55P03" && databaseError.ConstraintName == "milvago_conversation_retirement")) {
+		w.Header().Set("Retry-After", "2")
+		reply(w, http.StatusServiceUnavailable, map[string]string{"error": "storage_not_ready", "message": "Storage is being prepared. Retry this batch."})
+		return
+	}
 	var ae apiError
+	e = identityBindingProtocolError(e)
 	if errors.As(e, &ae) {
+		if ae.code == "ingest_busy" || ae.code == "readmodel_backlog" || ae.code == "readmodel_not_ready" || ae.code == "identity_binding_not_ready" {
+			w.Header().Set("Retry-After", "2")
+		}
 		reply(w, ae.status, map[string]string{"error": ae.code, "message": ae.message})
 		return
 	}
@@ -320,6 +347,12 @@ func New(ctx context.Context, c Config, p *pgxpool.Pool, logger *slog.Logger) (*
 		return a, nil
 	}
 	if e := a.initOIDC(ctx); e != nil {
+		return nil, e
+	}
+	if e := warmDLPRuntime(ctx); e != nil {
+		return nil, e
+	}
+	if e := warmDiscoveryRuntime(ctx); e != nil {
 		return nil, e
 	}
 	a.registerMetrics()
@@ -665,7 +698,7 @@ func (a *App) cookieRouteTx(r *http.Request, opaque string) (pgx.Tx, *Session, e
 	if e = acquireDiscoverySummaryAdmission(r.Context(), s.OrganizationID); e != nil {
 		return nil, nil, e
 	}
-	tx, e := tenantTx(r.Context(), a.db, s.OrganizationID)
+	tx, e := tenantTx(r.Context(), a.requestDatabase(r), s.OrganizationID)
 	if e == nil && summaryAdmissionFor(r.Context()) != nil {
 		// Waiting can outlive the browser credential or its sign-in evidence.
 		// Recheck locally; repeating loadSession could refresh OIDC tokens again.
@@ -711,49 +744,88 @@ func (a *App) handler(permission string, h apiHandler, mode credentialMode) http
 		defer hold.release()
 		r = r.WithContext(context.WithValue(context.WithValue(r.Context(), routePermissionKey{}, permission), bodyHoldKey{}, hold))
 		tx, s, e := a.routeCredential(w, r, mode)
-		if e != nil {
-			endDiscoverySummaryAdmission(r.Context())
-			a.fail(w, dataReadFailure(r, e))
-			return
-		}
-		defer tx.Rollback(r.Context())
-		r, e = a.authorizeConsoleRequest(r, tx, s, permission)
-		if e != nil {
-			// End authority locks before an error can block on client I/O.
-			tx.Rollback(r.Context())
-			endDiscoverySummaryAdmission(r.Context())
-			a.fail(w, dataReadFailure(r, e))
-			return
-		}
-
-		// Handlers write only after successful commit for mutations. The response is
-		// held until the transaction has ended, so the barrier is released before the
-		// client reads it: a slow reader otherwise kept its organizations' barriers --
-		// the root's for every request -- for as long as the write timeout (audit of
-		// 2026-09-24). A response that outgrows the buffer streams; a read's
-		// transaction is ended first, so it never streams under the barrier.
-		held := &heldWriter{ResponseWriter: w}
-		// A panic skips finish: its reservation is returned, its partial body dropped.
-		defer func() {
-			if !held.through {
-				heldBytes.Add(-held.reserved)
-			}
-		}()
-		// Reads: GET and HEAD, and MCP, which serves read tools only and commits their
-		// audit inside the handler.
-		if r.Method == "GET" || r.Method == "HEAD" || r.URL.Path == mcpPath {
-			held.end = func() {
-				tx.Rollback(r.Context())
+		until := time.Now().Add(consoleRetirementRetryWindow)
+		for attempt := 0; ; attempt++ {
+			if e != nil {
 				endDiscoverySummaryAdmission(r.Context())
+				a.fail(w, dataReadFailure(r, e))
+				return
 			}
+			mayRetry := consoleRetirementRead(r) && summaryAdmissionFor(r.Context()) == nil && attempt < 16 && time.Now().Before(until)
+			if !a.consoleAttempt(w, r, tx, s, permission, h, mayRetry) {
+				return
+			}
+			// NOWAIT ended the failed attempt without waiting under authority/FK
+			// locks. Back off only after rollback, then authorize a fresh view.
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-r.Context().Done():
+				timer.Stop()
+				a.fail(w, dataReadFailure(r, r.Context().Err()))
+				return
+			case <-timer.C:
+			}
+			tx, s, e = a.retryConsoleReadTx(r, s)
 		}
-		if e := h(held, r, tx, s); e != nil {
-			a.fail(held, dataReadFailure(r, e))
-		}
+	}
+}
+
+func (a *App) consoleAttempt(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session, permission string, h apiHandler, mayRetry bool) bool {
+	defer tx.Rollback(r.Context())
+	var e error
+	r, e = a.authorizeConsoleRequest(r, tx, s, permission)
+	if e != nil {
+		// End authority locks before an error can block on client I/O.
 		tx.Rollback(r.Context())
 		endDiscoverySummaryAdmission(r.Context())
-		held.finish()
+		a.fail(w, dataReadFailure(r, e))
+		return false
 	}
+
+	// Handlers write only after successful commit for mutations. The response is
+	// held until the transaction has ended, so the barrier is released before the
+	// client reads it: a slow reader otherwise kept its organizations' barriers --
+	// the root's for every request -- for as long as the write timeout (audit of
+	// 2026-09-24). A response that outgrows the buffer streams; a read's
+	// transaction is ended first, so it never streams under the barrier.
+	held := &heldWriter{ResponseWriter: w}
+	// A panic skips finish: its reservation is returned, its partial body dropped.
+	defer func() {
+		if !held.through {
+			heldBytes.Add(-held.reserved)
+		}
+	}()
+	// Reads: GET and HEAD, and MCP, which serves read tools only and commits their
+	// audit inside the handler.
+	if r.Method == "GET" || r.Method == "HEAD" || r.URL.Path == mcpPath {
+		held.end = func() {
+			tx.Rollback(r.Context())
+			endDiscoverySummaryAdmission(r.Context())
+		}
+	}
+	headers := w.Header().Clone()
+	if e := h(held, r, tx, s); e != nil {
+		if mayRetry && consoleRetirementConflict(e) && !held.through && held.status == 0 && held.body.Len() == 0 {
+			rollbackErr := tx.Rollback(r.Context())
+			endDiscoverySummaryAdmission(r.Context())
+			// Even a GET can commit an audit. Never repeat a completed or
+			// uncertain transaction merely because a later operation failed.
+			if rollbackErr == nil {
+				for key := range w.Header() {
+					delete(w.Header(), key)
+				}
+				for key, values := range headers {
+					w.Header()[key] = values
+				}
+				return true
+			}
+		}
+		a.fail(held, dataReadFailure(r, e))
+	}
+	tx.Rollback(r.Context())
+	endDiscoverySummaryAdmission(r.Context())
+	held.finish()
+	return false
 }
 
 // readBody reads a change's body once its sender is authenticated and before its
