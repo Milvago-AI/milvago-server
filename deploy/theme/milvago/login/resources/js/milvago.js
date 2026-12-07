@@ -60,15 +60,18 @@
     input.addEventListener('blur', () => { warning.hidden = true; });
   };
 
-  // A six-digit code is sent as soon as it is complete, once.
+  // Automatic and manual submissions share the same guard while Keycloak loads.
   const autoSubmit = (input) => {
+    const form = input.form;
+    if (!form) return;
     let sent = false;
+    form.addEventListener('submit', event => {
+      if (sent) event.preventDefault();
+      if (!event.defaultPrevented) sent = true;
+    });
     input.addEventListener('input', () => {
       input.value = input.value.replace(/\D/g, '').slice(0, 6);
-      if (input.value.length === 6 && !sent && input.form) {
-        sent = true;
-        input.form.requestSubmit();
-      }
+      if (input.value.length === 6 && !sent) form.requestSubmit();
     });
   };
 
@@ -177,6 +180,7 @@
   };
 
   const ready = () => {
+    // Register trust first so its deferred submission does not count as sent.
     document.querySelectorAll('[data-login-trust]').forEach(loginTrust);
     document.querySelectorAll('[data-theme-toggle]').forEach(themeToggle);
     document.querySelectorAll('[data-reveal]').forEach(reveal);

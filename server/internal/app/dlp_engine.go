@@ -22,15 +22,27 @@ type dlpRuntime struct {
 }
 
 var sharedDLPRuntime = sync.OnceValues(func() (*dlpRuntime, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	config := wazero.NewRuntimeConfig().WithMemoryLimitPages(1024).WithCloseOnContextDone(true)
 	runtime := wazero.NewRuntimeWithConfig(context.Background(), config)
-	compiled, err := runtime.CompileModule(context.Background(), dlpEngineBinary)
+	compiled, err := runtime.CompileModule(ctx, dlpEngineBinary)
 	if err != nil {
 		_ = runtime.Close(context.Background())
 		return nil, errors.New("DLP engine could not be initialized")
 	}
 	return &dlpRuntime{runtime: runtime, compiled: compiled, capacity: make(chan struct{}, 4)}, nil
 })
+
+func warmDLPRuntime(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := sharedDLPRuntime(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
 
 // Each invocation gets fresh linear memory. No guest imports or host resources are exposed.
 func dlpEngine(ctx context.Context, request any, destination any) error {

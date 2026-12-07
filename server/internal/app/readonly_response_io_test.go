@@ -50,9 +50,9 @@ func serveReadOnlyWithBlockedWriter(t *testing.T, f *observabilityFixture, reque
 	case <-time.After(5 * time.Second):
 		t.Fatal("read-only request did not reach response I/O")
 	}
-	if acquired := f.a.db.Stat().AcquiredConns(); acquired != 0 {
-		t.Fatal("read-only response retained a pool connection", acquired)
-	}
+	// The recovery borrow fence finishes asynchronously after ROLLBACK. Check
+	// transaction closure and bounded pool release while response I/O stays blocked.
+	requireDiscoveryResponsePoolReleased(t, f)
 	if slots := len(f.a.eventSlots); slots != 0 {
 		t.Fatal("read-only response retained an event slot", slots)
 	}
@@ -137,6 +137,10 @@ func TestUpdateReadOnlyResponsesEndTransactionBeforeIO(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(directory, "milvago-community-0.2.1-linux"), artifact, 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err = os.WriteFile(filepath.Join(directory, "synthetic-installer.tar.gz"), artifact, 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeReadOnlyResponseFixture(t, directory, Edition+"-linux.json", InstallerBundle{Version: "0.2.1", Artifact: "synthetic-installer.tar.gz", SHA256: sha, Size: int64(len(artifact))})
 	manifest := UpdateManifest{Version: "0.2.1", Edition: "community", Platform: "linux", Protocol: 2, SHA256: sha, Size: int64(len(artifact)), ExpiresAt: time.Now().Add(time.Hour), Artifact: "/v2/update/artifact/" + sha, RollbackFrom: []string{}}
 	payload, err := json.Marshal(manifest)
 	if err != nil {

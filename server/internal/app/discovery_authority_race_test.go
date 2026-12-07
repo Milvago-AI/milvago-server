@@ -162,7 +162,7 @@ func TestDiscoveryReportRechecksAuthorityAfterUnlockedValidation(t *testing.T) {
 				}
 			}
 			var charged int
-			if err = f.admin.QueryRow(ctx, `SELECT coalesce(sum(hits),0)::integer FROM rate_counters WHERE family=1 AND key_hash=$1`, hash(device+" /v1/discovery/reports")).Scan(&charged); err != nil || charged != 1 {
+			if err = f.admin.QueryRow(ctx, `SELECT hits FROM device_rate_counters WHERE organization_id=$1 AND device_id=$2 AND route='/v1/discovery/reports'`, f.org, device).Scan(&charged); err != nil || charged != 1 {
 				t.Fatal("one report did not charge exactly one route budget", charged, err)
 			}
 			if len(f.a.eventSlots) != 0 {

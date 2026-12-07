@@ -20,7 +20,15 @@ func (a *App) storeDiscoveryReport(r *http.Request, tx pgx.Tx, org, device strin
 	if err := discoveryCapacity(r, tx, org, device, report); err != nil {
 		return err
 	}
+	var previousPlanMode string
+	if err := tx.QueryRow(r.Context(), `SELECT current_setting('plan_cache_mode')`).Scan(&previousPlanMode); err != nil {
+		return err
+	}
 	var writes pgx.Batch
+	// Bulk writes perform many primary-key FK and retention lookups. Replanning
+	// those once per row wastes CPU; keep the setting local to this ordered batch.
+	// SQL failures abort the transaction, and savepoint rollback restores its GUCs.
+	writes.Queue(`SET LOCAL plan_cache_mode=force_generic_plan`)
 	entities, _ := json.Marshal(report.Entities)
 	writes.Queue(`INSERT INTO discovery_entities(organization_id,device_id,scope,id,kind,display,sequence,last_seen,expires_at)
  SELECT $1,$2,$3,id,kind,coalesce(nullif(display,'null'::jsonb),'{}'::jsonb),$4,to_timestamp($5),to_timestamp($5)+interval '48 hours' FROM jsonb_to_recordset($6) AS x(id text,kind text,display jsonb)
@@ -56,11 +64,12 @@ func (a *App) storeDiscoveryReport(r *http.Request, tx pgx.Tx, org, device strin
 	}
 	if len(report.Result.Queries) > 0 {
 		queries, _ := json.Marshal(report.Result.Queries)
-		writes.Queue(`INSERT INTO discovery_events(organization_id,device_id,scope,entity_id,kind,evidence,occurred_at,expires_at)
- SELECT $1,$2,$3,q.entity_id,'provider_domain_queried',jsonb_build_object('provider',q.provider,'evidence',q.evidence),to_timestamp((q.evidence->>'observed_at')::bigint),to_timestamp((q.evidence->>'observed_at')::bigint)+interval '48 hours'
+		writes.Queue(`INSERT INTO discovery_events(organization_id,device_id,scope,entity_id,kind,evidence,occurred_at)
+ SELECT $1,$2,$3,q.entity_id,'provider_domain_queried',jsonb_build_object('provider',q.provider,'evidence',q.evidence),to_timestamp((q.evidence->>'observed_at')::bigint)
  FROM jsonb_to_recordset($4) q(entity_id text,provider text,evidence jsonb) WHERE `+discoveryNewDomainQuery, org, device, report.Scope, queries)
 	}
 	writes.Queue(`DELETE FROM discovery_coverage WHERE organization_id=$1 AND device_id=$2 AND scope='server' AND adapter='ingest-capacity'`, org, device)
+	writes.Queue(`SELECT pg_catalog.set_config('plan_cache_mode',$1,true)`, previousPlanMode)
 	// Separate ordered statements retain FK visibility and transaction snapshots.
 	// Drain the complete batch before any scan update or successful response.
 	return tx.SendBatch(r.Context(), &writes).Close()

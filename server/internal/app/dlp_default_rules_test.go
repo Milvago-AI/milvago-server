@@ -64,7 +64,7 @@ func TestDLPDefaultProtectionAndCustomDeletionAreAtomic(t *testing.T) {
 	if len(get().Policy.Rules) != len(original.Policy.Rules)-1 {
 		t.Fatal("custom deletion changed unrelated defaults")
 	}
-	pool, err := OpenDatabase(ctx, f.a.config)
+	pool, err := openFixtureDatabase(ctx, f.a.config)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -701,7 +701,11 @@ func (a *App) searchDirectory(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 	if err != nil {
 		return err
 	}
-	members, err := directoryMemberSet(r.Context(), tx, found, component)
+	realm, err := a.organizationRealm(r.Context(), tx, s.OrganizationID)
+	if err != nil {
+		return err
+	}
+	members, err := directoryMemberSet(r.Context(), tx, found, component, realm)
 	if err != nil {
 		return err
 	}
@@ -738,7 +742,7 @@ func searchDirectoryUsers(ctx context.Context, admin *identityAdmin, query, comp
 	return found, nil
 }
 
-func directoryMemberSet(ctx context.Context, tx pgx.Tx, found []identityUser, component string) (map[string]bool, error) {
+func directoryMemberSet(ctx context.Context, tx pgx.Tx, found []identityUser, component, realm string) (map[string]bool, error) {
 	var subjects []string
 	for _, user := range found {
 		if user.FederationLink == component {
@@ -749,7 +753,7 @@ func directoryMemberSet(ctx context.Context, tx pgx.Tx, found []identityUser, co
 	if len(subjects) == 0 {
 		return members, nil
 	}
-	rows, err := tx.Query(ctx, "SELECT u.subject FROM memberships m JOIN users u ON u.id=m.user_id WHERE u.subject=ANY($1)", subjects)
+	rows, err := tx.Query(ctx, "SELECT u.subject FROM memberships m JOIN users u ON u.id=m.user_id WHERE u.subject=ANY($1) AND u.realm=$2", subjects, realm)
 	if err != nil {
 		return nil, err
 	}
@@ -847,21 +851,21 @@ func (a *App) importDirectoryMember(w http.ResponseWriter, r *http.Request, tx p
 	if e = lockAccount(r, tx, u.ID); e != nil {
 		return e
 	}
+	realm, e := a.organizationRealm(r.Context(), tx, s.OrganizationID)
+	if e != nil {
+		return e
+	}
 	var existing bool
-	if e = tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id WHERE u.subject=$1)`, u.ID).Scan(&existing); e != nil {
+	if e = tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id WHERE u.subject=$1 AND u.realm=$2)`, u.ID, realm).Scan(&existing); e != nil {
 		return e
 	}
 	if existing {
 		return apiError{409, "already_member", "This account is already a member."}
 	}
-	realm, e := a.organizationRealm(r.Context(), tx, s.OrganizationID)
-	if e != nil {
-		return e
-	}
 	var user string
 	// The account lives in this organization's realm; a subject already recorded for
 	// another realm is not this person.
-	if e = tx.QueryRow(r.Context(), `INSERT INTO users(subject,email,display_name,identity_type,realm,username) VALUES($1,$2,$3,'ldap',$4,$5) ON CONFLICT(subject) DO UPDATE SET email=excluded.email,display_name=excluded.display_name,identity_type='ldap',username=COALESCE(NULLIF(excluded.username,''),users.username) WHERE users.realm=excluded.realm RETURNING id`, u.ID, email, u.displayName(), realm, loginName(u.Username)).Scan(&user); e != nil {
+	if e = tx.QueryRow(r.Context(), `INSERT INTO users(subject,email,display_name,identity_type,realm,username) VALUES($1,$2,$3,'ldap',$4,$5) ON CONFLICT(realm,subject) DO UPDATE SET email=excluded.email,display_name=excluded.display_name,identity_type='ldap',username=COALESCE(NULLIF(excluded.username,''),users.username) WHERE users.realm=excluded.realm RETURNING id`, u.ID, email, u.displayName(), realm, loginName(u.Username)).Scan(&user); e != nil {
 		if errors.Is(e, pgx.ErrNoRows) {
 			return apiError{409, "already_member", "This account is already a member."}
 		}

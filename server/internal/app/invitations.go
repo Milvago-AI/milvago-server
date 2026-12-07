@@ -146,7 +146,7 @@ func (a *App) inviteKnownAccount(w http.ResponseWriter, r *http.Request, tx pgx.
 	if e := a.requireAncestorRealm(r.Context(), tx, s.OrganizationID, known.realm); e != nil {
 		return e
 	}
-	if e := validateInviteMembership(r, tx, s, known.subject); e != nil {
+	if e := validateInviteMembership(r, tx, s, known.subject, known.realm); e != nil {
 		return e
 	}
 	if _, e := tx.Exec(r.Context(), `INSERT INTO memberships(organization_id,user_id,role) VALUES($1,$2,$3)`, s.OrganizationID, known.id, body.Role); e != nil {
@@ -194,20 +194,20 @@ func (a *App) ancestorRealms(ctx context.Context, tx pgx.Tx, org string) ([]stri
 	return realms, nil
 }
 
-func validateInviteMembership(r *http.Request, tx pgx.Tx, s *Session, subject string) error {
+func validateInviteMembership(r *http.Request, tx pgx.Tx, s *Session, subject, realm string) error {
 	// Additions of the same account serialize before membership checks.
 	if e := lockAccount(r, tx, subject); e != nil {
 		return e
 	}
 	var existing bool
-	if e := tx.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id WHERE u.subject=$1)", subject).Scan(&existing); e != nil {
+	if e := tx.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id WHERE u.subject=$1 AND u.realm=$2)", subject, realm).Scan(&existing); e != nil {
 		return e
 	}
 	if existing {
 		return apiError{409, "already_member", "This account is already a member."}
 	}
 	var existingUser string
-	if e := tx.QueryRow(r.Context(), "SELECT id FROM users WHERE subject=$1", subject).Scan(&existingUser); e == nil {
+	if e := tx.QueryRow(r.Context(), "SELECT id FROM users WHERE subject=$1 AND realm=$2", subject, realm).Scan(&existingUser); e == nil {
 		if e = guardParentControl(r.Context(), tx, s, existingUser); e != nil {
 			return e
 		}
@@ -268,7 +268,7 @@ func (a *App) lookupKnownInviteAccount(ctx context.Context, tx pgx.Tx, organizat
 	if e != nil {
 		return known, e
 	}
-	e = tx.QueryRow(ctx, `SELECT id,realm,subject,identity_type FROM users WHERE lower(email)=$1 ORDER BY realm<>ALL($2::text[]), realm LIMIT 1`, email, chain).Scan(&known.id, &known.realm, &known.subject, &known.kind)
+	e = tx.QueryRow(ctx, `SELECT id,realm,subject,identity_type FROM users WHERE lower(email)=$1 AND NOT recovery_retired ORDER BY realm<>ALL($2::text[]), realm LIMIT 1`, email, chain).Scan(&known.id, &known.realm, &known.subject, &known.kind)
 	if e != nil && !errors.Is(e, pgx.ErrNoRows) {
 		return known, e
 	}
@@ -279,7 +279,7 @@ func persistInvitedMember(ctx context.Context, tx pgx.Tx, s *Session, body invit
 	var user string
 	// Reuse an account already known in this realm without resetting what it owns.
 	// An omitted language or display name keeps the existing stored value.
-	e := tx.QueryRow(ctx, `INSERT INTO users(subject,email,display_name,identity_type,language,realm,pending_invitation_until,username) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(subject) DO UPDATE SET email=excluded.email,identity_type=excluded.identity_type,language=CASE WHEN excluded.language<>'' THEN excluded.language ELSE users.language END,display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name ELSE users.display_name END,pending_invitation_until=COALESCE(excluded.pending_invitation_until,users.pending_invitation_until),username=COALESCE(NULLIF(excluded.username,''),users.username) WHERE users.realm=excluded.realm RETURNING id`, identity.subject, body.Email, identity.name, identity.kind, body.Language, identity.realm, identity.pendingUntil, identity.username).Scan(&user)
+	e := tx.QueryRow(ctx, `INSERT INTO users(subject,email,display_name,identity_type,language,realm,pending_invitation_until,username) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(realm,subject) DO UPDATE SET email=excluded.email,identity_type=excluded.identity_type,language=CASE WHEN excluded.language<>'' THEN excluded.language ELSE users.language END,display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name ELSE users.display_name END,pending_invitation_until=COALESCE(excluded.pending_invitation_until,users.pending_invitation_until),username=COALESCE(NULLIF(excluded.username,''),users.username) WHERE users.realm=excluded.realm RETURNING id`, identity.subject, body.Email, identity.name, identity.kind, body.Language, identity.realm, identity.pendingUntil, identity.username).Scan(&user)
 	if e != nil {
 		if errors.Is(e, pgx.ErrNoRows) {
 			return "", apiError{409, "already_member", "This account is already a member."}
@@ -326,7 +326,7 @@ func (a *App) invite(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessi
 	if e != nil {
 		return e
 	}
-	if e = validateInviteMembership(r, tx, s, subject); e != nil {
+	if e = validateInviteMembership(r, tx, s, subject, realm); e != nil {
 		return e
 	}
 	var pendingUntil *time.Time

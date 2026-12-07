@@ -153,16 +153,24 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 // startOIDCLogin returns the attempt's browser binding, which ties anything carried
 // alongside the attempt to that attempt alone.
 func (a *App) startOIDCLogin(w http.ResponseWriter, r *http.Request, language, kcAction string, stepUp, fresh bool, target loginTarget, trust loginTrustOptions) (string, error) {
+	return a.startOIDCLoginWithOutcome(w, r, language, kcAction, stepUp, fresh, target, trust, "", "")
+}
+
+func (a *App) startOIDCLoginWithOutcome(w http.ResponseWriter, r *http.Request, language, kcAction string, stepUp, fresh bool, target loginTarget, trust loginTrustOptions, action, status string) (string, error) {
 	identity, err := a.currentOIDCFor(r.Context(), target.realm)
 	if err != nil {
 		return "", err
 	}
 	state, binding, nonce, verifier := randomToken(), randomToken(), randomToken(), oauth2.GenerateVerifier()
-	_, e := a.db.Exec(r.Context(), `INSERT INTO login_attempts(state_hash,binding_hash,verifier,nonce,expires_at,step_up,realm,allow_trusted_device,remember_device) VALUES($1,$2,$3,$4,now()+interval '10 minutes',$5,$6,$7,$8)`, hash(state), hash(binding), verifier, nonce, stepUp, target.realm, trust.allowed, trust.remember)
+	_, e := guardedDatabaseExec(r.Context(), a.db, `INSERT INTO login_attempts(state_hash,binding_hash,verifier,nonce,expires_at,step_up,realm,allow_trusted_device,remember_device) VALUES($1,$2,$3,$4,now()+interval '10 minutes',$5,$6,$7,$8)`, hash(state), hash(binding), verifier, nonce, stepUp, target.realm, trust.allowed, trust.remember)
 	if e != nil {
 		return "", e
 	}
 	a.cookie(w, a.cookieName("login"), binding, 600)
+	// Cookies must precede Redirect, which commits the response headers.
+	if status != "" {
+		a.cookie(w, a.cookieName("return"), keptActionOutcome(binding, action, status), 600)
+	}
 	opts := []oauth2.AuthCodeOption{oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("ui_locales", language)}
 	if target.hint != "" {
 		opts = append(opts, oauth2.SetAuthURLParam("login_hint", target.hint))
@@ -217,7 +225,7 @@ func (a *App) consumeLoginAttempt(w http.ResponseWriter, r *http.Request) (login
 		return attempt, bad("The login attempt has expired.")
 	}
 	a.cookie(w, a.cookieName("login"), "", -1)
-	e = a.db.QueryRow(r.Context(), "DELETE FROM login_attempts WHERE state_hash=$1 AND binding_hash=$2 AND expires_at>now() RETURNING verifier,nonce,association_org,association_device,association_hash,step_up,realm,allow_trusted_device,remember_device", hash(r.URL.Query().Get("state")), hash(cookie.Value)).
+	e = guardedDatabaseQueryRow(r.Context(), a.db, "DELETE FROM login_attempts WHERE state_hash=$1 AND binding_hash=$2 AND expires_at>now() RETURNING verifier,nonce,association_org,association_device,association_hash,step_up,realm,allow_trusted_device,remember_device", hash(r.URL.Query().Get("state")), hash(cookie.Value)).
 		Scan(&attempt.verifier, &attempt.nonce, &attempt.associationOrg, &attempt.associationDevice, &attempt.associationHash, &attempt.stepUp, &attempt.realm, &attempt.trust.allowed, &attempt.trust.remember)
 	if e != nil || r.URL.Query().Get("code") == "" {
 		return attempt, bad("Invalid or reused login attempt.")
@@ -321,7 +329,7 @@ func (a *App) loadLoginUser(ctx context.Context, tx pgx.Tx, realm string, id *oi
 	}
 	var user string
 	// The account of this realm only: a subject is an identifier within its realm.
-	if e := tx.QueryRow(ctx, "SELECT id FROM users WHERE subject=$1 AND realm=$2", id.Subject, realm).Scan(&user); e != nil && !errors.Is(e, pgx.ErrNoRows) {
+	if e := tx.QueryRow(ctx, "SELECT id FROM users WHERE subject=$1 AND realm=$2 AND NOT recovery_retired", id.Subject, realm).Scan(&user); e != nil && !errors.Is(e, pgx.ErrNoRows) {
 		return "", "", e
 	}
 	// An empty bootstrap address cannot match an account with no email.
@@ -355,7 +363,7 @@ func (a *App) establishLoginAccount(ctx context.Context, tx pgx.Tx, realm string
 		return "", "", e
 	}
 	if identityType != "local" {
-		license, e := a.licenseStatus(ctx)
+		license, e := a.licenseStatusFrom(ctx, tx)
 		if e != nil {
 			return "", "", e
 		}
@@ -449,7 +457,7 @@ func (a *App) completeLogin(w http.ResponseWriter, r *http.Request, ctx context.
 	mfa := loginMFAEvidence(flow.claims)
 	realm := flow.attempt.realm
 	kind := a.loginIdentityKind(ctx, realm, flow.id.Subject)
-	tx, e := a.db.Begin(ctx)
+	tx, e := beginDatabaseTx(ctx, a.db)
 	if e != nil {
 		return e
 	}
@@ -517,10 +525,7 @@ func (a *App) continueWithMFA(w http.ResponseWriter, r *http.Request, ctx contex
 	if action != "" || status != "" {
 		trust = loginTrustOptions{}
 	}
-	binding, e := a.startOIDCLogin(w, r, language, "", true, false, loginTarget{realm: flow.attempt.realm}, trust)
-	if e == nil && status != "" {
-		a.cookie(w, a.cookieName("return"), keptActionOutcome(binding, action, status), 600)
-	}
+	_, e := a.startOIDCLoginWithOutcome(w, r, language, "", true, false, loginTarget{realm: flow.attempt.realm}, trust, action, status)
 	return e
 }
 
@@ -542,6 +547,14 @@ func (a *App) restoreKeptAction(w http.ResponseWriter, r *http.Request, flow ver
 // keptActionOutcome is the value of the cookie that carries an account action outcome
 // across the second-factor continuation started with binding.
 func keptActionOutcome(binding, action, status string) string {
+	// Unknown provider input retains only the fact that an action occurred.
+	// Never copy arbitrary callback text into a browser cookie.
+	if _, known := profileActionReturns[action]; !known && action != "" {
+		action = "unknown"
+	}
+	if status != "" && !slices.Contains([]string{"success", "cancelled", "error"}, status) {
+		status = "unknown"
+	}
 	return url.Values{"a": {action}, "s": {status}, "b": {bindingTag(binding)}}.Encode()
 }
 
@@ -695,7 +708,7 @@ func (a *App) session(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sess
 	// that answer 403 -- ugly, never unsafe.
 	// license is a rendering hint as well: every refusal it announces is enforced by
 	// the server (license.go).
-	license, e := a.licenseStatus(r.Context())
+	license, e := a.licenseStatusFrom(r.Context(), tx)
 	if e != nil {
 		return e
 	}

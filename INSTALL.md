@@ -67,11 +67,11 @@ They bind the server version, full commit, image digest, and cosign signature ve
 that release. `MILVAGO_VERSION`, when set, must equal `1.1.0`; the installer rejects a different
 or floating value. It never uses `latest`.
 
-On a first standalone installation only, the installer obtains the public server source pinned to
+On a first standalone installation, the installer obtains the public server source pinned to
 the release commit and places it in `$HOME/milvago-community`. Set `MILVAGO_DIR` to another absolute
-path if needed. It does not synchronize an existing checkout. Every run preserves local
-configuration and the database while replacing the application container only when the pinned
-image changes.
+path if needed. A downloaded installer also refreshes its initialization helpers and projection
+role SQL from that exact release. It preserves the existing base Compose file, bootstrap script,
+realm, secrets and database volumes. A complete source checkout uses its local helpers.
 
 Before detecting a host address or beginning installation, the script checks the core utilities,
 `tar`, `gzip`, a CA certificate bundle, and either `curl` or `wget`; it keeps an existing `wget`.
@@ -165,21 +165,67 @@ If the final setup-wizard step returns `502` after an installation made with an 
 
 ## Database connection budget
 
-The supplied Compose application URL sets `pool_max_conns=12`, allowing up to 12 runtime
-database connections per application instance. Migration and identity connections are separate.
-Budget the total across all replicas and services against PostgreSQL's `max_connections`.
+Each application process uses separate pools: up to 16 ingestion connections, 4 console
+connections and 8 control connections, for a total of 28. Authentication, policy and readiness
+use control connections even when event ingestion and console reads saturate their pools.
+Dedicated maintenance and export processes each use up to 4 connections. Migration and identity
+connections are separate. Budget all replicas and services against PostgreSQL's `max_connections`.
+The projection process uses 2 connections by default, configurable from 2 to 4; its dedicated
+PostgreSQL login has a shared ceiling of 4 connections across all projection replicas.
 
-Running the server with your own `DATABASE_URL`, or replacing the application's environment
-value in a Compose override, retains that URL's parameters. Change its existing `pool_max_conns`
-value when you need a different runtime budget. If the parameter is absent, add `?pool_max_conns=8`,
-or `&pool_max_conns=8` if the URL already has a query string. Smaller limits reduce the number of
-concurrent database requests. A custom URL without this parameter uses PGX's CPU-derived default
-and does not inherit the Compose limit.
+The compact layout uses one API, one maintenance worker, one projection worker and one
+partition worker, with Keycloak capped at 16 database connections. Counting the migration's
+two transient pools, eight operator connections, three reserved connections and an allowance
+of three autovacuum workers gives a conservative budget of 67 against `max_connections=160`.
+This is a connection budget, not a fleet-capacity measurement. Additional API replicas,
+identity replicas and overlapping replacements need a new budget.
+
+Device HTTP processing is additionally capped at 64 requests per class before
+payload decoding. Excess requests receive the same retry response without reading
+their body.
+
+The ingestion pool reserves eight simultaneous slots for business event work and
+eight for technical reports. Each class admits at most 256 requests, including
+active work, with one transaction per device in each API process. Waiting takes
+no database connection and lasts at most one second. `503 ingest_busy` carries
+`Retry-After: 2`; replay the same batch and identifiers. Shared quotas and live
+credential checks still apply.
+
+The supplied API profiles set `MILVAGO_API_CONTROL_CONNECTIONS=8`. Set this variable to an
+integer from `1` to `16` in the installation's `.env` file to select another API control budget.
+Each connection allocated above 8 to control reduces the ingestion pool by one.
+At 14, the API allocates 14 control, 10 ingestion, and 4 console connections.
+At 16, it allocates 16 control, 8 ingestion, and 4 console connections.
+Control budgets from 14 through 16 reserve 10 admission slots for business requests and 6 for technical requests.
+The override takes precedence over `pool_max_conns` without replacing `DATABASE_URL`, credentials,
+TLS settings or other URL options. Without this override, the runtime honors the URL pool
+limit up to a ceiling of 8. Dedicated maintenance and export processes keep their ceiling of 4
+and reject this API-only override. Both `pool_min_conns` and `pool_min_idle_conns` must fit
+within the effective control limit or startup fails; ingestion and console pools do not inherit
+these minimums. They keep the same restricted database principal and transaction-local tenant isolation.
 
 The installer preserves an existing checkout and its base `compose.yaml`; it regenerates
-`.local/generated/compose.private.yaml`. An image-only upgrade therefore keeps the base file's
-previous connection budget. Adopt the new value explicitly in the application's database URL
-or a separately applied operator-owned Compose override when upgrading.
+`.local/generated/compose.private.yaml` and refreshes the managed `compose.compact.yaml`.
+The compact overlay separates migration, API and background processes; the API receives no
+`MIGRATION_DATABASE_URL`. Put operator customizations in a separate override file.
+An image-only upgrade therefore keeps the base file's previous URL parameters; the managed
+API budget still takes precedence over its older `pool_max_conns` value. An image upgrade
+can therefore increase total connections from the previous shared-pool budget; account for
+the new 28-connection application ceiling before starting additional replicas.
+The generated override defines the complete projection service and final TCP database health
+check even when the preserved base file predates them. Before migration, the installer drains
+the old API, maintenance, projection, partition and interrupted migration processes, then provisions a restricted projection login
+as the PostgreSQL administrator. Existing login credentials are preserved; an overprivileged
+or inherited role stops the upgrade for correction. An existing `.env` receives only a missing
+`DB_PROJECTOR_PASSWORD`; session, content and identity keys are retained.
+
+The installer runs `migrate` to completion before starting the new API and consumers.
+If it fails, inspect its logs, correct the cause, then rerun the same installer. Keep the
+database volume and committed migration checkpoints.
+
+```bash
+docker compose -f compose.yaml -f compose.compact.yaml -f .local/generated/compose.private.yaml logs migrate
+```
 
 ## Build from source
 
@@ -187,7 +233,7 @@ or a separately applied operator-owned Compose override when upgrading.
 
 - Docker with Compose v2
 - Node.js 22 (for the local initialization script)
-- Go 1.27.3 only if you want to run the server suite outside the containers
+- Go 1.27.4 only if you want to run the server suite outside the containers
 
 ## 1. Generate a local configuration
 
@@ -213,7 +259,7 @@ never invalidates sessions or sealed content.
 ## 2. Start the stack
 
 ```
-docker compose up -d --build
+node scripts/local-init.mjs --start
 ```
 
 | Service | Address | Role |
@@ -222,6 +268,23 @@ docker compose up -d --build
 | `identity` | http://localhost:4080 | Keycloak, realm `milvago` |
 | `mail` | http://localhost:4081 | Mailpit, catches outgoing mail |
 | `database` | 127.0.0.1:55432 | PostgreSQL |
+| `projector` | No listener | Presence summaries with a restricted database login |
+| `partitions` | No listener | Partition preparation and retirement |
+| `migrate` | No listener | One-shot storage migration and instance initialization |
+| `maintenance` | Internal operational routes only | Retention, cleanup and scheduled maintenance |
+
+The startup helper drains old consumers and provisions the projection login before starting
+the updated application. It merges `compose.yaml` with `compose.compact.yaml`, waits for
+database and identity readiness, then runs a fresh migration job before starting the API.
+Use both Compose files for subsequent manual status, stop or restart commands. For an external database, the database administrator must apply
+`deploy/postgres-projector.sql` with the intended role and database names and the dedicated
+credential in `MILVAGO_PROJECTOR_PASSWORD`; run the application migration afterwards.
+The projector receives no content, session, policy signing or identity administration keys.
+
+Initial storage preparation and upgrades can take longer than a normal restart. Migration has
+a 30-minute startup deadline, and the managed installer waits for this phase. If that deadline
+is reached, inspect the migration logs and restart with the same configuration: committed
+migration checkpoints are retained. Keep every API and storage process on the same release.
 
 Every port is bound to the loopback interface.
 
@@ -258,6 +321,46 @@ The Linux installation archive and the signed executable update are distinct art
 upgrading from 0.6.x, run the full Linux installer to update the relay, updater and discovery
 service as well. A binary update replaces the core agent executable; it does not install or
 upgrade those system services.
+
+Repeated presence writes are coalesced within four seconds while credentials and
+status remain checked per request. Retention and expired authentication cleanup
+commit at most 5,000 root rows per transaction; dependent rows can also be removed.
+Weekly aggregate reports commit one complete week at a time and resume after interruption.
+Monitor purge backlog and vacuum activity when reducing retention.
+
+The API prepares bounded routing hints for already approved devices before listening,
+so a registered fleet behind one NAT does not reenter anonymous quotas after restart.
+Every request still checks the live credential and status. Anonymous quotas and
+authorization lifetimes are unchanged. Investigate database access if the five-second
+routing initialization fails.
+
+## Upgrading historical storage
+
+Discovery history, Shadow AI events and retained content, health reports and
+their inventory observations, and legacy events are partitioned by UTC day. DLP
+traces also use UTC daily partitions with their own recorded date. Audit uses
+UTC monthly partitions; the partition process prepares the current month and
+three months ahead.
+Events move together with their dependent data during the migration. Keep the
+`partitions` service running;
+it prepares seven days ahead with one migration connection and no HTTP listener.
+The supplied PostgreSQL command sets `max_locks_per_transaction=1024` and
+`max_connections=128`. Plan a database restart when changing these settings,
+and budget identity, API, worker and administration connections together.
+
+Tenant transactions and storage jobs use custom PostgreSQL plans so their date
+parameters prune historical partitions before relation locks are acquired. This
+setting is transaction-local. A heartbeat without detector facts keeps the
+connection's normal planning mode. When investigating SQL plans, reproduce the
+application's planning mode and inspect relation locks as well as scanned rows.
+
+Back up an existing database before this upgrade and schedule a maintenance
+window. The history copy commits bounded batches and resumes after interruption.
+Stop all API processes from the previous version, including combined `all` processes, and let their in-flight requests finish before running the migration. Start only the new version after migration succeeds: old and new admission formats must not run together.
+
+Until cutover completes, history accesses may be unavailable. Rerun the migration
+against the same database; preserve its volumes and migration state. A missing
+daily partition returns `503 storage_not_ready`; the agent must retry its batch.
 
 ## Running the tests
 

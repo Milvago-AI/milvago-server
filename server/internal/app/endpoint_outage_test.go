@@ -110,8 +110,8 @@ func (fixture outageFixture) assertSaturatedPool(t *testing.T, ctx context.Conte
 	elapsed := time.Since(started)
 	requireHTTP(t, response, 503)
 	var body map[string]string
-	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body["error"] != "device_identity_unavailable" {
-		t.Fatalf("expected device_identity_unavailable, got %s", response.Body.String())
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body["error"] != "rate_limit_unavailable" {
+		t.Fatalf("expected admission to fail closed before identity lookup, got %s", response.Body.String())
 	}
 	if elapsed >= 4*time.Second {
 		t.Fatalf("saturated identity lookup took %s", elapsed)

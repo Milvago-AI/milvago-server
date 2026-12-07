@@ -73,7 +73,7 @@ func (a *App) loginDestination(r *http.Request) (loginTarget, error) {
 		// Like a name, an address routes only when one realm holds it. A child's directory
 		// or provider can present any address as verified: a copy of a person's address in
 		// a second realm must not pull their sign-in, and the password they type, into it.
-		realms, e := a.accountRealms(ctx, `SELECT DISTINCT realm FROM users WHERE lower(email)=$1 LIMIT 2`, hint)
+		realms, e := a.accountRealms(ctx, `SELECT DISTINCT realm FROM users WHERE lower(email)=$1 AND NOT recovery_retired LIMIT 2`, hint)
 		if e != nil {
 			return target, e
 		}
@@ -96,7 +96,7 @@ func (a *App) nameDestination(ctx context.Context, name string) (loginTarget, er
 	if name == "" || Edition != "commercial" {
 		return target, nil
 	}
-	realms, e := a.accountRealms(ctx, `SELECT DISTINCT realm FROM users WHERE username=$1 LIMIT 2`, name)
+	realms, e := a.accountRealms(ctx, `SELECT DISTINCT realm FROM users WHERE username=$1 AND NOT recovery_retired LIMIT 2`, name)
 	if e != nil {
 		return target, e
 	}

@@ -69,12 +69,20 @@ func defaultPrivacy() IdentityPrivacyConfig {
 
 type privacyContextKey struct{}
 type privacyRequest struct {
-	app     *App
-	session *Session
-	view    PrivacyView
+	app                                          *App
+	session                                      *Session
+	view                                         PrivacyView
+	erasureProtocolChecked, erasureProtocolReady bool
+	erasureProtocolTx                            pgx.Tx
 }
 
 func (a *App) readPrivacy(ctx context.Context, tx pgx.Tx, org string) (out PrivacyView, err error) {
+	return a.readPrivacyWith(ctx, tx, org, readPrivacyLevel)
+}
+
+// Use the same inheritance algorithm for restricted derived-data workers. Their
+// level reader exposes only retention policy, never alias keys or other settings.
+func (a *App) readPrivacyWith(ctx context.Context, tx pgx.Tx, org string, readLevel func(context.Context, pgx.Tx, string) ([]byte, int64, error)) (out PrivacyView, err error) {
 	out.Config = defaultPrivacy()
 	current := org
 	defer func() {
@@ -86,7 +94,7 @@ func (a *App) readPrivacy(ctx context.Context, tx pgx.Tx, org string) (out Priva
 	for depth := 0; current != "" && depth < 20; depth++ {
 		var raw []byte
 		var rev int64
-		raw, rev, err = readPrivacyLevel(ctx, tx, current)
+		raw, rev, err = readLevel(ctx, tx, current)
 		if err != nil {
 			return
 		}
@@ -167,7 +175,7 @@ const barrierKeySQL = `hashtextextended('milvago-barrier:'||$1::text,0)`
 
 // barrierChain lists org and its ancestors, root first.
 func barrierChain(ctx context.Context, tx pgx.Tx, org string) ([]string, error) {
-	rows, e := tx.Query(ctx, `WITH RECURSIVE up(id,n) AS (SELECT $1::uuid,0 UNION ALL SELECT o.parent_id,up.n+1 FROM organizations o JOIN up ON o.id=up.id WHERE o.parent_id IS NOT NULL AND up.n<20) SELECT id::text FROM up ORDER BY n DESC`, org)
+	rows, e := tx.Query(ctx, `WITH RECURSIVE up(id,n) AS (SELECT $1::uuid,0 UNION ALL SELECT o.parent_id,up.n+1 FROM public.organizations o JOIN up ON o.id=up.id WHERE o.parent_id IS NOT NULL AND up.n<20) SELECT id::text FROM up ORDER BY n DESC`, org)
 	if e != nil {
 		return nil, e
 	}
@@ -308,8 +316,16 @@ func (a *App) privacyRequest(r *http.Request, tx pgx.Tx, s *Session) (*http.Requ
 	if e := a.privacyLock(r, tx, s); e != nil {
 		return r, e
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && !readOnlyPost(r) {
+		if e := requireHistoricalPolicyMutationReady(r.Context(), tx, a.config.RuntimeRole); e != nil {
+			return r, e
+		}
+	}
 	p, e := a.readPrivacy(r.Context(), tx, s.OrganizationID)
 	if e != nil {
+		return r, e
+	}
+	if e = setIdentityRetentionContext(r.Context(), tx, p.Config.IdentityDays, time.Now()); e != nil {
 		return r, e
 	}
 	return r.WithContext(context.WithValue(r.Context(), privacyContextKey{}, &privacyRequest{app: a, session: s, view: p})), nil
@@ -414,7 +430,12 @@ func (a *App) putPrivacy(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *S
 	if e != nil {
 		return e
 	}
-	if e = tx.Commit(r.Context()); e != nil {
+	if a.recoveryJournal != nil {
+		if err := a.recoveryJournal.commitRetentionFloor(r.Context(), tx, s.OrganizationID, "identity"); err != nil {
+			w.Header().Set("Retry-After", "2")
+			return apiError{503, "recovery_journal_unavailable", "Privacy change could not be confirmed. Refresh before retrying."}
+		}
+	} else if e = tx.Commit(r.Context()); e != nil {
 		return e
 	}
 	reply(w, 200, next)
@@ -423,7 +444,7 @@ func (a *App) putPrivacy(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *S
 
 // validatePrivacyConfig is shared by PUT /api/privacy and the setup wizard.
 func validatePrivacyConfig(c IdentityPrivacyConfig) error {
-	if c.K < 1 || c.K > 100 || c.IdentityDays < 7 || c.IdentityDays > 365 || len(c.Justification) > 2000 || len(c.TeamClaim) > 100 || len(c.IgnoredDomains) > 100 {
+	if c.K < 1 || c.K > 100 || c.IdentityDays < 7 || c.IdentityDays > maxDataRetentionDays || len(c.Justification) > 2000 || len(c.TeamClaim) > 100 || len(c.IgnoredDomains) > 100 {
 		return bad("Invalid privacy settings.")
 	}
 	if c.HealthMinDevices < 1 || c.HealthMinDevices > 1000 || c.HealthDOMRatio < 1 || c.HealthDOMRatio > 100 || c.HealthWindowHours < 1 || c.HealthWindowHours > 168 {
@@ -549,19 +570,37 @@ func revealed(r *http.Request, tx pgx.Tx, subject string) (bool, error) {
 		return false, nil
 	}
 	s := p.session
+	erasureGuard, err := identityErasureDisclosureGuard(r, tx, subject)
+	if err != nil {
+		return false, err
+	}
 	// loadSession commits before the tenant handler. Lock and recheck the live
 	// session so completed logout or organization changes cannot reuse a grant.
 	if s.APIKeyID == "" {
-		var currentMFA bool
-		e := tx.QueryRow(r.Context(), `SELECT mfa FROM sessions WHERE token_hash=$1 AND organization_id=$2 AND user_id=$3 AND expires_at>clock_timestamp() FOR SHARE`, s.TokenHash, s.OrganizationID, s.UserID).Scan(&currentMFA)
+		var currentMFA, pending bool
+		query := `SELECT mfa,false FROM sessions WHERE token_hash=$1 AND organization_id=$2 AND user_id=$3 AND expires_at>clock_timestamp() FOR SHARE`
+		args := []any{s.TokenHash, s.OrganizationID, s.UserID}
+		if erasureGuard {
+			query = `SELECT mfa,public.identity_erasure_pending($2,$4) FROM sessions WHERE token_hash=$1 AND organization_id=$2 AND user_id=$3 AND expires_at>clock_timestamp() FOR SHARE`
+			args = append(args, subject)
+		}
+		e := tx.QueryRow(r.Context(), query, args...).Scan(&currentMFA, &pending)
 		if errors.Is(e, pgx.ErrNoRows) {
 			return false, nil
 		}
 		if e != nil {
 			return false, e
 		}
+		if pending {
+			return false, nil
+		}
 		if p.view.Config.Pseudonymous && !currentMFA {
 			return false, nil
+		}
+	} else if erasureGuard {
+		pending, err := identityErasurePending(r, tx, subject)
+		if err != nil || pending {
+			return false, err
 		}
 	}
 	if !p.view.Config.Pseudonymous {
@@ -588,6 +627,10 @@ func protectShadow(r *http.Request, tx pgx.Tx, v *ShadowEventView) error {
 	v.Hostname, e = p.app.machineName(r, p.session.OrganizationID, v.DeviceID, v.HostnameCiphertext)
 	if e != nil {
 		return e
+	}
+	if v.OccurredAt.Before(time.Now().UTC().AddDate(0, 0, -p.view.Config.IdentityDays)) {
+		v.ActorID, v.ActorName, v.AuditSubject = "unknown", "Unattributed", "unknown"
+		v.User, v.IdentityExpiresAt = "", nil
 	}
 	// Recorded before any withholding: whether someone is behind the record is not
 	// itself the identity, and the reader needs it to tell "nobody" from "not shown".
@@ -652,7 +695,16 @@ func recordSubjectView(r *http.Request, tx pgx.Tx, subject, view string) (*Sessi
 	if subject != "" && subject != "unknown" && !uuidPattern.MatchString(subject) && !osActorPattern.MatchString(subject) {
 		return nil, false, bad(msgInvalidSubject)
 	}
-	tag, e := tx.Exec(r.Context(), `INSERT INTO subject_views(organization_id,actor_id,subject,view,last_at) VALUES($1,$2,$3,$4,clock_timestamp()) ON CONFLICT(organization_id,actor_id,subject,view) DO UPDATE SET last_at=excluded.last_at WHERE subject_views.last_at<clock_timestamp()-interval '5 minutes'`, s.OrganizationID, s.UserID, subject, view)
+	guard, err := identityErasureDisclosureGuard(r, tx, subject)
+	if err != nil {
+		return nil, false, err
+	}
+	query := `INSERT INTO subject_views(organization_id,actor_id,subject,view,last_at) SELECT $1::uuid,$2::uuid,$3::text,$4::text,clock_timestamp()`
+	if guard {
+		query += ` WHERE NOT public.identity_erasure_pending($1::uuid,$3::text::uuid)`
+	}
+	query += ` ON CONFLICT(organization_id,actor_id,subject,view) DO UPDATE SET last_at=excluded.last_at WHERE subject_views.last_at<clock_timestamp()-interval '5 minutes'`
+	tag, e := tx.Exec(r.Context(), query, s.OrganizationID, s.UserID, subject, view)
 	if e != nil {
 		return nil, false, e
 	}
@@ -680,6 +732,11 @@ func (a *App) revealIdentity(w http.ResponseWriter, r *http.Request, tx pgx.Tx, 
 		return bad(msgReasonLengthRequired)
 	}
 	var name, email, alias string
+	if pending, err := identityErasurePending(r, tx, id); err != nil {
+		return err
+	} else if pending {
+		return apiError{409, "identity_erasure_pending", "Identity erasure is still in progress."}
+	}
 	if e := tx.QueryRow(r.Context(), "SELECT display_name,email,alias FROM collaborators WHERE id=$1 FOR SHARE", id).Scan(&name, &email, &alias); errors.Is(e, pgx.ErrNoRows) {
 		return apiError{404, "not_found", "Subject not found."}
 	} else if e != nil {
@@ -726,17 +783,16 @@ func (a *App) eraseIdentity(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s
 	if !present {
 		return apiError{404, "not_found", "Subject not found."}
 	}
-	var erasedCount int64
-	// A calendar-year-old event is still admissible on the wire. The extra day
-	// conservatively covers leap-year normalization without retaining content.
-	e := tx.QueryRow(r.Context(), `WITH erased AS (
- DELETE FROM shadow_events WHERE collaborator_id=$1
- RETURNING organization_id,device_id,id,occurred_at
-), markers AS (
- INSERT INTO shadow_erased_events(organization_id,device_id,event_id,expires_at)
- SELECT organization_id,device_id,id,occurred_at+interval '367 days' FROM erased
- ON CONFLICT DO NOTHING RETURNING event_id
-) SELECT count(*) FROM erased`, id).Scan(&erasedCount)
+	bindingsReady, e := identityBindingProtocolAvailable(r.Context(), tx)
+	if e != nil {
+		return e
+	}
+	if bindingsReady || a.recoveryJournal != nil {
+		return a.requestIdentityErasure(w, r, tx, s, id)
+	}
+	// Keep opaque replay markers and private derived key cleanup in the same
+	// fact-erasure transaction as the final identity audit.
+	erasedCount, e := eraseSubjectFactsWithReadmodels(r.Context(), tx, s.OrganizationID, id)
 	if e != nil {
 		return e
 	}
@@ -897,11 +953,17 @@ func (a *App) storeDeviceName(ctx context.Context, tx pgx.Tx, org, id, name stri
 	return e
 }
 func (a *App) associateIdentity(ctx context.Context, tx pgx.Tx, org, subject, email, name string) (string, error) {
+	if e := sharedBarrier(ctx, tx, org, true); e != nil {
+		return "", e
+	}
 	key, e := a.identityKey(ctx, tx, org)
 	if e != nil {
 		return "", e
 	}
 	digest := identityDigest(key, "oidc", subject)
+	if e := requireIdentityAssociationAvailable(ctx, tx, org, digest); e != nil {
+		return "", e
+	}
 	alias := "Subject " + strings.ToUpper(digest[:24])
 	var id string
 	e = tx.QueryRow(ctx, `INSERT INTO collaborators(organization_id,subject,email,display_name,alias) VALUES($1,$2,'','',$3) ON CONFLICT(organization_id,subject) DO UPDATE SET last_associated_at=now() RETURNING id`, org, digest, alias).Scan(&id)
@@ -1162,6 +1224,7 @@ func (a *App) registerPrivacyRoutes() {
 	// asserts no table still names it while the append-only audit keeps the identifier
 	// and never a plaintext identity.
 	a.sessionOnly("DELETE /api/subjects/{id}", permIdentityErase, a.eraseIdentity)
+	a.sessionOnly("GET /api/subjects/{id}/erasure", permIdentityErase, a.getIdentityErasureStatus)
 	a.sessionOnly("POST /api/privacy/alias-key/rotate", permIdentityErase, a.rotateAliasKey)
 	a.console("GET /api/shadow/aggregate", permReportsAggregate, a.aggregateReports)
 }

@@ -25,12 +25,55 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, log *slog.Logger) error {
+func run(ctx context.Context, log *slog.Logger) (result error) {
 	c, e := app.LoadConfig()
 	if e != nil {
 		return e
 	}
-	startup, cancel := context.WithTimeout(ctx, 90*time.Second)
+	if c.ProcessRole() == app.RoleHistoricalWorker {
+		return app.RunHistoricalWorker(ctx, c, log)
+	}
+	if c.ProcessRole() == app.RoleHistoricalMaintenance {
+		return app.RunHistoricalMaintenance(ctx, c, log)
+	}
+	if c.ProcessRole() == app.RoleRecoveryMembershipBind {
+		return app.RunRecoveryMembershipBind(ctx, c, log)
+	}
+	if c.ProcessRole() == app.RoleRecoveryStateMigrate {
+		return app.RunRecoveryStateMigration(ctx, c)
+	}
+	if c.ProcessRole() == app.RoleRecoveryIntents {
+		return app.RunRecoveryIntentSender(ctx, c, log)
+	}
+	if c.ProcessRole() == app.RoleRecoveryJournal || c.ProcessRole() == app.RoleRecoveryJournalMigrate {
+		return app.RunRecoveryJournal(ctx, c, log)
+	}
+	if c.ProcessRole() == app.RolePartitions {
+		return app.RunPartitionMaintenance(ctx, c, log)
+	}
+	if c.ProcessRole() == app.RoleProjector {
+		return app.RunReadmodelProjector(ctx, c, log)
+	}
+	if c.ProcessRole() == app.RoleIdentityMaintenance {
+		return app.RunIdentityMaintenance(ctx, c, log)
+	}
+	if c.ProcessRole() == app.RoleHealthMaintenance {
+		return app.RunHealthMaintenance(ctx, c, log)
+	}
+	if c.ProcessRole() == app.RoleAll || c.ProcessRole() == app.RoleMigrate {
+		lease, err := app.AcquireRecoveryLegacyLease(ctx, c)
+		if err != nil {
+			return err
+		}
+		ctx = lease.Context()
+		// Registered before pool and App cleanup: exclusion survives all draining.
+		defer func() { result = errors.Join(result, lease.Close(), lease.Err()) }()
+	}
+	startupTimeout := 90 * time.Second
+	if c.RunsMigrations() {
+		startupTimeout = 30 * time.Minute
+	}
+	startup, cancel := context.WithTimeout(ctx, startupTimeout)
 	defer cancel()
 	open := app.OpenRuntimeDatabase
 	if c.RunsMigrations() {
@@ -41,6 +84,11 @@ func run(ctx context.Context, log *slog.Logger) error {
 		return e
 	}
 	defer db.Close()
+	if c.ProcessRole() == app.RoleSchemaMigrate {
+		log.Info("Milvago schema migration completed", "edition", app.Edition)
+		return nil
+	}
+
 	if c.ProcessRole() == app.RoleMigrate {
 		if e = app.Bootstrap(startup, c, db, log); e == nil {
 			log.Info("Milvago migration completed", "edition", app.Edition)
@@ -53,6 +101,14 @@ func run(ctx context.Context, log *slog.Logger) error {
 	}
 	defer a.CloseExportConnections()
 	defer a.CloseDiscovery()
+	if e = a.OpenServingPools(startup); e != nil {
+		return e
+	}
+	defer a.CloseServingPools()
+	if e = a.OpenHistoricalServing(startup); e != nil {
+		return e
+	}
+	defer a.CloseHistoricalServing()
 	cancel()
 	srv := &http.Server{Addr: c.Listen, Handler: a.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 100 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 * 1024}
 	listener, e := net.Listen("tcp", c.Listen)

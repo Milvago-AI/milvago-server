@@ -46,6 +46,9 @@ CREATE INDEX IF NOT EXISTS detector_health_received_lookup ON public.detector_he
 DO $visibility$
 DECLARE option_name text; desired text; existing text[];
 BEGIN
+ IF (SELECT relkind='p' FROM pg_class WHERE oid='public.shadow_events'::regclass) THEN
+  RETURN;
+ END IF;
  SELECT reloptions INTO existing FROM pg_class WHERE oid='public.shadow_events'::regclass;
  FOR option_name,desired IN SELECT * FROM (VALUES
   ('autovacuum_vacuum_insert_scale_factor','0.001'),
