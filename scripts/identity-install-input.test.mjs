@@ -16,7 +16,7 @@ function image() {
   return { Id: expected().image, Os: 'linux', Architecture: 'amd64', Config: { User: '65532:65532', WorkingDir: '/home/nonroot', Env: [...env],
     Entrypoint: ['/usr/local/bin/node', '/usr/local/lib/milvago/identity-storage-controller.mjs'], Cmd: ['check'],
     Labels: { 'org.opencontainers.image.revision': base().source_commit, 'org.opencontainers.image.version': base().version,
-      'io.milvago.identity.postgresql-version': '18.7-1.pgdg13+2' } } };
+      'io.milvago.identity.postgresql-version': '19.0-2.pgdg13+1' } } };
 }
 function fixture() {
   const model = independentIdentityModel();
@@ -64,7 +64,7 @@ test('public plan bounds the managed engine, image and private coordinates befor
   for (const change of [model => { model.services['identity-storage'].image = 'latest'; },
     model => { model.services['identity-storage-install'].build = { context: '.' }; },
     model => { model.services['identity-storage'].memswap_limit = -1; },
-    model => { model.services['identity-database'].image = model.services.database.image.replace('18.7', '18.6'); },
+    model => { model.services['identity-database'].image = model.services.database.image.replace('19.0', '18.7'); },
     model => { model.services['identity-database'].environment.POSTGRES_PASSWORD = 'b'.repeat(64); }]) {
     const model = structuredClone(f.model); change(model); assert.throws(() => planPublicIdentityInstallation(model, f.context));
   }

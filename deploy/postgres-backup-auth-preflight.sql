@@ -9,8 +9,8 @@ DECLARE
   map_count integer;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=current_user AND rolsuper)
-     OR pg_catalog.current_setting('server_version_num')::integer NOT BETWEEN 180000 AND 189999 THEN
-    RAISE EXCEPTION 'Backup authentication preparation requires a PostgreSQL 18 administrator';
+     OR pg_catalog.current_setting('server_version_num')::integer NOT BETWEEN 190000 AND 199999 THEN
+    RAISE EXCEPTION 'Backup authentication preparation requires a PostgreSQL 19 administrator';
   END IF;
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_hba_file_rules WHERE error IS NOT NULL)
      OR EXISTS (SELECT 1 FROM pg_catalog.pg_ident_file_mappings WHERE error IS NOT NULL) THEN

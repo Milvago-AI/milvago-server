@@ -20,8 +20,8 @@ DECLARE
   ];
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=current_user AND rolsuper)
-     OR pg_catalog.current_setting('server_version_num')::integer NOT BETWEEN 180000 AND 189999 THEN
-    RAISE EXCEPTION 'Backup role installation requires a PostgreSQL 18 cluster administrator';
+     OR pg_catalog.current_setting('server_version_num')::integer NOT BETWEEN 190000 AND 199999 THEN
+    RAISE EXCEPTION 'Backup role installation requires a PostgreSQL 19 cluster administrator';
   END IF;
   SELECT oid INTO database_oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database();
   SELECT oid INTO backup_oid FROM pg_catalog.pg_roles WHERE rolname='milvago_backup';

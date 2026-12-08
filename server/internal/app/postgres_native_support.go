@@ -14,7 +14,7 @@ const postgresNativeSupportContract = `SELECT EXISTS(
  JOIN pg_catalog.pg_proc p ON p.oid=pg_catalog.to_regprocedure('pg_catalog.milvago_advisory_lock_held(bigint,boolean)')
  JOIN pg_catalog.pg_roles administrator ON administrator.oid=e.extowner
  WHERE e.extname='milvago_lockcheck' AND e.extversion='1.0' AND administrator.rolsuper
- AND pg_catalog.current_setting('server_version_num')::integer BETWEEN 180007 AND 189999
+ AND pg_catalog.current_setting('server_version_num')::integer BETWEEN 190000 AND 199999
  AND e.extnamespace='pg_catalog'::regnamespace AND NOT e.extrelocatable
  AND e.extconfig IS NULL AND e.extcondition IS NULL
  AND p.pronamespace='pg_catalog'::regnamespace AND p.proowner=e.extowner

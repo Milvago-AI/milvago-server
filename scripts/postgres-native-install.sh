@@ -297,7 +297,7 @@ mvn_admit_database() {
   asset="$mvn_source/deploy/postgres-native-support.sql";mvn_source_file "$asset" 16384 || return 1
   mvn_database_cid=$(mvb_exec 15 compose "${mvn_compose[@]}" ps --all --quiet database 2>/dev/null) || return 1
   [[ "$mvn_database_cid" =~ ^[a-f0-9]{64}$ && ! "$mvn_database_cid" =~ ^0+$ ]] || return 1
-  mvn_database_image=$(mvb_exec 15 image inspect --format '{{.Id}}' 'postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b' 2>/dev/null) || return 1
+  mvn_database_image=$(mvb_exec 15 image inspect --format '{{.Id}}' 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e' 2>/dev/null) || return 1
   mvn_open || return 1
   {
     printf '{"model":'
@@ -311,7 +311,7 @@ mvn_admit_database() {
     output=$({ cat -- "$asset" || exit 1;printf "\nSELECT 'milvago-native-support-ready';\n"; } | \
       mvb_exec 35 exec -i "$mvn_database_cid" sh -c '
 set -eu
-PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=5 exec /usr/lib/postgresql/18/bin/psql -X -w -h 127.0.0.1 -U postgres -d "$1" -qAt \
+PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=5 exec /usr/lib/postgresql/19/bin/psql -X -w -h 127.0.0.1 -U postgres -d "$1" -qAt \
   -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate --set=milvago_native_managed=true --set=milvago_native_migration_role="$2" \
   --set=milvago_native_runtime_role="$3" --set=milvago_native_projector_role="$4"
 ' postgres-native-admission "$database" "$migration" "$runtime" "$projector" 2>/dev/null | head -c 129 | od -An -v -tx1) || status=1

@@ -104,7 +104,7 @@ docker() {
     image)
       if [[ "$4" == '{{.Config.User}}' ]]; then printf 65532:65532
       elif [ "$MODE" = old-engine ]; then printf 18.6-1.pgdg13+2
-      else printf 18.7-1.pgdg13+2; fi ;;
+      else printf 19.0-2.pgdg13+1; fi ;;
     *) return 91 ;;
   esac
 }`;

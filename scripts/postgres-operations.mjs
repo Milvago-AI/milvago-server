@@ -1,13 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import { lstatSync, readFileSync } from 'node:fs';
 
-const image = 'postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b';
+const image = 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e';
 const ready = 'MILVAGO-POSTGRES-OPERATIONS/1 ready\n';
 const failed = () => new Error('PostgreSQL operations preparation failed; the API remains stopped.');
 
 // Credentials expand only inside the selected database container. Neither the
 // rendered model nor child output belongs in installer logs.
-const command = 'exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin HOME=/tmp LC_ALL=C PGCONNECT_TIMEOUT=5 PGPASSWORD="$POSTGRES_PASSWORD" timeout 25 psql -X -w -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -d "$1"';
+const command = 'exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/19/bin HOME=/tmp LC_ALL=C PGCONNECT_TIMEOUT=5 PGPASSWORD="$POSTGRES_PASSWORD" timeout 25 psql -X -w -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -d "$1"';
 
 export function preparePostgresOperations({ composeArgs, run = spawnSync }) {
   const options = new Set(['-f', '--file', '--project-directory', '--env-file', '-p', '--project-name', '--profile']);

@@ -15,7 +15,7 @@ BEGIN
   RAISE EXCEPTION 'PostgreSQL observability requires the database administrator' USING ERRCODE='42501';
  END IF;
  SELECT r.oid INTO STRICT owner_oid FROM pg_catalog.pg_roles r WHERE r.rolname=current_user;
- IF current_setting('server_version_num')::integer NOT BETWEEN 180000 AND 189999
+ IF current_setting('server_version_num')::integer NOT BETWEEN 190000 AND 199999
   OR current_setting('pg_stat_statements.track',true) IS DISTINCT FROM 'all'
   OR current_setting('pg_stat_statements.track_utility',true) IS DISTINCT FROM 'off'
   OR current_setting('track_io_timing')<>'on' OR current_setting('track_wal_io_timing')<>'on'

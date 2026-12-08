@@ -5,7 +5,7 @@ import { renderPgBackRestTLSConfiguration, pgBackRestScheduleUTC } from './pgbac
 function fixture() {
   return {
     stanza: 'milvago',
-    database: { path: '/var/lib/postgresql/18/docker', socket: '/var/run/postgresql', port: 5432, user: 'milvago_backup', database: 'milvago' },
+    database: { path: '/var/lib/postgresql/19/docker', socket: '/var/run/postgresql', port: 5432, user: 'milvago_backup', database: 'milvago' },
     repositories: [1, 2].map(n => ({
       host: `repo${n}.invalid`, port: 8432, path: '/srv/pgbackrest/milvago',
       hostConfigFile: '/run/pgbackrest/pgbackrest.conf',

@@ -103,7 +103,7 @@ jobs:
               --label "org.opencontainers.image.version=$VERSION" -t "$IDENTITY_IMAGE" .
           fi
           test "$(docker image inspect --format '{{.Config.User}}' "$IDENTITY_IMAGE")" = 65532:65532
-          test "$(docker image inspect --format '{{index .Config.Labels "io.milvago.identity.postgresql-version"}}' "$IDENTITY_IMAGE")" = 18.7-1.pgdg13+2
+          test "$(docker image inspect --format '{{index .Config.Labels "io.milvago.identity.postgresql-version"}}' "$IDENTITY_IMAGE")" = 19.0-2.pgdg13+1
       - name: Install pinned vulnerability scanner
         run: |
           # The upstream installer uses a separate download service; use the immutable release asset.

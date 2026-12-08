@@ -10,7 +10,7 @@ SET LOCAL idle_in_transaction_session_timeout='10s';
 SELECT 1 / CASE WHEN current_user='postgres'
   AND current_database()=:'milvago_install_database'
   AND :'milvago_install_database' IN ('milvago','milvago_commercial')
-  AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
+  AND current_setting('server_version_num')::integer BETWEEN 190000 AND 199999
   AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND rolsuper)
   AND EXISTS(SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba
     WHERE d.datname=current_database() AND r.rolname=current_database()||'_migration'

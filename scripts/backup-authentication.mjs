@@ -7,7 +7,7 @@ const assets = Object.freeze(['postgres-backup-auth-prepare.sh', 'postgres-backu
   'postgres-backup-auth-check.sql', 'postgres-backup-hba.conf', 'postgres-backup-ident.conf', 'postgres-backup-role.sql']);
 const invalid = () => { throw new Error('Invalid backup authentication deployment.'); };
 const unavailable = () => { throw new Error('Backup authentication preparation is unavailable.'); };
-const path = '/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin';
+const path = '/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/19/bin';
 
 function validateArguments(args) {
   if (!Array.isArray(args) || args.length < 2 || args.length > 32 || args.length % 2) invalid();

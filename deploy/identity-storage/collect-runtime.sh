@@ -13,8 +13,8 @@ packages=$root/usr/share/milvago/identity-native-packages.tsv
 : > "$files"
 : > "$packages"
 
-test "$(dpkg-query -W -f='${Version}' libpq5)" = '18.7-1.pgdg13+2'
-test "$(dpkg-query -W -f='${Version}' postgresql-client-18)" = '18.7-1.pgdg13+2'
+test "$(dpkg-query -W -f='${Version}' libpq5)" = '19.0-2.pgdg13+1'
+test "$(dpkg-query -W -f='${Version}' postgresql-client-19)" = '19.0-2.pgdg13+1'
 test "$(/usr/local/bin/node --version)" = 'v26.13.0'
 sha256sum -c /usr/local/share/milvago/node-libatomic.sha256 >/dev/null
 test "$(cat /usr/local/share/milvago/node-libatomic-package.tsv)" = "$(printf 'libatomic1:amd64\t14.2.0-19')"
@@ -38,7 +38,7 @@ record_package() {
 }
 
 for name in pg_dump psql node; do
-  binary=/usr/lib/postgresql/18/bin/$name
+  binary=/usr/lib/postgresql/19/bin/$name
   if [ "$name" = node ]; then binary=/usr/local/bin/node; fi
   test -f "$binary" && test ! -L "$binary"
   destination=/usr/local/libexec/milvago-identity/$name

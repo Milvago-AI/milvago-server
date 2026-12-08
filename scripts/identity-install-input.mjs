@@ -15,7 +15,7 @@ const emptyRecord = value => value == null || record(value) && Object.keys(value
 const fields = ['reference', 'source_commit', 'version', 'image', 'mode', 'nonce'];
 const environment = ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
   'SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt', 'HOME=/nonexistent', 'TMPDIR=/scratch'];
-const postgres = 'postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b';
+const postgres = 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e';
 
 // The caller authenticates this immutable reference before using any helper.
 // Deriving its repository here checks syntax; it does not establish authority.
@@ -40,7 +40,7 @@ export function admitPublicIdentityImage(rows, expected) {
       || new Set(config.Env).size !== environment.length || config.Env.some(value => !environment.includes(value))
       || config.Labels?.['org.opencontainers.image.revision'] !== expected.source_commit
       || config.Labels?.['org.opencontainers.image.version'] !== expected.version
-      || config.Labels?.['io.milvago.identity.postgresql-version'] !== '18.7-1.pgdg13+2') fail();
+      || config.Labels?.['io.milvago.identity.postgresql-version'] !== '19.0-2.pgdg13+1') fail();
     return Object.freeze({ image: row.Id });
   } catch { fail(); }
 }

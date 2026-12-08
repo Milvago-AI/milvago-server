@@ -21,7 +21,7 @@ const event=value=>appendFileSync(root+'/events',JSON.stringify(value)+'\n'),pat
 const load=cid=>JSON.parse(readFileSync(path(cid))),save=(cid,row)=>writeFileSync(path(cid),JSON.stringify(row));
 const imageConfig={User:'65532:65532',WorkingDir:'/home/nonroot',Env:defaultEnv,
  Entrypoint:['/usr/local/bin/node','/usr/local/lib/milvago/identity-storage-controller.mjs'],Cmd:['check'],
- Labels:{'org.opencontainers.image.revision':'a'.repeat(40),'org.opencontainers.image.version':'1.2.3','io.milvago.identity.postgresql-version':'18.7-1.pgdg13+2'}};
+ Labels:{'org.opencontainers.image.revision':'a'.repeat(40),'org.opencontainers.image.version':'1.2.3','io.milvago.identity.postgresql-version':'19.0-2.pgdg13+1'}};
 const input=async()=>{let size=0;const chunks=[];for await(const part of process.stdin){size+=part.length;assert.ok(size<=1048576);chunks.push(part);}return Buffer.concat(chunks,size);};
 const value=flag=>args[args.indexOf(flag)+1];
 const owner=()=>value('--label').split('=')[1];

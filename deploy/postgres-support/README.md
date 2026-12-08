@@ -11,7 +11,7 @@ allow_shared=true, either a shared or exclusive lock qualifies. Session and
 transaction ownership follow PostgreSQL's own lock manager, including savepoints
 and rollback. The SQL function is volatile, strict and security invoker.
 
-Build with PostgreSQL 18 server development files using make and
+Build with PostgreSQL 19 server development files using make and
 make install PG_CONFIG=/path/to/pg_config. An administrator installs it with
 CREATE EXTENSION milvago_lockcheck. No application role receives privileges
 from the extension itself; the controlled database bootstrap must grant execute
@@ -24,7 +24,7 @@ dynamic_library_path to administrator-owned locations. Mount distributed
 libraries read-only into PostgreSQL and preserve the matching package during
 restore. Loading an extension requires its control, SQL and native library files.
 
-The server interface is specific to PostgreSQL 18. Rebuild for the target
+The server interface is specific to PostgreSQL 19. Rebuild for the target
 architecture and PostgreSQL major version; review and qualify upgrades against
 the matching server headers and runtime. Do not treat the module magic check as
 a substitute for native tests.

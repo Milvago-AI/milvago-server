@@ -161,7 +161,7 @@ row.State.Status=status??'created';
 if(fault==='check'&&operation==='check-postgres-support')row.State.ExitCode=1;
 if(fault==='volume-bind')volume.Options={type:'none',device:'/private',o:'bind'};
 const name='fixture_postgres_native_'+${JSON.stringify(digest)};
-const model={name:'fixture',services:{database:{image:'postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b',environment:{POSTGRES_PASSWORD:'fixture-secret-never-output'},volumes:[{type:'volume',source:'postgres-native-support',target:'/opt/milvago/postgres/extension',read_only:true,volume:{nocopy:true}}]}},volumes:{'postgres-native-support':{external:true,name}}};
+const model={name:'fixture',services:{database:{image:'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e',environment:{POSTGRES_PASSWORD:'fixture-secret-never-output'},volumes:[{type:'volume',source:'postgres-native-support',target:'/opt/milvago/postgres/extension',read_only:true,volume:{nocopy:true}}]}},volumes:{'postgres-native-support':{external:true,name}}};
 const database={Id:'c'.repeat(64),Image:'sha256:'+'7'.repeat(64),Config:{Labels:{'com.docker.compose.project':'fixture','com.docker.compose.service':'database'}},State:{Running:true,Pid:123,Paused:false,Restarting:false},Mounts:[{Type:'volume',Driver:'local',Name:name,Destination:'/opt/milvago/postgres/extension',RW:false}]};
 process.stdout.write(JSON.stringify(part==='model'?model:part==='database'?[database]:part==='volume'?[volume]:[row])+'\\n');
 `, { mode: 0o600 });

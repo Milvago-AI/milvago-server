@@ -62,7 +62,7 @@ func newFixture(t *testing.T, withSource bool) *fixture {
 				t.Fatal("invalid initializer fixture")
 			}
 			command := exec.CommandContext(ctx, "/bin/sh", os.Getenv("IDENTITY_TEST_INIT_SCRIPT"))
-			command.Env = []string{"PATH=/usr/lib/postgresql/18/bin:/usr/bin:/bin", "HOME=/scratch/home", "TMPDIR=/scratch/tmp", "PGHOST=127.0.0.1", "PGPORT=5433",
+			command.Env = []string{"PATH=/usr/lib/postgresql/19/bin:/usr/bin:/bin", "HOME=/scratch/home", "TMPDIR=/scratch/tmp", "PGHOST=127.0.0.1", "PGPORT=5433",
 				"POSTGRES_USER=" + cfg.User, "PGPASSWORD=" + cfg.Password, "IDENTITY_DB_PASSWORD=" + strings.Repeat("fixture-only-", 4)}
 			if result, err := command.CombinedOutput(); err != nil || len(result) > 8192 {
 				t.Fatal("production identity initializer failed")

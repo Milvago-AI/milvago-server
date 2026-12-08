@@ -11,7 +11,7 @@ SET LOCAL idle_in_transaction_session_timeout='10s';
 SELECT 1 / CASE WHEN current_user='postgres'
   AND current_database()=:'milvago_install_database'
   AND :'milvago_install_database' IN ('milvago','milvago_commercial')
-  AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
+  AND current_setting('server_version_num')::integer BETWEEN 190000 AND 199999
   AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=current_user AND rolsuper)
   THEN 1 ELSE 0 END AS installation_origin_guard \gset
 

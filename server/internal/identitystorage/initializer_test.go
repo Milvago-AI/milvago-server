@@ -31,7 +31,7 @@ func TestInitializerRefusesInvalidCredentialsAndExistingData(t *testing.T) {
 	for _, material := range []string{"short-fixture", strings.Repeat("fixture-only-", 4)} {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		command := exec.CommandContext(ctx, "/bin/sh", path)
-		command.Env = []string{"PATH=/usr/lib/postgresql/18/bin:/usr/bin:/bin", "HOME=/scratch/home", "TMPDIR=/scratch/tmp", "PGHOST=127.0.0.1", "PGPORT=5433",
+		command.Env = []string{"PATH=/usr/lib/postgresql/19/bin:/usr/bin:/bin", "HOME=/scratch/home", "TMPDIR=/scratch/tmp", "PGHOST=127.0.0.1", "PGPORT=5433",
 			"POSTGRES_USER=" + cfg.User, "PGPASSWORD=" + cfg.Password, "IDENTITY_DB_PASSWORD=" + material}
 		output, err := command.CombinedOutput()
 		cancel()

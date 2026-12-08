@@ -10,19 +10,7 @@ RUN --network=none set -eu; \
     install -m 0644 /usr/share/doc/libatomic1/copyright /tmp/node-libatomic-LICENSE; \
     sha256sum /usr/lib/x86_64-linux-gnu/libatomic.so.1.2.0 > /tmp/node-libatomic.sha256
 
-FROM postgres:18.6@sha256:bd5dfa494a5a259704365813dbfa5fa6b3e69be7348d43b547f540c730478583 AS native
-USER 0:0
-# These PGDG artifacts were checked against their signed repository index.
-ADD --checksum=sha256:bfd1d4e64e1a87c637a84e8a712a517ae8059ec969ba57fe402b259ede61e2b8 https://apt.postgresql.org/pub/repos/apt/pool/main/p/postgresql-18/libpq5_18.7-1.pgdg13+2_amd64.deb /tmp/packages/libpq5.deb
-ADD --checksum=sha256:b0d721b5c5350974cebf5065928e9c498cb8ec1d370f27fc1a03f743b73a505c https://apt.postgresql.org/pub/repos/apt/pool/main/p/postgresql-18/postgresql-18_18.7-1.pgdg13+2_amd64.deb /tmp/packages/postgresql.deb
-ADD --checksum=sha256:3a10dfab02c13a68a3da8271e805fb3a856d843a70060dfbc5f4c3c554efd2d7 https://apt.postgresql.org/pub/repos/apt/pool/main/p/postgresql-18/postgresql-18-jit_18.7-1.pgdg13+2_amd64.deb /tmp/packages/jit.deb
-ADD --checksum=sha256:4855bbf19a33c49468ccc41b7ef975192204b7da73dc78d409578eba67eefdbe https://apt.postgresql.org/pub/repos/apt/pool/main/p/postgresql-18/postgresql-client-18_18.7-1.pgdg13+2_amd64.deb /tmp/packages/client.deb
-RUN --network=none set -eu; \
-    test "$(dpkg --print-architecture)" = amd64; \
-    printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d; chmod 0555 /usr/sbin/policy-rc.d; \
-    printf 'create_main_cluster = false\n' > /etc/postgresql-common/createcluster.conf; \
-    DEBIAN_FRONTEND=noninteractive dpkg -i /tmp/packages/*.deb; \
-    test -z "$(dpkg --audit)"; rm -rf /tmp/packages
+FROM postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e AS native
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-runtime /usr/local/LICENSE /usr/local/share/milvago/node-LICENSE
 COPY --from=node-runtime /usr/lib/x86_64-linux-gnu/libatomic.so.1.2.0 /usr/lib/x86_64-linux-gnu/libatomic.so.1.2.0
@@ -58,7 +46,7 @@ RUN --network=none timeout 180 sh -ec 'export GOPROXY=off GOSUMDB=off GOFLAGS="-
 
 FROM runtime-base
 LABEL org.opencontainers.image.title="Milvago identity database migration runtime" \
-      io.milvago.identity.postgresql-version="18.7-1.pgdg13+2"
+      io.milvago.identity.postgresql-version="19.0-2.pgdg13+1"
 COPY --from=native /tmp/identity-runtime/ /
 COPY --from=helper --chmod=0555 /tmp/milvago-identity-storage /milvago-identity-storage
 COPY --from=helper /tmp/identity-helper-buildinfo.txt /usr/share/milvago/identity-helper-buildinfo.txt
