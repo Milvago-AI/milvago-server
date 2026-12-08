@@ -66,12 +66,12 @@ LABEL org.opencontainers.image.title="Milvago PostgreSQL backup runtime" \
       org.opencontainers.image.source="https://github.com/pgbackrest/pgbackrest/releases/tag/release/2.60.0"
 COPY --from=native /runtime/ /
 COPY --from=helper --chmod=0555 /tmp/milvago-backup /milvago-backup
-COPY --from=postgres-support --chown=0:0 --chmod=0755 /tmp/postgres-empty/ /usr/share/milvago/postgres-support/18/
-COPY --from=postgres-support --chmod=0444 /tmp/postgres-bundle/milvago_lockcheck.so /tmp/postgres-bundle/milvago_lockcheck.control /tmp/postgres-bundle/milvago_lockcheck--1.0.sql /usr/share/milvago/postgres-support/18/
+COPY --from=postgres-support --chown=0:0 --chmod=0755 /tmp/postgres-empty/ /usr/share/milvago/postgres-support/19/
+COPY --from=postgres-support --chmod=0444 /tmp/postgres-bundle/milvago_lockcheck.so /tmp/postgres-bundle/milvago_lockcheck.control /tmp/postgres-bundle/milvago_lockcheck--1.0.sql /usr/share/milvago/postgres-support/19/
 COPY --from=postgres-support --chown=999:999 /tmp/postgres-empty/ /var/lib/milvago/postgres-support/extension/
 COPY --from=helper /tmp/helper-buildinfo.txt /usr/share/milvago/backup-helper-buildinfo.txt
 COPY --from=helper /usr/local/go/LICENSE /licenses/Go-LICENSE
-COPY --from=helper /go/pkg/mod/golang.org/x/sys@v0.49.0/LICENSE /licenses/golang-x-sys-LICENSE
+COPY --from=helper /go/pkg/mod/golang.org/x/sys@v0.50.0/LICENSE /licenses/golang-x-sys-LICENSE
 USER 65532:65532
 RUN ["/usr/local/bin/pgbackrest", "version"]
 RUN ["/milvago-backup", "binary-digest"]
