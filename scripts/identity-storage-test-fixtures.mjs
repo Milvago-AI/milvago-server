@@ -1,5 +1,5 @@
 export function independentIdentityModel() {
-  const image = 'postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b';
+  const image = 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e';
   const job = mode => ({ image: 'milvago-identity-fixture:build', user: '65532:65532', read_only: true,
     restart: 'no', stdin_open: true, tty: false, cpus: 1, mem_limit: 268435456, pids_limit: 64,
     cap_drop: ['ALL'], security_opt: ['no-new-privileges:true'], logging: { driver: 'none' },

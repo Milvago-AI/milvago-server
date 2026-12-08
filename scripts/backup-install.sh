@@ -153,7 +153,7 @@ mvb_initial_job() {
 mvb_auth_probe() {
   local user=$1 host=$2 database=$3
   mvb_exec 10 compose "${mvb_compose[@]}" exec -T --user "$user" database \
-    /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin \
+    /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/19/bin \
     HOME=/tmp LC_ALL=C PGCONNECT_TIMEOUT=3 \
     psql -X -w -qAt -h "$host" -U milvago_backup -d "$database" -c 'SELECT 1' 2>/dev/null
 }
@@ -229,7 +229,7 @@ mvb_prepare() {
   fi
   mvb_exec 200 compose "${mvb_compose[@]}" up -d --no-deps --no-build --force-recreate --wait --wait-timeout 180 database >/dev/null 2>&1 || return 1
   mvb_node input authentication-script | mvb_exec 85 compose "${mvb_compose[@]}" exec -T --user 999:999 database \
-    /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin HOME=/tmp LC_ALL=C PGCONNECT_TIMEOUT=3 \
+    /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/19/bin HOME=/tmp LC_ALL=C PGCONNECT_TIMEOUT=3 \
     timeout 75 sh -s >/dev/null 2>&1 || return 1
   for attempt in {1..5}; do
     output=$(mvb_auth_probe 999:999 /var/run/postgresql milvago) && [[ "$output" == 1 ]] && { accepted=1; break; }

@@ -292,7 +292,7 @@ prepare_postgres_operations() {
   # Compare encoded bytes: Bash command substitution silently removes NULs.
   raw=$(status=0
     run_docker "${compose[@]}" exec -T --user 999:999 database sh -c '
-exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin HOME=/tmp LC_ALL=C PGCONNECT_TIMEOUT=5 PGPASSWORD="$POSTGRES_PASSWORD" timeout 25 psql -X -w -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -d "$1"
+exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/19/bin HOME=/tmp LC_ALL=C PGCONNECT_TIMEOUT=5 PGPASSWORD="$POSTGRES_PASSWORD" timeout 25 psql -X -w -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" -d "$1"
 ' operations-bootstrap milvago < "$root/deploy/postgres-operations.sql" 2>/dev/null | head -c 97 | od -An -v -tx1 | tr -d ' \n' || status=$?
     printf '.';exit "$status") || return 1
   [[ "$raw" == '4d494c5641474f2d504f5354475245532d4f5045524154494f4e532f312072656164790a.' ]]
@@ -1069,7 +1069,7 @@ x-public-identity-storage: &public-identity-storage
   networks: !override [default]
 services:
   database:
-    image: postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b
+    image: postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
     command: [postgres, -c, max_connections=160, -c, max_locks_per_transaction=1024, -c, multixact_member_buffers=16MB, -c, multixact_offset_buffers=4MB, -c, shared_buffers=1GB, -c, work_mem=16MB, -c, temp_file_limit=256MB, -c, max_wal_size=1GB, -c, wal_compression=lz4, -c, shared_preload_libraries=pg_stat_statements, -c, pg_stat_statements.max=10000, -c, pg_stat_statements.track=all, -c, pg_stat_statements.track_utility=off, -c, pg_stat_statements.track_planning=off, -c, track_io_timing=on, -c, track_wal_io_timing=on, -c, fsync=on, -c, full_page_writes=on, -c, synchronous_commit=on]
     environment:
       PROJECTOR_PASSWORD: \${DB_PROJECTOR_PASSWORD:?Run node scripts/local-init.mjs}
@@ -1082,7 +1082,7 @@ services:
     volumes:
       - ./deploy/postgres-init.sh:/docker-entrypoint-initdb.d/10-milvago.sh:ro,z
   identity-database:
-    image: postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b
+    image: postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
     command: [postgres, -c, max_connections=48]
     security_opt: !override [no-new-privileges:true]
     environment:

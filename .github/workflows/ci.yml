@@ -4,7 +4,7 @@ name: CI
 
 on:
   push:
-    branches: [dev, main]
+    branches: [dev, main, qualification/postgresql19-20261208]
   pull_request:
 
 permissions:
@@ -152,7 +152,7 @@ jobs:
     timeout-minutes: 100
     services:
       database:
-        image: postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b
+        image: postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
         env:
           POSTGRES_USER: fixture_admin
           POSTGRES_PASSWORD: fixture-only

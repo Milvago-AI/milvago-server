@@ -50,7 +50,7 @@ export function prepareBackupClientEnvelope(input) {
     values.set(line.slice(0, equal), line.slice(equal + 1));
   }
   const take = key => values.get(key);
-  if (take('pg1-path') !== '/var/lib/postgresql/18/docker' || take('pg1-socket-path') !== '/var/run/postgresql'
+  if (take('pg1-path') !== '/var/lib/postgresql/19/docker' || take('pg1-socket-path') !== '/var/run/postgresql'
       || take('pg1-port') !== '5432' || take('pg1-user') !== 'milvago_backup' || take('pg1-database') !== 'milvago') invalid();
   const specification = { stanza: 'milvago', database: { path: take('pg1-path'), socket: take('pg1-socket-path'),
     port: 5432, user: 'milvago_backup', database: 'milvago' }, repositories: [] };
@@ -159,11 +159,11 @@ export function validateBackupComposeModel(model, expected, nativeSupport) {
   const databaseCommand = ['postgres', '-c', 'max_connections=160', '-c', 'max_locks_per_transaction=1024', '-c', 'multixact_member_buffers=16MB', '-c', 'multixact_offset_buffers=4MB', '-c', 'shared_buffers=1GB', '-c', 'work_mem=16MB', '-c', 'temp_file_limit=256MB', '-c', 'max_wal_size=1GB', '-c', 'wal_compression=lz4', '-c', 'shared_preload_libraries=pg_stat_statements', '-c', 'pg_stat_statements.max=10000', '-c', 'pg_stat_statements.track=all', '-c', 'pg_stat_statements.track_utility=off', '-c', 'pg_stat_statements.track_planning=off', '-c', 'track_io_timing=on', '-c', 'track_wal_io_timing=on', '-c', 'fsync=on', '-c', 'full_page_writes=on', '-c', 'synchronous_commit=on',
     '-c', 'archive_mode=on', '-c', 'archive_timeout=60s', '-c',
     'archive_command=env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp LC_ALL=C /opt/pgbackrest/pgbackrest --config=/run/pgbackrest/pgbackrest.conf --stanza=milvago archive-push "%p"'];
-  if (!database || database.image !== 'postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b'
+  if (!database || database.image !== 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e'
       || database.entrypoint != null || database.privileged || database.use_api_socket || database.volumes_from?.length
       || database.cap_add?.length || database.devices?.length || database.post_start || database.pre_start || database.pre_stop
       || database.configs?.length || database.secrets?.length
-      || (database.environment?.PGDATA != null && database.environment.PGDATA !== '/var/lib/postgresql/18/docker')
+      || (database.environment?.PGDATA != null && database.environment.PGDATA !== '/var/lib/postgresql/19/docker')
       || !Array.isArray(database.volumes)
       || database.volumes.filter(mount => mount && mount.target === '/var/lib/postgresql' && mount.type === 'volume' && mount.source === 'database' && !mount.read_only).length !== 1
       || database.volumes.filter(mount => mount && mount.target === '/var/run/postgresql' && mount.type === 'volume'

@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 )
 
-const PostgresSupportSourceDirectory = "/usr/share/milvago/postgres-support/18"
+const PostgresSupportSourceDirectory = "/usr/share/milvago/postgres-support/19"
 const PostgresSupportDirectory = "/var/lib/milvago/postgres-support/extension"
 
 var postgresSupportFiles = [...]string{

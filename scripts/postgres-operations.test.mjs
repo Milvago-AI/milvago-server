@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { preparePostgresOperations } from './postgres-operations.mjs';
 
 const composeArgs = ['-f', 'compose.yaml'];
-const image = 'postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b';
+const image = 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e';
 const ready = 'MILVAGO-POSTGRES-OPERATIONS/1 ready\n';
 const model = () => ({ services: { database: { image }, migrate: { environment: {
   MIGRATION_DATABASE_URL: 'postgresql://fixture_migration:synthetic_private_value@database:5432/milvago_test?pool_max_conns=1',

@@ -65,7 +65,7 @@ func (d *databaseConn) confirm(ctx context.Context, c Config) error {
 func serverIdentity(ctx context.Context, d *databaseConn, expected string, oid uint32) error {
 	var valid bool
 	err := d.conn.QueryRow(ctx, `SELECT current_user=session_user AND r.rolsuper
-  AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('server_version_num')::integer BETWEEN 180000 AND 189999
+  AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('server_version_num')::integer BETWEEN 190000 AND 199999
   AND current_setting('fsync')='on' AND current_setting('full_page_writes')='on'
   AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$1
   AND ($2::oid=0 OR (SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())=$2::oid)

@@ -4,8 +4,8 @@
 #include "storage/lock.h"
 
 /* LockHeldByMe is a server interface: qualify each supported major separately. */
-#if PG_VERSION_NUM < 180000 || PG_VERSION_NUM >= 190000
-#error "milvago_lockcheck requires PostgreSQL 18 server headers"
+#if PG_VERSION_NUM < 190000 || PG_VERSION_NUM >= 200000
+#error "milvago_lockcheck requires PostgreSQL 19 server headers"
 #endif
 
 PG_MODULE_MAGIC;

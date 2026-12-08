@@ -3,7 +3,7 @@ import { renderPgBackRestTLSConfiguration } from './pgbackrest-policy.mjs';
 
 export const environment = () => ({ image: 'sha256:' + 'a'.repeat(64), nativeDigest: 'b'.repeat(64), generation: 'c'.repeat(32) });
 export function fixture() {
-  const specification = { stanza: 'milvago', database: { path: '/var/lib/postgresql/18/docker',
+  const specification = { stanza: 'milvago', database: { path: '/var/lib/postgresql/19/docker',
     socket: '/var/run/postgresql', port: 5432, user: 'milvago_backup', database: 'milvago' },
   repositories: [1, 2].map(n => ({ host: `repo${n}.invalid`, port: 8432, path: '/var/lib/pgbackrest/milvago',
     hostConfigFile: '/run/pgbackrest/pgbackrest.conf', caFile: `/run/pgbackrest/repo${n}-ca.pem`,
@@ -43,7 +43,7 @@ export function composeFixture() {
     logging: name==='backup-scheduler'?{driver:'local',options:{'max-size':'4m','max-file':'1',compress:'false'}}:{driver:'none'},
     ...(['backup-stanza', 'backup-scheduler', 'backup-initial-check', 'backup-initial-cycle'].includes(name) ? { networks: { 'backup-egress': {} } } : { network_mode: 'none' }),
     ...(name === 'backup-stanza' ? { entrypoint: ['/usr/local/bin/pgbackrest'] } : {}) };
-  model.services.database = { image: 'postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b',
+  model.services.database = { image: 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e',
   volumes: [mount('database', '/var/lib/postgresql', false), mount('backup-pg-socket', '/var/run/postgresql', false),
     mount('backup-client-material', '/run/pgbackrest', true), mount('backup-runtime-public', '/opt/pgbackrest', true),
     { ...mount('backup-archive-spool', '/var/spool/pgbackrest', false), volume: { nocopy: true } }],

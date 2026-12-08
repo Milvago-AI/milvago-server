@@ -204,8 +204,8 @@ test('one-shot backup output is never persisted while scheduler logs retain stri
 test('managed backups refuse the previous vulnerable database release and mismatched tag or digest',()=>{
   for(const image of [
     'postgres:18.6@sha256:bd5dfa494a5a259704365813dbfa5fa6b3e69be7348d43b547f540c730478583',
-    'postgres:18.7-trixie',
-    'postgres:18.7-trixie@sha256:bd5dfa494a5a259704365813dbfa5fa6b3e69be7348d43b547f540c730478583']){
+    'postgres:19.0-trixie',
+    'postgres:19.0-trixie@sha256:bd5dfa494a5a259704365813dbfa5fa6b3e69be7348d43b547f540c730478583']){
     const {model,metadata}=composeFixture();model.services.database.image=image;
     assert.throws(()=>validateBackupComposeModel(model,metadata),invalid);
   }

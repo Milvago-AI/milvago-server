@@ -5,7 +5,7 @@
 # are separate prerequisites, and this command never starts an application.
 set -eu
 umask 077
-PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/18/bin
+PATH=/usr/local/bin:/usr/bin:/bin:/usr/lib/postgresql/19/bin
 export PATH LC_ALL=C
 
 fail() { printf '%s\n' 'Backup authentication preparation is unavailable.' >&2; exit 1; }
@@ -27,7 +27,7 @@ fi
 data=$(pg -c 'SHOW data_directory' 2>/dev/null) || fail
 hba=$(pg -c 'SHOW hba_file' 2>/dev/null) || fail
 ident=$(pg -c 'SHOW ident_file' 2>/dev/null) || fail
-[ "$data" = /var/lib/postgresql/18/docker ] && [ "$(readlink -f "$data")" = "$data" ] || fail
+[ "$data" = /var/lib/postgresql/19/docker ] && [ "$(readlink -f "$data")" = "$data" ] || fail
 [ "$hba" = "$data/pg_hba.conf" ] && [ "$ident" = "$data/pg_ident.conf" ] || fail
 
 safe_file() {
@@ -50,7 +50,7 @@ case "$map_count" in 0|1) ;; *) fail ;; esac
 work=$(mktemp -d "$data/.milvago-backup-auth.XXXXXXXX") || fail
 cleanup() {
   # Only fixed leaves in our verified private staging directory are removed.
-  case "$work" in /var/lib/postgresql/18/docker/.milvago-backup-auth.*) ;; *) return ;; esac
+  case "$work" in /var/lib/postgresql/19/docker/.milvago-backup-auth.*) ;; *) return ;; esac
   [ "$(readlink -f "$work")" = "$work" ] || return
   rm -f -- "$work/prefix" "$work/hba" "$work/ident"
   rmdir -- "$work" 2>/dev/null || :

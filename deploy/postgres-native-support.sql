@@ -45,8 +45,8 @@ BEGIN
  IF administrator_oid IS NULL THEN
   RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='native PostgreSQL bootstrap requires its administrator';
  END IF;
- IF current_setting('server_version_num')::integer NOT BETWEEN 180007 AND 189999 THEN
-  RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='native PostgreSQL support requires a qualified PostgreSQL 18 server';
+ IF current_setting('server_version_num')::integer NOT BETWEEN 190000 AND 199999 THEN
+  RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='native PostgreSQL support requires a qualified PostgreSQL 19 server';
  END IF;
  migration_name:=pg_catalog.current_setting('milvago.native_migration_role');
  runtime_name:=pg_catalog.current_setting('milvago.native_runtime_role');
