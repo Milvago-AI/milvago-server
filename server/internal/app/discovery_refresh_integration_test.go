@@ -66,9 +66,7 @@ func TestDiscoveryRefreshIndependentTransactionIsTenantScopedAndReadOnly(t *test
 	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM discovery_reviews WHERE application_id='synthetic-write'`).Scan(&writes); err != nil || writes != 0 {
 		t.Fatal("failed refresh changed inventory", err)
 	}
-	if f.a.db.Stat().AcquiredConns() != 0 {
-		t.Fatal("refresh retained a database connection")
-	}
+	requireDiscoveryResponsePoolReleased(t, f)
 }
 
 func TestDiscoveryRefreshSurvivesForegroundTransactionCompletion(t *testing.T) {
