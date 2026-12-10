@@ -571,8 +571,9 @@ func discoveryCurrentReportFixture(t *testing.T, f *observabilityFixture) (strin
 	if err = json.Unmarshal(payload, &authorization); err != nil || authorization.Revision <= 0 {
 		t.Fatal("missing discovery authorization", err)
 	}
+	// A retry transmits the original observation, even across a clock tick.
+	now := time.Now().Unix()
 	return device, func(ctx context.Context, sequence int64) *httptest.ResponseRecorder {
-		now := time.Now().Unix()
 		report := map[string]any{
 			"version": 1, "catalog_revision": discoveryFixtureCatalogRevision, "settings_revision": authorization.Revision, "run_id": nil,
 			"scope": "endpoint", "sequence": sequence, "page": 0, "pages": 1, "observed_at": now, "complete": false,
