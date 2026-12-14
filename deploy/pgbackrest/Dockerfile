@@ -33,7 +33,7 @@ RUN timeout 120 apt-get update \
  && for package in /packages/*.deb; do dpkg-deb --extract "$package" /headers; done \
  && sha256sum /packages/*.deb
 
-FROM golang:1.27.4-trixie@sha256:b54b2639de8c1bfe538ec5ffc45f29b1932235ac5f6d63c059853646677112d9 AS postgres-support
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS postgres-support
 COPY --from=postgres-headers /headers/usr/include/ /usr/include/
 COPY --from=postgres-headers /usr/lib/postgresql/19/lib/pgxs/ /usr/lib/postgresql/19/lib/pgxs/
 COPY --from=postgres-headers /usr/lib/postgresql/19/bin/pg_config /usr/lib/postgresql/19/bin/pg_config
@@ -47,7 +47,7 @@ RUN --network=none timeout 30 make -f /source/Makefile srcdir=/source VPATH=/sou
  && install -m 0444 /tmp/postgres-install/usr/lib/postgresql/19/lib/milvago_lockcheck.so /tmp/postgres-bundle/ \
  && install -m 0444 /tmp/postgres-install/usr/share/postgresql/19/extension/milvago_lockcheck.control /tmp/postgres-install/usr/share/postgresql/19/extension/milvago_lockcheck--1.0.sql /tmp/postgres-bundle/
 
-FROM golang:1.27.4-trixie@sha256:b54b2639de8c1bfe538ec5ffc45f29b1932235ac5f6d63c059853646677112d9 AS helper
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS helper
 WORKDIR /build/server
 ENV GOMAXPROCS=2 GOMEMLIMIT=768MiB GOCACHE=/tmp/go-cache GOTOOLCHAIN=local
 COPY server/go.mod server/go.sum ./
