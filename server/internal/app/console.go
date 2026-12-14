@@ -76,7 +76,13 @@ func (a *App) overview(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Ses
 	if legacy || shadow {
 		return jsonQuery(w, r, tx, overviewQueryWithProjections(legacy, shadow), s.OrganizationID)
 	}
-	return jsonQuery(w, r, tx, overviewQuery(false))
+	var start, oldest time.Time
+	err = tx.QueryRow(r.Context(), `SELECT cutoff,least(cutoff,date_trunc('day',public.conversation_retained_after(),'UTC'))
+		FROM (SELECT CURRENT_TIMESTAMP - interval '24 hours' AS cutoff) t`).Scan(&start, &oldest)
+	if err != nil {
+		return err
+	}
+	return jsonQuery(w, r, tx, overviewStatement(false, false, true), pgx.QueryExecModeDescribeExec, start, oldest)
 }
 
 type Event struct {

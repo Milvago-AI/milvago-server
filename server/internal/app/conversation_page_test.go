@@ -146,3 +146,46 @@ func TestLegacyConversationPageStorageIsolation(t *testing.T) {
 		tx.Rollback(ctx)
 	}
 }
+
+func TestLegacyConversationPageQuietInterval(t *testing.T) {
+	f, subject, device := privacyFixture(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	addThreadEvent(t, f, subject, device, threadEvent{now.Add(-48 * time.Hour), "prompt", "quiet", "upload", "observed", ""})
+	empty := "/api/shadow/conversations?from=" + now.Add(-time.Hour).Format(time.RFC3339) + "&to=" + now.Format(time.RFC3339)
+	for _, suffix := range []string{"", "&offset=100"} {
+		w := f.call("GET", empty+suffix, nil, "")
+		requireHTTP(t, w, 200)
+		var list struct {
+			Total *int
+			Items []ConversationView
+			Next  *string `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil || list.Total == nil || *list.Total != 0 || list.Items == nil || len(list.Items) != 0 || list.Next == nil || *list.Next != "" {
+			t.Fatal("unexpected response for a quiet interval", err)
+		}
+	}
+	requireHTTP(t, f.call("GET", empty+"&cursor=broken", nil, ""), 400)
+	// A file with a matching text outside the reporting day is not an
+	// independent request. An unrelated upload still counts on its own.
+	addAttachmentRecord(t, f, subject, device, now.Add(-time.Minute), "upload", nil)
+	addAttachmentRecord(t, f, subject, device, now.Add(-2*time.Minute), "unmatched", nil)
+	for _, days := range []int{1, 7, 30} {
+		from := now.AddDate(0, 0, -days)
+		w := f.call("GET", "/api/shadow/cartography?from="+from.Format(time.RFC3339)+"&to="+now.Format(time.RFC3339), nil, "")
+		requireHTTP(t, w, 200)
+		var report struct{ Totals struct{ Requests int } }
+		want := 2
+		if days == 1 {
+			want = 1
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil || report.Totals.Requests != want {
+			t.Fatalf("map for %d days returned %d requests, want %d (%v)", days, report.Totals.Requests, want, err)
+		}
+	}
+	w := f.call("GET", "/api/overview", nil, "")
+	requireHTTP(t, w, 200)
+	var result struct{ Events int }
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Events != 1 {
+		t.Fatal("unexpected dashboard count", result.Events, err)
+	}
+}
