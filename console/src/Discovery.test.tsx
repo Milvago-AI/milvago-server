@@ -131,7 +131,7 @@ describe('Discovery', () => {
   it('names the machines behind a platform reached, in both editions', async () => {
     window.location.hash = '#discovery';
     const platforms = { items: [], platforms: [{ provider: 'aggregator.example.invalid', visits: 12, devices: 3, accounts: 2, last_seen: '2026-09-16T09:00:00Z' }] };
-    const devices = { window_days: 90, items: [{ device_id: '20000000-0000-4000-8000-000000000002', hostname: 'LT-FIN-2051', observations: 12, last_seen: '2026-09-16T09:00:00Z' }] };
+    const devices = { window_days: 31, items: [{ device_id: '20000000-0000-4000-8000-000000000002', hostname: 'LT-FIN-2051', observations: 12, last_seen: '2026-09-16T09:00:00Z' }] };
     for (const session of [base, { ...base, edition: 'commercial' as const }]) {
       serve(session, {
         '/api/settings': settings, '/api/detection/catalog': catalog,
@@ -141,9 +141,10 @@ describe('Discovery', () => {
       const { unmount } = render(<ProjectionHarness />);
       fireEvent.click(await screen.findByRole('button', { name: 'aggregator.example.invalid' }));
       expect(await screen.findByRole('link', { name: 'LT-FIN-2051' })).toHaveAttribute('href', '#devices?id=20000000-0000-4000-8000-000000000002');
-      // The announced window is the organization's retention, not a fixed number, and
-      // not the detector purge that bounds a candidate domain.
-      expect(screen.getByText(/90 derniers jours, durée de conservation des événements/)).toBeInTheDocument();
+      // Current presence and historical storage have separate periods. The
+      // drill-down discloses its current window and the historical path.
+      expect(screen.getByText(/31 derniers jours, fenêtre de l’inventaire courant/)).toBeInTheDocument();
+      expect(screen.getByText(/consultables par demandes historiques/)).toBeInTheDocument();
       expect(screen.queryByText(/relevés du détecteur/)).not.toBeInTheDocument();
       unmount();
     }
@@ -160,7 +161,7 @@ describe('Discovery', () => {
     }));
     serve({ ...base, edition: 'commercial' }, {
       '/api/settings': settings, '/api/detection/catalog': catalog,
-      '/api/detection/platforms/aggregator.example.invalid/devices': { window_days: 90, items },
+      '/api/detection/platforms/aggregator.example.invalid/devices': { window_days: 31, items },
       '/api/detection/candidates': platforms,
     });
     render(<ProjectionHarness />);

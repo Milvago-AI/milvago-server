@@ -253,7 +253,7 @@ function RoleInUseDialog({
 
   async function detach(member: RoleMember) {
     try {
-      await mutation.run(`/api/members/${member.id}`, "DELETE");
+      await mutation.run(`/api/members/${member.id}`, "DELETE", member.membership_generation ? { generation: member.membership_generation } : undefined);
       holders.reload();
     } catch {
       /* Displayed via mutation.error below. */

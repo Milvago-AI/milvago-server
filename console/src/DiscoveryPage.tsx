@@ -1,5 +1,6 @@
 import { useContext, useState } from "react";
 import { Card, clampPage, Context, DateValue, Dialog, Empty, ErrorNotice, Icon, Notice, PageNumbers, PageSize, ResourceView, readOnly, useMutation, useResource, useText } from "./ui";
+import { PreparationNotice, usePreparedResource } from './preparedResource';
 
 /**
  * Pages one list the server already sent whole. Both tables here are bounded by the
@@ -21,7 +22,7 @@ function usePaged<T>(items: T[], initial = 20) {
 }
 
 type Platform = { provider: string; visits: number; blocked?: number; devices: number; accounts: number; last_seen: string };
-type Candidates = { items: { domain: string; count: number; status: string }[]; platforms?: Platform[]; discovery_enabled?: boolean };
+type Candidates = { items: { domain: string; count: number; status: string }[]; platforms?: Platform[]; discovery_enabled?: boolean; window_days?: number };
 type CandidateDevices = { items: { device_id: string; hostname: string; observations: number; last_seen: string }[]; window_days: number };
 // Only the published domains matter here, so the catalogue is read for those alone
 // rather than through the editor's full shape.
@@ -33,7 +34,7 @@ type PublishedCatalog = { content: { providers: { domains: string[]; aliases: st
 export function DiscoveryPage() {
   const t = useText();
   const { session } = useContext(Context);
-  const candidates = useResource<Candidates>("/api/detection/candidates");
+  const candidates = usePreparedResource<Candidates>("/api/detection/candidates");
   // Promotion used to be offered only if this browsing session had just published a
   // catalogue, which no customer ever does, so the button never appeared. The
   // catalogue is read directly instead. The server remains the authority: promoting a
@@ -54,7 +55,8 @@ export function DiscoveryPage() {
     try { await mutation.run("/api/detection/candidates", "PATCH", { domain, status }); candidates.reload(); }
     catch { /* Visible server error. */ }
   }
-  return <ResourceView resource={candidates}>{data => <>
+  return <>{candidates.preparing && <PreparationNotice/>}<ResourceView resource={candidates}>{data => <>
+    {Number.isSafeInteger(data.window_days) && data.window_days! >= 1 && data.window_days! <= 31 && <Notice>{t('inventoryPresenceWindow', [data.window_days!])}</Notice>}
     {/* Presence, not coverage: the host was reached and nothing was read from the page.
         Which machine and which OS account are behind a visit are read through
         Conversations, where identities stay under the organization's pseudonymisation. */}
@@ -99,7 +101,7 @@ export function DiscoveryPage() {
       : <Empty title={t("discoveryNoCandidates")}><a className="text-link" href="#shadow?area=platforms">{t(data.discovery_enabled === false ? 'discoveryDisabledHint' : data.discovery_enabled === true ? 'discoveryEnabledEmptyHint' : 'discoveryEmptyHint')}</a></Empty>}
     </Card>
     {inspected && <ReachedByDialog title={inspected.title} path={inspected.path} platform={inspected.platform} close={() => setInspected(null)} />}
-  </>}</ResourceView>;
+  </>}</ResourceView></>;
 }
 
 /**
