@@ -1,4 +1,4 @@
-FROM rust:1.100.0-trixie@sha256:223cc32ddca8f3ee90c436dbc94b6b5f052ea7f9653c5201e9612f08ad7d21b8 AS dlp
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS dlp
 WORKDIR /build/dlp-engine
 RUN rustup target add wasm32-unknown-unknown
 COPY dlp-engine/ ./
@@ -27,7 +27,7 @@ COPY server/ ./
 COPY --from=dlp /build/dlp-engine/target/wasm32-unknown-unknown/release/milvago_dlp_engine.wasm internal/app/dlp_engine.wasm
 COPY --from=discovery /build/discovery-engine/target/wasm32-unknown-unknown/release/milvago_discovery_engine.wasm internal/app/discovery_engine.wasm
 RUN go test ./... && CGO_ENABLED=0 go build -trimpath -o /milvago ./cmd/milvago
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:25ac8f0c3b2334a9eb05452266bd4697864a8c8ef0ef71e5e6480d7f92868329
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 USER 65532:65532
 COPY --from=api /milvago /milvago
 COPY licenses/ /licenses/
