@@ -233,7 +233,7 @@ docker compose -f compose.yaml -f compose.compact.yaml -f .local/generated/compo
 
 - Docker with Compose v2
 - Node.js 22 (for the local initialization script)
-- Go 1.27.4 only if you want to run the server suite outside the containers
+- Go 1.27.5 only if you want to run the server suite outside the containers
 
 ## 1. Generate a local configuration
 
