@@ -74,7 +74,7 @@ by `deploy/Dockerfile` (build stages and the shipped base).
 | caddy | 2.11.4-alpine | Apache-2.0 | private installer gateway (pinned by digest) |
 | node | 26.14.0-trixie-slim | MIT | build stage (console) |
 | rust | 1.100.0-trixie | MIT OR Apache-2.0 | build stage (DLP) |
-| golang | 1.27.4-trixie | BSD-3-Clause | build stage (server) |
+| golang | 1.27.5-trixie | BSD-3-Clause | build stage (server) |
 | gcr.io/distroless/static-debian13 | nonroot | Apache-2.0 | shipped base |
 
 The optional backup runtime built from `deploy/pgbackrest/Dockerfile` includes
