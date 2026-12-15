@@ -54,7 +54,7 @@ func (a *App) registerHistoricalRoutesWithFamilies(keys *historicalKeyRing, rese
 	if families != (historicalFamilies{}) {
 		// The SQL entry and typed scope checks below authorize each family.
 		// A common AuditRead gate would incorrectly exclude Events-only readers.
-		permission = ""
+		permission = "history.query"
 	}
 	a.sessionOnly("GET /api/history/capabilities", permission, h.bounded(h.capabilities))
 	a.sessionOnly("POST /api/history/jobs", permission, h.bounded(h.prepare))
@@ -71,6 +71,9 @@ func (a *App) registerHistoricalRoutesWithFamilies(keys *historicalKeyRing, rese
 }
 
 func (h *historicalAuditHTTP) capabilities(w http.ResponseWriter, r *http.Request, tx pgx.Tx, session *Session) error {
+	if !hasPermission(session.Permissions, "history.query") {
+		return forbidden()
+	}
 	if err := h.ready(r, tx); err != nil {
 		return err
 	}
@@ -105,7 +108,7 @@ func (h *historicalAuditHTTP) capabilities(w http.ResponseWriter, r *http.Reques
 			}
 		}
 	}
-	if h.families.conversations && hasPermission(session.Permissions, permEventsRead) && requireIndividual(r) == nil {
+	if h.families.conversations && hasPermission(session.Permissions, "conversations.read") && requireIndividual(r) == nil {
 		families = append(families, "conversations")
 		if hasPermission(session.Permissions, permIdentityReveal) {
 			ready, e := identityReadFloorAvailable(r.Context(), tx)
@@ -132,7 +135,7 @@ func (h *historicalAuditHTTP) capabilities(w http.ResponseWriter, r *http.Reques
 	if h.families.health && hasPermission(session.Permissions, permPolicyManage) && requireIndividual(r) == nil {
 		families = append(families, "health")
 	}
-	if h.families.dlp && hasPermission(session.Permissions, permEventsRead) && requireIndividual(r) == nil {
+	if h.families.dlp && hasPermission(session.Permissions, "dlp.decisions.read") && requireIndividual(r) == nil {
 		families = append(families, "dlp")
 	}
 	if h.families.discovery && hasPermission(session.Permissions, permDiscoveryRead) && discoveryDetails(r, session) == nil {
@@ -194,6 +197,9 @@ func (h *historicalAuditHTTP) bounded(next apiHandler) apiHandler {
 	return func(w http.ResponseWriter, r *http.Request, tx pgx.Tx, session *Session) error {
 		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 		defer cancel()
+		if !hasPermission(session.Permissions, "history.query") {
+			return forbidden()
+		}
 		return historicalHTTPError(next(w, r.WithContext(ctx), tx, session))
 	}
 }

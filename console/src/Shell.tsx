@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { Session } from './api';
-import { Dialog, Icon, can, canAnalyze } from './ui';
+import { Dialog, Icon, can } from './ui';
 import type { IconName, Translate } from './ui';
 
 // `report` is the printable synthesis. It has no navigation entry on purpose: it is
@@ -92,14 +92,14 @@ function administrationItems(session: Session): NavItem[] {
   if (can(session, 'members.read')) administration.push({ page: 'members', icon: 'users', href: '#members' });
   // A restricted Community instance has no rights management: the server itself
   // refuses role writes with license_restricted, so the entry would only lead to a refusal.
-  if (can(session, 'roles.manage') && !session.license?.restricted) administration.push({ page: 'roles', icon: 'lock', href: '#roles' });
-  if (can(session, 'policy.manage')) { administration.push({ page: 'shadow', icon: 'eye', href: '#shadow' }); administration.push({ page: 'dlp', icon: 'scan', href: '#dlp' }); }
+  if ((can(session,'roles.read')||can(session, 'roles.manage')) && !session.license?.restricted) administration.push({ page: 'roles', icon: 'lock', href: '#roles' });
+  if (can(session,'governance.read') || can(session,'content.purge') || can(session, 'policy.read')) { administration.push({ page: 'shadow', icon: 'eye', href: '#shadow' }); } if(can(session,'dlp.read')){ administration.push({ page: 'dlp', icon: 'scan', href: '#dlp' }); }
   // The catalogue editor publishes for the whole instance, so only the root owner can
   // use it and only an operator ever needs it. It appears when the instance runs with
   // MILVAGO_DEBUG; the server closes the routes that write a catalogue on the same
   // flag, so this is decluttering, not the access control.
   if (can(session, 'policy.manage') && session.console_debug) administration.push({ page: 'detection', icon: 'activity', href: '#detection' });
-  if (can(session, 'settings.manage') || can(session, 'identity.erase')) administration.push({ page: 'privacy', icon: 'shield', href: '#privacy' });
+  if (can(session, 'privacy.read') || can(session, 'identity.rotate')) administration.push({ page: 'privacy', icon: 'shield', href: '#privacy' });
   if (session.edition === 'commercial') administration.push({ page: 'organizations', icon: 'building', href: '#organizations' });
   if (can(session, 'audit.read')) administration.push({ page: 'audit', icon: 'scroll', href: '#audit' });
   if (session.edition === 'commercial' && can(session, 'observability.manage')) administration.push({ page: 'observability', icon: 'activity', href: '#observability' });
@@ -134,7 +134,7 @@ export function Shell({ session, page, pageNames, theme, toggleTheme, logout, sw
     { label: t("fleet"), items: [{ page: 'devices', icon: 'device', href: '#devices' }, { page: 'groups', icon: 'users', href: '#groups' }] },
     { label: t("administration"), items: administration },
   ];
-  const analyst = canAnalyze(session);
+
   const edition = editionName(session.edition);
   // The logo never takes the accent: monochrome white on the dark rendering,
   // monochrome black on the light one (charte graphique v2.0, ch. 02).
@@ -162,7 +162,7 @@ export function Shell({ session, page, pageNames, theme, toggleTheme, logout, sw
         )}
         <nav className="nav" aria-label={t("mainNavigation")}>
           {groups.map(group => {
-            const items = group.items.filter(item => (!['events', 'map'].includes(item.page) || analyst) && (!['devices', 'groups'].includes(item.page) || (!session.privacy?.aggregate_only && can(session, 'devices.read'))) && (item.page !== 'overview' || can(session, 'overview.read')));
+            const items = group.items.filter(item => (item.page!=='map'||(!session.privacy?.aggregate_only&&can(session,'cartography.read'))) && (item.page!=='events'||(!session.privacy?.aggregate_only&&can(session,'conversations.read'))) && (!['devices', 'groups'].includes(item.page) || (!session.privacy?.aggregate_only && can(session, item.page==='groups'?'groups.read':'devices.read'))) && (item.page !== 'overview' || can(session, 'overview.read')));
             if (!items.length) return null;
             return (
               <div className="nav-group" key={group.label}>
@@ -182,7 +182,7 @@ export function Shell({ session, page, pageNames, theme, toggleTheme, logout, sw
             <span className="avatar" aria-hidden="true">{initials(session)}</span>
             <div className="user-meta">
               <span className="user-name">{session.user.display_name || session.user.email}</span>
-              <span className="user-role">{session.organization.role}</span>
+              <span className="user-role">{session.organization.role==='reporter'?t('access_reporter'):session.organization.role}</span>
             </div>
           </a>
           {/* The console language is an account setting, changed from the profile

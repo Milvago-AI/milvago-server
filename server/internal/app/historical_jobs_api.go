@@ -69,6 +69,35 @@ func validateHistoricalJobAPI(ctx context.Context, tx pgx.Tx) error {
 // Catalog-only checks also run under the serving principal before invoking a
 // definer entry. They need no raw access to the private job or budget tables.
 func validateHistoricalJobEntries(ctx context.Context, tx pgx.Tx, role string) error {
+	return validateHistoricalJobTemplate(ctx, tx, role, historicalJobsAPISQL)
+}
+
+// Only run under the schema owner's bootstrap transaction and advisory lock.
+func upgradeHistoricalJobAccess(ctx context.Context, tx pgx.Tx) error {
+	if validateHistoricalJobAPI(ctx, tx) == nil {
+		return nil
+	}
+	var role string
+	if err := tx.QueryRow(ctx, "SELECT api_role FROM public.historical_budget WHERE singleton FOR UPDATE").Scan(&role); err != nil {
+		return err
+	}
+	if err := historicalJobRuntimePrincipal(ctx, tx, role); err != nil {
+		return err
+	}
+	if err := validateHistoricalJobTemplate(ctx, tx, role, legacyAccessSQL(historicalJobsAPISQL)); err != nil {
+		return err
+	}
+	start := strings.Index(historicalJobsAPISQL, "CREATE FUNCTION public.historical_job_actor(")
+	end := strings.Index(historicalJobsAPISQL, "END $actor$;")
+	if start < 0 || end < start {
+		return errHistoricalArtifactEvidence
+	}
+	definition := historicalJobsAPISQL[start : end+len("END $actor$;")]
+	_, err := tx.Exec(ctx, strings.Replace(definition, "CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1))
+	return err
+}
+
+func validateHistoricalJobTemplate(ctx context.Context, tx pgx.Tx, role, template string) error {
 	if role == "" || len(role) > 63 {
 		return errHistoricalArtifactEvidence
 	}
@@ -82,7 +111,7 @@ func validateHistoricalJobEntries(ctx context.Context, tx pgx.Tx, role string) e
 	}
 	for _, entry := range historicalJobEntries {
 		marker := "$" + entry.tag + "$"
-		parts := strings.Split(historicalJobsAPISQL, marker)
+		parts := strings.Split(template, marker)
 		if len(parts) != 3 {
 			return errHistoricalArtifactEvidence
 		}

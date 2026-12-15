@@ -22,7 +22,7 @@ func guardParentControl(ctx context.Context, tx pgx.Tx, s *Session, user string)
 		return e
 	}
 	var manages bool
-	if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM organizations o, effective_access($1,o.parent_id) e WHERE o.id=$2 AND 'members.manage'=ANY(e.permissions))`, s.UserID, s.OrganizationID).Scan(&manages); e != nil {
+	if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM organizations o, effective_access($1,o.parent_id) e WHERE o.id=$2 AND 'members.assign_role'=ANY(e.permissions))`, s.UserID, s.OrganizationID).Scan(&manages); e != nil {
 		return e
 	}
 	if !manages {
@@ -125,6 +125,11 @@ func (a *App) changeMemberLanguage(w http.ResponseWriter, r *http.Request, tx pg
 	return nil
 }
 func checkMemberAuthority(r *http.Request, tx pgx.Tx, s *Session, id, previous, newRole string) error {
+	if previous == "owner" || newRole == "owner" {
+		if err := freshMembershipMFA(r, tx, s); err != nil {
+			return err
+		}
+	}
 	if s.Role != "owner" && (previous == "owner" || newRole == "owner") {
 		return forbidden()
 	}
@@ -228,7 +233,7 @@ func (a *App) mutateMemberVersion(w http.ResponseWriter, r *http.Request, tx pgx
 	if e := invalidateMemberSubtreeSessions(r.Context(), tx, s.OrganizationID, id); e != nil {
 		return e
 	}
-	if e := audit(r.Context(), tx, s.OrganizationID, s.UserID, action, id); e != nil {
+	if e := auditAccessChange(r.Context(), tx, s, action, id, previous, newRole); e != nil {
 		return e
 	}
 	if e := tx.Commit(r.Context()); e != nil {

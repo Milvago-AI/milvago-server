@@ -111,6 +111,14 @@ func shadowGlobalRegexWhere(patternArg, namesArg int) string {
 }
 
 func (a *App) requestShadowFilter(r *http.Request, tx pgx.Tx, s *Session) (shadowFilter, error) {
+	if !hasPermission(s.Permissions, "dlp.decisions.read") {
+		q := r.URL.Query()
+		for _, field := range []string{"dlp_rule", "dlp_mode", "dlp_consequence", "dlp_outcome"} {
+			if q.Has(field) {
+				return shadowFilter{}, forbidden()
+			}
+		}
+	}
 	if err := requireInteractivePeriod(r.URL.Query()); err != nil {
 		return shadowFilter{}, err
 	}

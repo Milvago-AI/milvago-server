@@ -91,15 +91,15 @@ BEGIN
  PERFORM set_config('milvago.organization_id',tenant::text,true);
  -- Worker authority uses current intrinsic rights, never a fabricated browser
  -- session or an MFA timestamp carried forward by the background process.
- needed:=CASE family_name WHEN 'events' THEN 'events.read' WHEN 'conversations' THEN 'events.read'
+ needed:=CASE family_name WHEN 'events' THEN 'events.read' WHEN 'conversations' THEN 'conversations.read'
  WHEN 'inventory' THEN 'policy.manage' WHEN 'health' THEN 'policy.manage' WHEN 'discovery' THEN 'discovery.read'
- WHEN 'dlp' THEN 'events.read' WHEN 'audit' THEN 'audit.read' ELSE NULL END;
+ WHEN 'dlp' THEN 'dlp.decisions.read' WHEN 'audit' THEN 'audit.read' ELSE NULL END;
  IF needed IS NULL OR (with_content AND family_name NOT IN('events','conversations','dlp')) OR (with_identity AND family_name='health') THEN
   RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='historical authority scope unavailable';
  END IF;
  SELECT ARRAY(SELECT DISTINCT value FROM unnest(a.permissions) value WHERE value IS NOT NULL ORDER BY value)
  INTO privileges FROM public.effective_access(actor,tenant) a;
- IF privileges IS NULL OR NOT coalesce(needed=ANY(privileges),false)
+ IF privileges IS NULL OR NOT coalesce('history.query'=ANY(privileges),false) OR NOT coalesce(needed=ANY(privileges),false)
  OR (with_content AND NOT coalesce('content.read'=ANY(privileges),false))
  OR (with_identity AND NOT coalesce('identity.reveal'=ANY(privileges),false)) THEN
   RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='historical authority permission unavailable';

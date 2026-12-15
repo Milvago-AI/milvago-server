@@ -377,6 +377,9 @@ func testAPIKeyConsoleSurface(t *testing.T, s *apiKeyTestState) {
 
 	id, secret := mint(t, "reader", 30, []string{"overview.read", "events.read", "devices.read"})
 	defer revoke(t, id)
+	limitedID, limited := mint(t, "overview without reports", 30, []string{"overview.read"})
+	defer revoke(t, limitedID)
+	want(t, key("GET", "/api/overview", nil, limited), 403)
 	for _, path := range []string{"/api/overview", "/api/events", "/api/devices", "/api/session"} {
 		want(t, key("GET", path, nil, secret), 200)
 	}
@@ -394,7 +397,7 @@ func testAPIKeyUniformRejection(t *testing.T, s *apiKeyTestState) {
 	mint := s.mint
 	revoke := s.revoke
 
-	id, secret := mint(t, "to be revoked", 30, []string{"overview.read"})
+	id, secret := mint(t, "to be revoked", 30, []string{"overview.read", "reports.aggregate"})
 	want(t, key("GET", "/api/overview", nil, secret), 200)
 	revoke(t, id)
 	revoked := key("GET", "/api/overview", nil, secret)
@@ -443,7 +446,7 @@ func testAPIKeyLivePermissions(t *testing.T, s *apiKeyTestState) {
 	// Held by the creator but not chosen for the key.
 	want(t, key("POST", "/api/enrollments", map[string]string{"label": "denied"}, secret), 403)
 
-	wide, wideSecret := mint(t, "wide", 30, []string{"events.read", "devices.manage"})
+	wide, wideSecret := mint(t, "wide", 30, []string{"events.read", "devices.enroll"})
 	defer revoke(t, wide)
 	want(t, key("POST", "/api/enrollments", map[string]string{"label": "allowed"}, wideSecret), 201)
 	// Demote the creator: the key must shrink at once, with no revocation.
@@ -471,7 +474,7 @@ func testAPIKeyOrphanCreator(t *testing.T, s *apiKeyTestState) {
 	guardMembership := s.guardMembership
 
 	guardMembership(t)
-	id, secret := mint(t, "orphan", 30, []string{"overview.read"})
+	id, secret := mint(t, "orphan", 30, []string{"overview.read", "reports.aggregate"})
 	defer revoke(t, id)
 	var role string
 	if e := admin.QueryRow(ctx, `DELETE FROM memberships WHERE organization_id=$1 AND user_id=$2 RETURNING role`, org, user).Scan(&role); e != nil {
@@ -493,7 +496,7 @@ func testAPIKeyInteractiveRoutes(t *testing.T, s *apiKeyTestState) {
 	mint := s.mint
 	revoke := s.revoke
 
-	id, secret := mint(t, "self service denied", 30, []string{"overview.read", "content.read", "members.manage"})
+	id, secret := mint(t, "self service denied", 30, []string{"overview.read", "content.read", "members.remove"})
 	defer revoke(t, id)
 	for _, c := range []struct {
 		method, path string
@@ -624,19 +627,22 @@ func testAPIKeyNonAmplification(t *testing.T, s *apiKeyTestState) {
 
 	// The lateral escalation the per-request intersection does not cover: a
 	// narrow key defining or assigning a broad role to a second account.
-	id, secret := mint(t, "role maker", 30, []string{"events.read", "roles.manage", "members.manage"})
+	want(t, owner("POST", "/api/profile/api-keys", map[string]any{"name": "role maker", "expires_in_days": 30, "permissions": []string{"roles.manage"}}), 400)
+	id, secret := mint(t, "member operator", 30, []string{"events.read", "members.remove", "members.assign_role", "members.read", "roles.read"})
 	defer revoke(t, id)
-	w := key("POST", "/api/roles", map[string]any{"name": "smuggled", "permissions": []string{"organizations.manage"}}, secret)
-	want(t, w, 403)
-	if code(w) != "permission_not_held" {
-		t.Fatalf("role creation refused as %q, wanted permission_not_held", code(w))
+	for _, scope := range []string{"events.read", "organizations.manage"} {
+		w := key("POST", "/api/roles", map[string]any{"name": "key role", "permissions": []string{scope}}, secret)
+		want(t, w, 403)
+		if code(w) != "session_required" {
+			t.Fatal(code(w))
+		}
 	}
-	// Within its own ceiling it still works, so the rule is a bound and not a ban.
-	want(t, key("POST", "/api/roles", map[string]any{"name": "within bounds", "permissions": []string{"events.read"}}, secret), 201)
-	want(t, owner("DELETE", "/api/roles/within%20bounds", nil), 200)
+	if _, e := admin.Exec(ctx, "UPDATE sessions SET mfa=true,mfa_verified_at=now() WHERE token_hash=$1", hash(s.cookie.Value)); e != nil {
+		t.Fatal(e)
+	}
 	// The owner keeps the authority they always had.
 	want(t, owner("POST", "/api/roles", map[string]any{"name": "owner made", "permissions": []string{"organizations.manage"}}), 201)
-	want(t, owner("DELETE", "/api/roles/owner%20made", nil), 200)
+	want(t, owner("DELETE", "/api/roles/owner%20made", map[string]int{"revision": 1}), 200)
 	// Taking a role away is bounded like handing one out: a key whose creator is an
 	// owner may not remove, or demote, a co-owner it could never have made owner.
 	var coOwner string
@@ -648,8 +654,8 @@ func testAPIKeyNonAmplification(t *testing.T, s *apiKeyTestState) {
 	}
 	for _, attempt := range []*httptest.ResponseRecorder{key("DELETE", "/api/members/"+coOwner, nil, secret), key("PUT", "/api/members/"+coOwner+"/role", map[string]string{"role": "viewer"}, secret)} {
 		want(t, attempt, 403)
-		if code(attempt) != "permission_not_held" {
-			t.Fatalf("co-owner change refused as %q, wanted permission_not_held", code(attempt))
+		if code(attempt) != "fresh_mfa_required" {
+			t.Fatalf("co-owner change refused as %q, wanted fresh_mfa_required", code(attempt))
 		}
 	}
 	want(t, owner("DELETE", "/api/members/"+coOwner, nil), 200)
@@ -664,7 +670,7 @@ func testAPIKeyInstanceSettings(t *testing.T, s *apiKeyTestState) {
 	mint := s.mint
 	revoke := s.revoke
 
-	id, secret := mint(t, "settings", 30, []string{"settings.manage"})
+	id, secret := mint(t, "settings", 30, []string{"settings.manage", "retention.read", "retention.manage"})
 	defer revoke(t, id)
 	w := key("GET", "/api/settings", nil, secret)
 	want(t, w, 200)
@@ -704,7 +710,7 @@ func testAPIKeyAuditTrail(t *testing.T, s *apiKeyTestState) {
 	mint := s.mint
 	revoke := s.revoke
 
-	id, secret := mint(t, "auditor", 30, []string{"devices.manage"})
+	id, secret := mint(t, "auditor", 30, []string{"devices.enroll"})
 	defer revoke(t, id)
 	want(t, key("POST", "/api/enrollments", map[string]string{"label": "audited"}, secret), 201)
 	var attributed int
@@ -735,7 +741,7 @@ func testAPIKeyUsageTimestamp(t *testing.T, s *apiKeyTestState) {
 	mint := s.mint
 	revoke := s.revoke
 
-	id, secret := mint(t, "used", 30, []string{"overview.read"})
+	id, secret := mint(t, "used", 30, []string{"overview.read", "reports.aggregate"})
 	defer revoke(t, id)
 	var used *string
 	if e := admin.QueryRow(ctx, `SELECT last_used_at::text FROM api_keys WHERE id=$1`, id).Scan(&used); e != nil || used != nil {
@@ -824,10 +830,13 @@ func testAPIKeyHumanGrantCeiling(t *testing.T, s *apiKeyTestState) {
 	guardMembership := s.guardMembership
 
 	guardMembership(t)
+	if _, e := admin.Exec(ctx, "UPDATE sessions SET mfa=true,mfa_verified_at=now() WHERE token_hash=$1", hash(s.cookie.Value)); e != nil {
+		t.Fatal(e)
+	}
 	want(t, owner("POST", "/api/roles", map[string]any{"name": "high authority", "permissions": []string{"organizations.manage"}}), 201)
 	// Managing roles stays with the built-in owner role: a custom role cannot carry it.
 	want(t, owner("POST", "/api/roles", map[string]any{"name": "role manager", "permissions": []string{"roles.manage"}}), 400)
-	want(t, owner("POST", "/api/roles", map[string]any{"name": "role operator", "permissions": []string{"members.manage", "overview.read", "events.read", "devices.read", "reports.aggregate", "discovery.read"}}), 201)
+	want(t, owner("POST", "/api/roles", map[string]any{"name": "role operator", "permissions": append([]string{"members.invite", "members.assign_role", "members.read", "roles.read"}, builtinRolePermissions["viewer"]...)}), 201)
 	var second string
 	if e := admin.QueryRow(ctx, "INSERT INTO users(subject,email,display_name) VALUES($1,$2,$3) RETURNING id", "synthetic-rbac", "synthetic-rbac@example.test", "Synthetic RBAC member").Scan(&second); e != nil {
 		t.Fatal(e)
@@ -850,8 +859,8 @@ func testAPIKeyHumanGrantCeiling(t *testing.T, s *apiKeyTestState) {
 	if tag, e := admin.Exec(ctx, "UPDATE memberships SET role='owner' WHERE organization_id=$1 AND user_id=$2", org, user); e != nil || tag.RowsAffected() != 1 {
 		t.Fatal(e)
 	}
-	want(t, owner("DELETE", "/api/roles/role%20operator", nil), 200)
-	want(t, owner("DELETE", "/api/roles/high%20authority", nil), 200)
+	want(t, owner("DELETE", "/api/roles/role%20operator", map[string]int{"revision": 1}), 200)
+	want(t, owner("DELETE", "/api/roles/high%20authority", map[string]int{"revision": 1}), 200)
 }
 
 func testAPIKeyContentReadCeiling(t *testing.T, s *apiKeyTestState) {
@@ -953,9 +962,9 @@ func testAPIKeyRateBudget(t *testing.T, s *apiKeyTestState) {
 	mint := s.mint
 	revoke := s.revoke
 
-	first, firstSecret := mint(t, "noisy", 30, []string{"overview.read"})
+	first, firstSecret := mint(t, "noisy", 30, []string{"overview.read", "reports.aggregate"})
 	defer revoke(t, first)
-	second, secondSecret := mint(t, "quiet", 30, []string{"overview.read"})
+	second, secondSecret := mint(t, "quiet", 30, []string{"overview.read", "reports.aggregate"})
 	defer revoke(t, second)
 	// The budget is spent by seeding the limiter rather than by issuing 600
 	// real requests. Driving it over HTTP took several seconds and straddled
@@ -1210,7 +1219,7 @@ func testAPIKeyIdentityWithdrawal(t *testing.T, s *apiKeyTestState) {
 
 	// No deferred revoke on either key below: the sweep revoking them is the
 	// expected outcome, and a DELETE on an already revoked key answers 404.
-	id, secret := mint(t, "offboarding", 30, []string{"overview.read"})
+	id, secret := mint(t, "offboarding", 30, []string{"overview.read", "reports.aggregate"})
 	want(t, key("GET", "/api/overview", nil, secret), 200)
 
 	// 1. Identity administration not configured. The sweep must do nothing:
@@ -1250,7 +1259,7 @@ func testAPIKeyIdentityWithdrawal(t *testing.T, s *apiKeyTestState) {
 	want(t, key("GET", "/api/overview", nil, secret), 401)
 
 	// 5. Deleted outright.
-	_, secondSecret := mint(t, "offboarding deleted", 30, []string{"overview.read"})
+	_, secondSecret := mint(t, "offboarding deleted", 30, []string{"overview.read", "reports.aggregate"})
 	want(t, key("GET", "/api/overview", nil, secondSecret), 200)
 	removed := p.removeUser(subject)
 	a.revokeWithdrawnIdentities(ctx)

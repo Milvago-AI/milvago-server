@@ -778,6 +778,10 @@ func (s *shadowScenarioFixture) enableShadowContent(t *testing.T) {
 	call, getConfig, cfg := s.call, func() ShadowSettings { return s.getConfig(t) }, s.cfg
 	*cfg = getConfig()
 	cfg.Config.Collection.StoreContent = true
+	// Earlier interactive tests may have refreshed this shared session.
+	if _, e := admin.Exec(ctx, "UPDATE sessions SET mfa=false,mfa_verified_at=NULL WHERE token_hash=$1", hash(cookie.Value)); e != nil {
+		t.Fatal(e)
+	}
 	w := call("PUT", "/api/shadow/settings", map[string]any{"revision": cfg.Revision, "config": cfg.Config, "inherit_sections": []string{}}, "")
 	requireHTTP(t, w, 403)
 	// A second factor from a sign-in an hour ago is not enough to switch retention on.

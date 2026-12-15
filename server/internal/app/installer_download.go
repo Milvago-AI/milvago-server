@@ -56,6 +56,9 @@ const (
 )
 
 func (a *App) downloadInstaller(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	if !hasPermission(s.Permissions, "deployment_keys.read") {
+		return forbidden()
+	}
 	provision, err := a.installerProvision(r.Context(), tx, s.OrganizationID, r.PathValue("platform"))
 	if err != nil {
 		return err
@@ -174,6 +177,9 @@ func (a *App) downloadInstaller(w http.ResponseWriter, r *http.Request, tx pgx.T
 // downloadWindowsProvision reveals the organization's deployment token only after
 // a fresh second factor. The MSI itself stays identical across organizations.
 func (a *App) downloadWindowsProvision(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	if !hasPermission(s.Permissions, "deployment_keys.read") {
+		return forbidden()
+	}
 	if err := requireIndividual(r); err != nil {
 		return err
 	}

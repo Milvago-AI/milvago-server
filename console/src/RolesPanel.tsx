@@ -1,3 +1,4 @@
+import { ObjectDrawer, ObjectDrawerClose } from "./ObjectDrawer";
 import { useContext, useState } from "react";
 import type { SubmitEvent } from "react";
 import { ApiError } from "./api";
@@ -18,9 +19,72 @@ import {
 } from "./ui";
 import type { Translate } from "./ui";
 
-type RolesResponse = { items: Role[]; catalog: string[] };
+type AccessInfo = {id:string; category:string; api_key:boolean; requires?:string[]; fresh_mfa:boolean};
+type RolesResponse = { templates?:Record<string,string[]>;metadata?:AccessInfo[]; items: Role[]; catalog: string[] };
 
 const permissionLabels: Record<string, TranslationKey> = {
+  "discovery.read": "access_discovery_read",
+  "discovery.manage": "access_discovery_manage",
+  "discovery.catalog.manage": "access_discovery_catalog_manage",
+  "discovery.run": "access_discovery_run",
+  "conversations.read": "access_conversations_read",
+  "cartography.read": "access_cartography_read",
+  "exports.create": "access_exports_create",
+  "reports.export": "access_reports_export",
+  "history.query": "access_history_query",
+  "filters.share": "access_filters_share",
+  "devices.enroll": "access_devices_enroll",
+  "devices.approve": "access_devices_approve",
+  "devices.revoke": "access_devices_revoke",
+  "devices.delete": "access_devices_delete",
+  "devices.assign_group": "access_devices_assign_group",
+  "groups.read": "access_groups_read",
+  "groups.manage": "access_groups_manage",
+  "policy.read": "access_policy_read",
+  "dlp.read": "access_dlp_read",
+  "dlp.manage": "access_dlp_manage",
+  "dlp.publish": "access_dlp_publish",
+  "dlp.decisions.read": "access_dlp_decisions_read",
+  "governance.read": "access_governance_read",
+  "governance.manage": "access_governance_manage",
+  "members.invite": "access_members_invite",
+  "members.remove": "access_members_remove",
+  "members.assign_role": "access_members_assign_role",
+  "members.update_language": "access_members_update_language",
+  "roles.read": "access_roles_read",
+  "ldap.manage": "access_ldap_manage",
+  "sso.manage": "access_sso_manage",
+  "privacy.read": "access_privacy_read",
+  "privacy.manage": "access_privacy_manage",
+  "retention.read": "access_retention_read",
+  "retention.manage": "access_retention_manage",
+  "identity.rotate": "access_identity_rotate",
+  "installers.download": "access_installers_download",
+  "deployment_keys.read": "access_deployment_keys_read",
+  "deployment_keys.rotate": "access_deployment_keys_rotate",
+  "deployment_keys.revoke": "access_deployment_keys_revoke",
+  "apikeys.create": "access_apikeys_create",
+  "apikeys.audit": "access_apikeys_audit",
+  "apikeys.revoke": "access_apikeys_revoke",
+  "analyst": "access_analyst",
+  "dlp": "access_dlp",
+  "dpo": "access_dpo",
+  "auditor": "access_auditor",
+  "technician": "access_technician",
+  "governance": "access_governance",
+  "deployment": "access_deployment",
+  "management": "access_management",
+  "reporter": "access_reporter",
+  "template": "access_template",
+  "compare": "access_compare",
+  "copy": "access_copy",
+  "effective": "access_effective",
+  "requires": "access_requires",
+  "inherited": "access_inherited",
+  "publish": "access_publish",
+  "saved": "access_saved",
+  "private": "access_private",
+  "rebase": "access_rebase",
   "overview.read": "permOverviewRead",
   "events.read": "permEventsRead",
   "devices.read": "permDevicesRead",
@@ -82,14 +146,15 @@ function RolesEditor({
   const { session } = useContext(Context);
   const manage = can(session, "roles.manage");
   const ownRole = session.organization.role;
-  const [editing, setEditing] = useState<{ role?: Role } | null>(null);
+  const [search,setSearch]=useState("");const [compare,setCompare]=useState(""); const reference=data.items.find(r=>r.name===compare);
+  const [editing, setEditing] = useState<{ role?: Role;copy?:Role } | null>(null);
   const [inUse, setInUse] = useState<Role | null>(null);
   const mutation = useMutation();
 
   async function remove(role: Role) {
     setSaved("");
     try {
-      await mutation.run(`/api/roles/${encodeURIComponent(role.name)}`, "DELETE");
+      await mutation.run(`/api/roles/${encodeURIComponent(role.name)}`, "DELETE",{revision:role.revision});
       setSaved(t("roleDeleted"));
       reload();
     } catch (error) {
@@ -106,7 +171,7 @@ function RolesEditor({
   return (
     <div className="panel">
       <div className="section-heading">
-        <h2>{t("rolesAndPermissions")}</h2>
+        <h2>{t("rolesAndPermissions")}</h2><label>{t("search")}<input type="search" value={search} onChange={e=>setSearch(e.target.value)}/></label><label>{t("access_compare")}<select value={compare} onChange={e=>setCompare(e.target.value)}><option value="">—</option>{data.items.map(r=><option key={r.name} value={r.name}>{r.name}</option>)}</select></label>
         {manage && (
           <button className="button primary" onClick={() => { setSaved(""); mutation.clear(); setEditing({}); }}>
             <Icon name="plus" />
@@ -124,19 +189,19 @@ function RolesEditor({
           </tr>
         </thead>
         <tbody>
-          {data.items.map((role) => (
+          {data.items.filter(r=>[r.name,...r.permissions.map(p=>permLabel(t,p))].join(" ").toLowerCase().includes(search.trim().toLowerCase())).map((role) => (
             <tr key={role.name}>
               <td>
-                <span className="role-badge">{role.name}</span>
+                <span className="role-badge">{role.name==="reporter"?t("access_reporter"):role.name}</span> {role.count!==undefined&&<small> · {t("members")} ({role.count})</small>}{manage&&<button className="button secondary small" onClick={()=>setEditing({copy:role})}>{t("access_copy")}</button>}
                 {role.builtin && <span className="badge"> {t("builtIn")}</span>}
               </td>
               {/* A list of translated labels: it should wrap between them, never
                   inside one. Spanish and Portuguese labels are long enough to be
                   shredded mid-word at 390px where the French ones fit. */}
               <td className="keep-words">
-                {data.catalog.every((p) => role.permissions.includes(p))
+                {role.builtin && role.name==="owner"
                   ? t("all")
-                  : role.permissions.map((p) => permLabel(t, p)).join(", ")}
+                  : role.permissions.map((p) => permLabel(t, p)).join(", ")}{reference&&<div>{role.permissions.filter(p=>!reference.permissions.includes(p)).map(p=><div key={p}>+ {permLabel(t,p)}</div>)}{reference.permissions.filter(p=>!role.permissions.includes(p)).map(p=><div key={p}>− {permLabel(t,p)}</div>)}</div>}
               </td>
               <td>
                 <RoleActionsCell
@@ -154,7 +219,7 @@ function RolesEditor({
       {editing && (
         <RoleDialog
           catalog={data.catalog}
-          existing={editing.role}
+          existing={editing.role} copy={editing.copy} templates={data.templates} metadata={data.metadata}
           taken={data.items.map((r) => r.name)}
           close={() => setEditing(null)}
           done={(message) => { setSaved(message); setEditing(null); reload(); }}
@@ -262,7 +327,7 @@ function RoleInUseDialog({
 
   async function retryDelete() {
     try {
-      await mutation.run(`/api/roles/${encodeURIComponent(role.name)}`, "DELETE");
+      await mutation.run(`/api/roles/${encodeURIComponent(role.name)}`, "DELETE",{revision:role.revision});
       deleted();
     } catch {
       /* Displayed via mutation.error below. */
@@ -385,7 +450,7 @@ function RoleInUseDialog({
   );
 }
 
-function RoleDialog({
+function RoleDialog({ copy,templates,metadata,
   catalog,
   existing,
   taken,
@@ -393,7 +458,7 @@ function RoleDialog({
   done,
 }: Readonly<{
   catalog: string[];
-  existing?: Role;
+  existing?: Role; copy?:Role; templates?:RolesResponse["templates"];metadata?:AccessInfo[];
   taken: string[];
   close: () => void;
   done: (message: string) => void;
@@ -404,9 +469,9 @@ function RoleDialog({
   // A role saved before roles.manage left the catalog may still carry it: keep
   // only what the server accepts, or saving the role would be refused.
   const [permissions, setPermissions] = useState<string[]>(
-    () => existing?.permissions.filter((p) => catalog.includes(p)) ?? [],
+    () => (existing??copy)?.permissions.filter((p) => catalog.includes(p)) ?? [],
   );
-  const isNew = !existing;
+  const isNew = !existing; const [search,setSearch]=useState(""); const needed=Array.from(new Set(metadata?.filter(item=>permissions.includes(item.id)).flatMap(item=>item.requires??[])??[])).filter(p=>!permissions.includes(p)); const visible=catalog.filter(p=>(p+" "+permLabel(t,p)).toLowerCase().includes(search.trim().toLowerCase()));
 
   function toggle(permission: string, on: boolean) {
     setPermissions((current) =>
@@ -420,7 +485,7 @@ function RoleDialog({
       if (isNew) {
         await mutation.run("/api/roles", "POST", { name: name.trim(), permissions });
       } else {
-        await mutation.run(`/api/roles/${encodeURIComponent(existing!.name)}`, "PUT", { permissions });
+        await mutation.run(`/api/roles/${encodeURIComponent(existing!.name)}`, "PUT", { permissions,revision:existing!.revision });
       }
       done(t("roleSaved"));
     } catch {
@@ -430,7 +495,7 @@ function RoleDialog({
 
   const duplicate = isNew && taken.includes(name.trim());
   return (
-    <Dialog title={isNew ? t("newRole") : t("editRole")} close={close}>
+    <ObjectDrawer dirty={name!==(existing?.name??"")||JSON.stringify(permissions)!==JSON.stringify(existing?.permissions??[])} title={isNew ? t("newRole") : t("editRole")} close={close}>
       <form onSubmit={save}>
         {isNew ? (
           <label>
@@ -445,27 +510,35 @@ function RoleDialog({
         {duplicate && <Notice tone="warning">{t("thisNameIsAlreadyUsed")}</Notice>}
         <fieldset disabled={mutation.pending}>
           <legend>{t("permissions2")}</legend>
-          {catalog.map((permission) => (
+          {isNew&&templates&&<label>{t("access_template")}<select defaultValue="" onChange={e=>setPermissions(templates[e.target.value]??[])}><option value="">—</option>{Object.keys(templates).map(k=><option value={k} key={k}>{permLabel(t,k)}</option>)}</select></label>}<label>{t("search")}<input type="search" value={search} onChange={e=>setSearch(e.target.value)}/></label>{needed.length>0&&<Notice tone="warning">{t("access_requires")} {needed.map(p=>permLabel(t,p)).join(", ")} <button className="button secondary" type="button" onClick={()=>setPermissions([...permissions,...needed])}>+ {t("permissions2")}</button></Notice>}{Array.from(new Set(visible.map(p=>p.split(".")[0]))).map(group=><fieldset key={group}><legend>{group} · {permissions.filter(p=>p.startsWith(group+".")).length}/{catalog.filter(p=>p.startsWith(group+".")).length}</legend>{visible.filter(p=>p.startsWith(group+".")).map((permission) => (
             <label className="checkbox-label" key={permission}>
               <input
                 type="checkbox"
                 checked={permissions.includes(permission)}
                 onChange={(e) => toggle(permission, e.target.checked)}
               />
-              <span>{permLabel(t, permission)}</span>
+              <span>{permLabel(t, permission)} {metadata?.find(p=>p.id===permission)?.fresh_mfa&&<strong> · MFA</strong>} {metadata?.find(p=>p.id===permission)?.api_key===false&&<small> · {t("access_private")}</small>}</span>
             </label>
-          ))}
+          ))}</fieldset>)}
         </fieldset>
         <ErrorNotice error={mutation.error} />
         <div className="dialog-actions">
-          <button type="button" className="button secondary" onClick={close}>
-            {t("cancel")}
-          </button>
-          <button type="submit" className="button primary" disabled={mutation.pending || (isNew && (!name.trim() || duplicate))}>
+          <ObjectDrawerClose/><button type="submit" className="button primary" disabled={mutation.pending || needed.length>0 || (isNew && (!name.trim() || duplicate))}>
             {mutation.pending ? t("saving") : t("save")}
           </button>
         </div>
       </form>
-    </Dialog>
+    </ObjectDrawer>
   );
+}
+
+export function EffectiveAccess({user}:{user?:string}) {
+ const t=useText(); const [open,setOpen]=useState(false);
+ return <><button className="button secondary small" onClick={()=>setOpen(true)} type="button">{t("access_effective")}</button>{open&&<ObjectDrawer dirty={false} title={t("access_effective")} close={()=>setOpen(false)}><AccessView user={user}/><ObjectDrawerClose/></ObjectDrawer>}</>
+}
+function AccessView({user}:{user?:string}){
+ const t=useText(); const {session}=useContext(Context)
+ const data=useResource<{permissions:string[];source:string;role:string;inherited:boolean;aggregate_only:boolean}>(user?"/api/members/"+encodeURIComponent(user)+"/permissions":"/api/profile/permissions");
+ const catalog=useResource<AccessInfo[]>("/api/permissions/catalog");
+ return <ResourceView resource={data}>{d=><><h3>{d.role}</h3>{d.inherited&&<p>{t("access_inherited")} {session.organizations.find(o=>o.id===d.source)?.name??d.source}</p>}{d.aggregate_only&&<Notice>{t("reports")}</Notice>}<ul>{d.permissions.map(p=><li key={p}>{permLabel(t,p)} {catalog.data?.find(it=>it.id===p)?.fresh_mfa&&" · MFA"}</li>)}</ul></>}</ResourceView>
 }

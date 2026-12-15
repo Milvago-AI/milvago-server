@@ -124,6 +124,9 @@ func (a *App) buildAggregateReportsLimit(ctx context.Context, tx pgx.Tx, org str
 	return built, nil
 }
 func (a *App) aggregateReports(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	if !hasPermission(s.Permissions, permReportsAggregate) {
+		return forbidden()
+	}
 	// No ad hoc intersections, rolling periods, or individual filters.
 	for k := range r.URL.Query() {
 		if k != "week" {

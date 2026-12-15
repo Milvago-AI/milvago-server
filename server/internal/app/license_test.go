@@ -639,6 +639,13 @@ func (f *licenseIntegrationFixture) testLicenseFreeGrant(t *testing.T) {
 	if code := enroll(t); code != 201 {
 		t.Fatalf("enrollment with a licence answered %d", code)
 	}
+	for _, c := range cookies {
+		if c.Name == cookieName("session") {
+			if _, err := f.admin.Exec(context.Background(), "UPDATE sessions SET mfa=true,mfa_verified_at=now() WHERE token_hash=$1", hash(c.Value)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	w := call("POST", "/api/roles", map[string]any{"name": "Reviewer", "permissions": []string{permEventsRead}}, cookies, csrf)
 	if w.Code == 403 {
 		t.Fatal("roles still restricted:", w.Body.String())

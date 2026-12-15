@@ -24,8 +24,9 @@ export function DlpPage() {
   const device = query.get('device') || ''; const group = query.get('group') || '';
   const path = !device && !group ? '/api/dlp/settings' : `/api/${group ? 'groups' : 'devices'}/${encodeURIComponent(group || device)}/dlp`;
   const resource = useResource<DlpSettings>(path);
-  if (!can(session, 'policy.manage')) return <Notice>{t('accessRestricted')}</Notice>;
-  return <><PageBar title={t('dlpTitle')} info={t('dlpIntro')} /><section className="dlp-page"><ResourceView resource={resource}>{settings => <PolicyWorkspace key={`${path}:${settings.revision}`} initial={settings} path={path} engineScope={group ? `group:${group}` : device ? `device:${device}` : ''} />}</ResourceView></section></>;
+  const draftPath=path.replace(/\/settings$/, '')+'/draft'; const draft=useResource<{version:string;draft?:DlpSettings}>(session.access_version?draftPath:'');
+  if (!can(session, 'dlp.read')) return <Notice>{t('accessRestricted')}</Notice>;
+  return <><PageBar title={t('dlpTitle')} info={t('dlpIntro')} /><section className="dlp-page"><ResourceView resource={resource}>{settings => <PolicyWorkspace key={`${path}:${settings.revision}:${draft.data?.version}`} active={settings} version={draft.data?.version} draftPath={draftPath} initial={draft.data?.draft?{...settings,...draft.data.draft}:settings} path={path} engineScope={group ? `group:${group}` : device ? `device:${device}` : ''} />}</ResourceView></section></>;
 }
 
 function usesDetector(value:import('./types').DlpExpr,id:string):boolean {
@@ -35,8 +36,8 @@ function usesDetector(value:import('./types').DlpExpr,id:string):boolean {
  return false;
 }
 
-function PolicyWorkspace({ initial, path, engineScope }: Readonly<{ initial: DlpSettings; path: string; engineScope: string }>) {
-  const t = useText(); const { session } = useContext(Context); const frozen = readOnly(session);
+function PolicyWorkspace({ active, initial, path, engineScope,version,draftPath }: Readonly<{ active:DlpSettings; version?:string;draftPath:string; initial: DlpSettings; path: string; engineScope: string }>) {
+  const t = useText(); const { session } = useContext(Context); const [draftVersion,setDraftVersion]=useState(version); const frozen = readOnly(session)||!can(session,"dlp.manage")||!!session.access_version&&version===undefined;
   const [defaultIDs,setDefaultIDs]=useState(initial.default_rule_ids||[]);
   const [selected,setSelected]=useState<string[]>([]);
   const [confirmDeletion,setConfirmDeletion]=useState(false);
@@ -63,10 +64,10 @@ function PolicyWorkspace({ initial, path, engineScope }: Readonly<{ initial: Dlp
     setOriginal(JSON.stringify(draft)); setDetectorDraft(draft); setValidation('');
   }
   function closeDrawer() { setRuleDraft(null); setDetectorDraft(null); setValidation(''); setDiagnostics({}); setSources({}); }
-  async function save(next = policy, close = false) {
+  async function save(next = policy, close = false,baseRevision=revision) {
     try {
       setValidation(''); await engine.call({ op: 'validate', policy: next });
-      const response = await mutation.run<DlpSettings>(path, 'PUT', { revision, policy: next, inherited });
+      const body={ revision:baseRevision, policy: next, inherited };const updated=session.access_version?await mutation.run<{version:string;draft:DlpSettings}>(draftPath,"PUT",{version:draftVersion,draft:body}):undefined; if(updated)setDraftVersion(updated.version); const response=session.access_version?(updated?{...initial,...updated.draft}:undefined):await mutation.run<DlpSettings>(path,"PUT",body);
       if (response) { setDefaultIDs(response.default_rule_ids||[]); setPolicy(response.policy); setInherited(response.inherited); setBaseline({ policy: response.policy, inherited: response.inherited }); setRevision(response.revision); setSaved(true); if (close) closeDrawer(); return true; }
     } catch (error) { if (error instanceof Error) setValidation(error.message); }
   }
@@ -108,6 +109,14 @@ function PolicyWorkspace({ initial, path, engineScope }: Readonly<{ initial: Dlp
   const selectedRules=policy.rules.filter(rule=>selected.includes(rule.id)&&!defaultIDs.includes(rule.id));
   const objectExists = ruleDraft ? policy.rules.some(r => r.id === ruleDraft.id) : detectorDraft ? policy.detectors.some(d => d.id === detectorDraft.id) : false;
   return <div className="dlp-workspace">
+    {draftVersion&&active.revision!==revision&&<Notice tone="warning">
+      <details><summary>{t("access_rebase")} · {revision} → {active.revision}</summary>
+        <pre>{JSON.stringify(active.policy,null,2)}</pre>
+        <h3>{t("draft")}</h3><pre>{JSON.stringify(policy,null,2)}</pre>
+        {!frozen&&<button className="button secondary" type="button" disabled={mutation.pending} onClick={()=>void save(policy,false,active.revision)}>{t("save")}</button>}
+      </details>
+    </Notice>}
+    {draftVersion&&<Notice>{t("draft")} {can(session,"dlp.publish")&&!readOnly(session)&&<button type="button" className="button primary" disabled={active.revision!==revision||dirty||mutation.pending} onClick={()=>void mutation.run(draftPath+"/publish","POST",{version:draftVersion}).then(()=>window.location.reload()).catch(()=>undefined)}>{t("access_publish")}</button>}</Notice>}
     <header className="dlp-hero"><div className="dlp-hero-symbol"><Icon name="scan" size={30} /></div><div><span className="dlp-eyebrow">{t('dlpPolicyStudio')}</span><h2>{t('dlpTitle')}</h2><p>{t('dlpWorkspaceIntro')}</p></div><Badge>{dirty ? t('dlpDraft') : t('dlpSaved')}</Badge></header>
     <nav className="dlp-tabs" aria-label={t('dlpSections')}>{(['rules', 'detectors', 'dictionaries', 'lab', 'deployment'] as const).map(name => <button type="button" key={name} aria-current={tab === name ? 'page' : undefined} onClick={() => selectTab(name)}><Icon name={({ rules: 'filter', detectors: 'search', dictionaries: 'book', lab: 'map', deployment: 'activity' } as const)[name]} />{t(({ rules: 'dlpRules', detectors: 'dlpDetectors', dictionaries: 'dlpDictionaries', lab: 'dlpLaboratory', deployment: 'dlpDeployment' } as const)[name])}</button>)}</nav>
     {tab !== 'deployment' && <fieldset className="dlp-policy-controls" disabled={frozen || mutation.pending}><label className="dlp-checkbox"><input type="checkbox" checked={policy.inspection} disabled={inherited} onChange={event => update({ ...policy, inspection: event.target.checked })} />{t('dlpInspection')}</label>{initial.capabilities.native && <label className="dlp-checkbox"><input type="checkbox" checked={policy.native_inspection} disabled={inherited} onChange={event => update({ ...policy, native_inspection: event.target.checked })} />{t('dlpNativeInspection')}</label>}<label className="dlp-checkbox"><input type="checkbox" checked={policy.journal} disabled={inherited} onChange={event => update({ ...policy, journal: event.target.checked })} />{t('dlpJournal')}</label>{(engineScope || initial.inherited_from) && <label className="dlp-checkbox"><input type="checkbox" checked={inherited} onChange={event => { setInherited(event.target.checked); setSaved(false); }} />{t('dlpInherit')}</label>}<small>{t('dlpNoRetention')}</small></fieldset>}
@@ -124,7 +133,7 @@ function PolicyWorkspace({ initial, path, engineScope }: Readonly<{ initial: Dlp
     </section>}
     {tab === 'lab' && <Laboratory policy={policy} engine={engine} native={initial.capabilities.native} scopeOptions={initial.scope_options} />}
     {tab === 'deployment' && <Deployment scope={engineScope} />}
-    {!drawerDraft && <><ErrorNotice error={mutation.error} />{validation && <Notice tone="danger">{validation}</Notice>}{saved && <Notice tone="success">{t('dlpSaveSuccess')}</Notice>}</>}
+    {!drawerDraft && <><ErrorNotice error={mutation.error} />{validation && <Notice tone="danger">{validation}</Notice>}{saved && <Notice tone="success">{t(session.access_version?'access_saved':'dlpSaveSuccess')}</Notice>}</>}
     {!frozen && JSON.stringify({ policy, inherited }) !== JSON.stringify(baseline) && <footer className="dlp-savebar is-dirty"><button className="button secondary" type="button" onClick={() => { setPolicy(baseline.policy); setInherited(baseline.inherited); }}>{t('dlpDiscard')}</button><button className="button primary" disabled={mutation.pending} type="button" onClick={() => void save()}>{t('dlpSave')}</button></footer>}
     {drawerDraft && <ObjectDrawer title={ruleDraft ? t(objectExists ? 'dlpEditRule' : 'dlpNewRule') : t(detectorDraft?.definition.kind === 'dictionary' ? objectExists ? 'dlpEditDictionary' : 'dlpNewDictionary' : objectExists ? 'dlpEditDetector' : 'dlpNewDetector')} dirty={drawerDirty} close={closeDrawer}>
       <div className="dlp-drawer-body">{ruleDraft&&defaultIDs.includes(ruleDraft.id)&&<Notice>{t('dlpDefaultRuleProtected')}</Notice>}{ruleDraft ? <RuleEditor rule={ruleDraft} change={setRuleDraft} policy={policy} scopeOptions={initial.scope_options} policyScope={engineScope} frozen={editingDisabled || mutation.pending} engine={engine} source={sources[ruleDraft.id]} sourceChanged={source => setSources(previous => ({ ...previous, [ruleDraft.id]: source }))} diagnostic={diagnostics[ruleDraft.id] || ''} diagnosticChanged={error => setDiagnostics(previous => ({ ...previous, [ruleDraft.id]: error }))} /> : detectorDraft && <DetectorEditor detector={detectorDraft} change={setDetectorDraft} policy={policy} frozen={editingDisabled || mutation.pending} builtins={initial.capabilities.builtins} />}
