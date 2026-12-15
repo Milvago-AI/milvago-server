@@ -22,11 +22,15 @@ export function releaseImage(branch, version, revision) {
 }
 
 export function releaseBackupImage(branch, version, revision) {
-  return releaseImage(branch, version, revision).replace('/milvago-server', '/milvago-server-backup');
+  const image = releaseImage(branch, version, revision);
+  if (branch === 'dev') return image.replace(':sha-', ':backup-sha-');
+  return image.replace('/milvago-server', '/milvago-server-backup');
 }
 
 export function releaseIdentityImage(branch, version, revision) {
-  return releaseImage(branch, version, revision).replace('/milvago-server', '/milvago-server-identity');
+  const image = releaseImage(branch, version, revision);
+  if (branch === 'dev') return image.replace(':sha-', ':identity-sha-');
+  return image.replace('/milvago-server', '/milvago-server-identity');
 }
 
 export function identityReleaseMetadata(version, revision, imageDigest) {
@@ -153,14 +157,16 @@ async function metadata() {
   const image = releaseImage(branch,version,process.env.GITHUB_SHA);
   const pkg = branch === 'main' ? 'milvago-server' : 'milvago-server-dev';
   const backupImage = releaseBackupImage(branch,version,process.env.GITHUB_SHA);
-  const backupPackage = branch === 'main' ? 'milvago-server-backup' : 'milvago-server-backup-dev';
+  const backupPackage = branch === 'main' ? 'milvago-server-backup' : pkg;
   const identityImage = releaseIdentityImage(branch,version,process.env.GITHUB_SHA);
-  const identityPackage = branch === 'main' ? 'milvago-server-identity' : 'milvago-server-identity-dev';
+  const identityPackage = branch === 'main' ? 'milvago-server-identity' : pkg;
   const values = {version,image,package:pkg,production:String(branch==='main'),backup_image:backupImage,backup_package:backupPackage,
     identity_image:identityImage,identity_package:identityPackage};
+  const existingDigests = new Set();
   for (const item of [{image,package:pkg,key:'existing'},{image:backupImage,package:backupPackage,key:'backup_existing'},
     {image:identityImage,package:identityPackage,key:'identity_existing'}]) {
   const repository = `milvago-ai/${item.package}`;
+  if (!item.image.startsWith('ghcr.io/' + repository + ':')) throw new Error('Image and package disagree.');
   const auth = await fetch(`https://ghcr.io/token?service=ghcr.io&scope=repository:${repository}:pull`, {
     headers:{Authorization:'Basic '+Buffer.from(`${process.env.GITHUB_ACTOR}:${process.env.GH_TOKEN}`).toString('base64')},redirect:'error',signal:AbortSignal.timeout(30000),
   });
@@ -174,6 +180,8 @@ async function metadata() {
   else if (manifest.ok) {
     const digest = manifest.headers.get('docker-content-digest');
     if (!/^sha256:[a-f0-9]{64}$/.test(digest)) throw new Error('Registry returned an invalid digest.');
+    if (existingDigests.has(digest)) throw new Error('Image roles must have distinct digests.');
+    existingDigests.add(digest);
     values[item.key] = item.image+'@'+digest;
   } else throw new Error('Cannot determine whether the immutable tag exists: HTTP '+manifest.status);
   }

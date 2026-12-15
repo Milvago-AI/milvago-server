@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { collectPublicInstallationSource, decodePublicInstallationSource, publicInstallationSourceDescriptor } from './public-install-source.mjs';
@@ -25,9 +25,9 @@ test('production and development use separate packages', () => {
   assert.equal(releaseImage('main','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server:1.0.0');
   assert.equal(releaseImage('dev','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-dev:sha-'+sha);
   assert.equal(releaseBackupImage('main','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-backup:1.0.0');
-  assert.equal(releaseBackupImage('dev','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-backup-dev:sha-'+sha);
+  assert.equal(releaseBackupImage('dev','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-dev:backup-sha-'+sha);
   assert.equal(releaseIdentityImage('main','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-identity:1.0.0');
-  assert.equal(releaseIdentityImage('dev','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-identity-dev:sha-'+sha);
+  assert.equal(releaseIdentityImage('dev','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-dev:identity-sha-'+sha);
   assert.throws(()=>releaseImage('feature','1.0.0',sha));
   assert.throws(()=>releaseImage('main','1.0.0','main'));
 });
@@ -123,7 +123,7 @@ function workspace(check) {
     copyFileSync(new URL('../VERSION', import.meta.url), join(root, 'VERSION'));
     copyFileSync(new URL('../install-private.sh', import.meta.url), join(root, 'install-private.sh'));
     const invoke = (command, extra = {}, preload) => spawnSync(process.execPath,
-      [...(preload ? ['--import', preload] : []), 'scripts/server-release.mjs', command], { cwd: root, encoding: 'utf8',
+      [...(preload ? ['--import', pathToFileURL(preload).href] : []), 'scripts/server-release.mjs', command], { cwd: root, encoding: 'utf8',
         timeout: 5000, maxBuffer: 32768, env: { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: root, TMPDIR: root,
           GITHUB_SHA: 'a'.repeat(40), IMAGE_DIGEST: 'sha256:' + 'b'.repeat(64), ...extra } });
     check(root, invoke);
@@ -152,40 +152,46 @@ test('the real release renderer requires backup identity before writing assets a
   for (const name of ['install-private.sh', 'release.json']) {
     assert.ok(checksums.includes(createHash('sha256').update(readFileSync(join(root, 'release', name))).digest('hex') + '  ' + name + '\n'));
   }
-  const syntax = spawnSync('/usr/bin/bash', ['-n', join(root, 'release/install-private.sh')], { encoding: 'utf8', timeout: 5000 });
+  const bash = process.platform === 'win32' ? 'C:/Program Files/Git/bin/bash.exe' : '/usr/bin/bash';
+  const syntax = spawnSync(bash, ['-n', join(root, 'release/install-private.sh')], { encoding: 'utf8', timeout: 5000 });
   assert.equal(syntax.status, 0, syntax.stderr);
 }));
 
-test('real registry metadata resolves both immutable packages and emits nothing after a backup lookup failure', () => workspace((root, invoke) => {
+test('registry metadata resolves three private tags and emits nothing on incomplete lookups', () => workspace((root, invoke) => {
   const mock = join(root, 'mock-registry.mjs');
   writeFileSync(mock, `
 import assert from 'node:assert/strict';
+let tokens = 0;
 globalThis.fetch = async (url, options) => {
   assert.equal(options.redirect, 'error');
   assert.ok(options.signal instanceof AbortSignal);
   assert.ok(url.startsWith('https://ghcr.io/'));
   if (url.includes('/token?')) {
+    assert.equal(url, 'https://ghcr.io/token?service=ghcr.io&scope=repository:milvago-ai/milvago-server-dev:pull');
     assert.ok(options.headers.Authorization.startsWith('Basic '));
-    if (url.includes('milvago-server-backup-dev') && process.env.MODE === 'bad-token') return new Response('synthetic-registry-credential-never-echo');
-    if (url.includes('milvago-server-backup-dev') && process.env.MODE === 'huge-token') return Response.json({token:'x'.repeat(16385)});
+    tokens++;
+    if (tokens === 2 && process.env.MODE === 'bad-token') return new Response('synthetic-registry-credential-never-echo');
+    if (tokens === 2 && process.env.MODE === 'huge-token') return Response.json({token:'x'.repeat(16385)});
     return Response.json({token:'synthetic-registry-bearer-never-echo'});
   }
-  assert.ok(url.includes('/manifests/sha-' + 'a'.repeat(40)));
+  assert.ok(url.startsWith('https://ghcr.io/v2/milvago-ai/milvago-server-dev/manifests/'));
+  assert.ok(url.endsWith('sha-' + 'a'.repeat(40)));
   assert.equal(options.headers.Authorization,'Bearer synthetic-registry-bearer-never-echo');
-  if (url.includes('/milvago-server-backup-dev/')) {
+  if (url.includes('/manifests/backup-sha-')) {
+    if (process.env.MODE === 'duplicate') return new Response('', {status:200,headers:{'docker-content-digest':'sha256:'+'b'.repeat(64)}});
     if (process.env.MODE === 'bad-digest') return new Response('', {status:200,headers:{'docker-content-digest':'latest'}});
     if (process.env.MODE === 'denied') return new Response('', {status:403});
     return new Response('', {status:404});
   }
-  if (url.includes('/milvago-server-identity-dev/')) {
+  if (url.includes('/manifests/identity-sha-')) {
     if (process.env.MODE === 'identity-denied') return new Response('', {status:403});
     return new Response('', {status:200,headers:{'docker-content-digest':'sha256:'+'e'.repeat(64)}});
   }
-  assert.ok(url.includes('/milvago-server-dev/'));
+  assert.ok(url.includes('/manifests/sha-'));
   return new Response('', {status:200,headers:{'docker-content-digest':'sha256:'+'b'.repeat(64)}});
 };
 `);
-  for (const mode of ['success', 'bad-digest', 'denied', 'bad-token', 'huge-token', 'identity-denied']) {
+  for (const mode of ['success', 'duplicate', 'bad-digest', 'denied', 'bad-token', 'huge-token', 'identity-denied']) {
     const output = join(root, 'metadata-' + mode);
     writeFileSync(output, '');
     const result = invoke('metadata', { MODE: mode, GITHUB_REF_NAME: 'dev', GITHUB_OUTPUT: output,
@@ -196,12 +202,16 @@ globalThis.fetch = async (url, options) => {
       assert.ok(!(result.stdout + result.stderr + values).includes(secret));
     }
     if (mode === 'success') {
-      assert.ok(values.includes('backup_package=milvago-server-backup-dev\n'));
+      const outputs = Object.fromEntries(values.trim().split('\n').map(line => line.split('=')));
+      for (const prefix of ['', 'backup_', 'identity_']) {
+        assert.equal(outputs[prefix + 'package'], 'milvago-server-dev');
+        assert.ok(outputs[prefix + 'image'].startsWith('ghcr.io/milvago-ai/milvago-server-dev:'));
+      }
       assert.ok(values.includes('backup_existing=\n'));
-      assert.ok(values.includes('backup_image=ghcr.io/milvago-ai/milvago-server-backup-dev:sha-' + 'a'.repeat(40) + '\n'));
-      assert.ok(values.includes('existing=ghcr.io/milvago-ai/milvago-server-dev:sha-' + 'a'.repeat(40) + '@sha256:' + 'b'.repeat(64) + '\n'));
-      assert.ok(values.includes('identity_image=ghcr.io/milvago-ai/milvago-server-identity-dev:sha-' + 'a'.repeat(40) + '\n'));
-      assert.ok(values.includes('identity_existing=ghcr.io/milvago-ai/milvago-server-identity-dev:sha-' + 'a'.repeat(40) + '@sha256:' + 'e'.repeat(64) + '\n'));
+      assert.ok(values.includes('backup_image=ghcr.io/milvago-ai/milvago-server-dev:backup-sha-' + 'a'.repeat(40) + '\n'));
+      assert.equal(outputs.existing, outputs.image + '@sha256:' + 'b'.repeat(64));
+      assert.ok(values.includes('identity_image=ghcr.io/milvago-ai/milvago-server-dev:identity-sha-' + 'a'.repeat(40) + '\n'));
+      assert.ok(values.includes('identity_existing=ghcr.io/milvago-ai/milvago-server-dev:identity-sha-' + 'a'.repeat(40) + '@sha256:' + 'e'.repeat(64) + '\n'));
     } else assert.equal(values, '');
   }
 }));
