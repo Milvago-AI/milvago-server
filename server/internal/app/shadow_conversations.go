@@ -204,6 +204,32 @@ func (a *App) shadowConversations(w http.ResponseWriter, r *http.Request, tx pgx
 	if _, e = tx.Exec(r.Context(), `SET LOCAL jit=off; SET LOCAL plan_cache_mode=force_custom_plan`); e != nil {
 		return e
 	}
+	if compact {
+		// An offset beyond a populated page still needs its real total.
+		// Only the absence of any source row proves the whole period empty.
+		var noEvents bool
+		err := tx.QueryRow(r.Context(), `SELECT NOT EXISTS (
+			SELECT FROM shadow_event_metadata WHERE occurred_at BETWEEN $1 AND $2
+		) AND to_regprocedure('public.require_conversation_global_read_coverage(uuid)') IS NULL`,
+			pgx.QueryExecModeDescribeExec, f.From, f.To).Scan(&noEvents)
+		if err != nil {
+			return err
+		}
+		if noEvents {
+			payload := map[string]any{"items": []ConversationView{}, "next_cursor": ""}
+			if cursorWhere == "" {
+				payload["total"] = 0
+			}
+			if err := auditSubjectFilters(r, tx, "conversations", 0); err != nil {
+				return err
+			}
+			if err := tx.Commit(r.Context()); err != nil {
+				return err
+			}
+			reply(w, 200, payload)
+			return nil
+		}
+	}
 	keys := legacyConversationPageKeys(f) + `, list_groups AS (
 	 SELECT organization_id,device_id,group_key,max(occurred_at) AS last_at FROM conversation_keys
 	 GROUP BY organization_id,device_id,group_key HAVING count(*) FILTER(WHERE kind IN ('prompt','response'))>0)`

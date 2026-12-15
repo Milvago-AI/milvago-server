@@ -12,15 +12,28 @@ func overviewQuery(legacyProjection bool) string {
 }
 
 func overviewQueryWithProjections(legacyProjection, shadowProjection bool) string {
+	return overviewStatement(legacyProjection, shadowProjection, false)
+}
+
+// In the direct read, $1 is the start of the day-long report and $2 is
+// the oldest instant needed to classify file uploads.
+func overviewStatement(legacyProjection, shadowProjection, direct bool) string {
 	legacy := `SELECT occurred_at,provider,action,'prompt'::text AS kind,1::bigint AS weight FROM public.events
  WHERE occurred_at>=greatest(now()-interval '24 hours',(SELECT public.conversation_retained_after())) AND occurred_at<=statement_timestamp()`
 	if legacyProjection {
 		legacy = `SELECT occurred_at,provider,action,'prompt'::text AS kind,events AS weight
   FROM public.read_legacy_overview($1::uuid,now()-interval '24 hours',statement_timestamp())`
 	}
+	upload := attachmentOnly("e")
+	recent := ""
+	if direct {
+		recent = " AND occurred_at >= $1::timestamptz"
+		legacy += recent
+		upload = attachmentPredicate("e", 2)
+	}
 	shadow := `SELECT occurred_at,provider,action,kind,1::bigint FROM public.shadow_event_metadata e
  WHERE source='browser' AND occurred_at>=now()-interval '24 hours' AND occurred_at<=statement_timestamp()
- AND NOT ` + attachmentOnly("e")
+ AND NOT ` + upload + recent
 	if shadowProjection {
 		shadow = `SELECT occurred_at,provider,action,kind,events FROM public.read_shadow_overview($1::uuid,now()-interval '24 hours',statement_timestamp())
  UNION ALL SELECT occurred_at,provider,action,kind,1::bigint FROM public.shadow_event_metadata e
