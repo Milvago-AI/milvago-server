@@ -25,7 +25,9 @@ func upgradeHistoricalReaderAuthority(ctx context.Context, tx pgx.Tx, role strin
 		return errHistoricalArtifactEvidence
 	}
 	previous := strings.Replace(canonical, historicalReaderProtocolGuard, "", 1)
-	if err := requireHistoricalAuthorityContract(ctx, tx, role, previous); err != nil {
+	if err := requireHistoricalAuthorityContract(ctx, tx, role, previous); err != nil &&
+		requireHistoricalAuthorityContract(ctx, tx, role, legacyAccessSQL(canonical)) != nil &&
+		requireHistoricalAuthorityContract(ctx, tx, role, legacyAccessSQL(previous)) != nil {
 		return err
 	}
 	start := strings.Index(canonical, "CREATE FUNCTION public.historical_authority_scope(")
@@ -39,4 +41,14 @@ func upgradeHistoricalReaderAuthority(ctx context.Context, tx pgx.Tx, role strin
 		return err
 	}
 	return requireHistoricalAuthorityContract(ctx, tx, role, historicalAuthoritySQL)
+}
+
+// Reconstruct the exact pre-split definition for migration only. Catalog
+// validation still checks the complete function bodies, properties and ACLs.
+func legacyAccessSQL(template string) string {
+	return strings.NewReplacer(
+		"WHEN 'conversations' THEN 'conversations.read'", "WHEN 'conversations' THEN 'events.read'",
+		"WHEN 'dlp' THEN 'dlp.decisions.read'", "WHEN 'dlp' THEN 'events.read'",
+		"IF privileges IS NULL OR NOT coalesce('history.query'=ANY(privileges),false) OR ", "IF privileges IS NULL OR ",
+	).Replace(template)
 }

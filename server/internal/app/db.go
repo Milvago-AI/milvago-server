@@ -110,6 +110,12 @@ func openDatabase(ctx context.Context, c Config, partitionDays int) (result *pgx
 	if e = applyInstallerDatabaseSchema(ctx, tx, c); e != nil {
 		return nil, e
 	}
+	if _, e = tx.Exec(ctx, "ALTER TABLE roles ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 1"); e != nil {
+		return nil, e
+	}
+	if e = migrateAccess(ctx, tx); e != nil {
+		return nil, e
+	}
 	if e = applyFinalDatabaseGrants(ctx, tx, c); e != nil {
 		return nil, e
 	}
@@ -222,7 +228,7 @@ func applyShadowDatabaseSchema(ctx context.Context, tx pgx.Tx, c Config) error {
 	if e = initializeErasedEvents(ctx, tx); e != nil {
 		return e
 	}
-	if _, e = tx.Exec(ctx, `DO $$ DECLARE org uuid; BEGIN FOR org IN SELECT id FROM organizations LOOP PERFORM set_config('milvago.organization_id',org::text,true); INSERT INTO settings(organization_id) VALUES(org) ON CONFLICT DO NOTHING; INSERT INTO policies(organization_id) VALUES(org) ON CONFLICT DO NOTHING; INSERT INTO roles(organization_id,name,permissions,builtin) VALUES (org,'owner',ARRAY['overview.read','events.read','devices.read','devices.manage','members.read','members.manage','settings.manage','policy.manage','installers.manage','content.read','audit.read','roles.manage','organizations.manage','directory.manage'],true),(org,'admin',ARRAY['overview.read','events.read','devices.read','devices.manage','members.read','members.manage','settings.manage','policy.manage','installers.manage','content.read'],true),(org,'viewer',ARRAY['overview.read','events.read','devices.read'],true) ON CONFLICT (organization_id,name) DO UPDATE SET permissions=EXCLUDED.permissions WHERE roles.builtin; UPDATE memberships SET role='viewer' WHERE role='analyst'; END LOOP; PERFORM set_config('milvago.organization_id','',true); END $$`); e != nil {
+	if _, e = tx.Exec(ctx, `DO $$ DECLARE org uuid; BEGIN FOR org IN SELECT id FROM organizations LOOP PERFORM set_config('milvago.organization_id',org::text,true); INSERT INTO settings(organization_id) VALUES(org) ON CONFLICT DO NOTHING; INSERT INTO policies(organization_id) VALUES(org) ON CONFLICT DO NOTHING; END LOOP; PERFORM set_config('milvago.organization_id','',true); END $$`); e != nil {
 		return e
 	}
 	// Names of the files attached to a request. Applied here rather than in the base
@@ -355,6 +361,9 @@ func applyServiceDatabaseSchema(ctx context.Context, tx pgx.Tx, c Config) error 
 	if e = initializeModelAccess(ctx, tx, role); e != nil {
 		return e
 	}
+	if e = initializeDrafts(ctx, tx, role); e != nil {
+		return e
+	}
 	if e = initializeAPIKeys(ctx, tx, role); e != nil {
 		return e
 	}
@@ -385,22 +394,9 @@ func applyServiceDatabaseSchema(ctx context.Context, tx pgx.Tx, c Config) error 
 	if _, e = tx.Exec(ctx, `GRANT SELECT,INSERT,UPDATE,DELETE ON privacy_settings,identity_reveals,subject_views,aggregate_reports,privacy_audit_outbox TO `+role); e != nil {
 		return e
 	}
-	// Repairs the built-in roles, and it has to run AFTER the seed loop above, never
-	// before. That loop rewrites every built-in role from a SQL literal on every boot
-	// (ON CONFLICT ... DO UPDATE SET permissions=EXCLUDED.permissions), and the literal
-	// knows fewer permissions than builtinRolePermissions does. Moving this block
-	// earlier, or gating it on schema_migrations so it runs once, would strip those
-	// permissions again on the next restart -- a failure that only shows on the SECOND
-	// boot. Each statement carries its own NOT (... = ANY(permissions)) guard, which is
-	// what makes running it unconditionally on every boot correct.
-	// TestBuiltinRolePermissionsConverge is the guard on all of this.
-	if _, e = tx.Exec(ctx, `DO $$ DECLARE org uuid; BEGIN FOR org IN SELECT id FROM organizations LOOP PERFORM set_config('milvago.organization_id',org::text,true); INSERT INTO privacy_settings(organization_id) VALUES(org) ON CONFLICT DO NOTHING; UPDATE roles SET permissions=array_append(permissions,'reports.aggregate') WHERE name IN ('owner','admin','viewer') AND builtin AND NOT ('reports.aggregate'=ANY(permissions)); UPDATE roles SET permissions=permissions||ARRAY['identity.reveal','identity.erase'] WHERE name='owner' AND builtin AND NOT ('identity.reveal'=ANY(permissions)); UPDATE roles SET permissions=array_append(permissions,'content.purge') WHERE name='owner' AND builtin AND NOT ('content.purge'=ANY(permissions)); INSERT INTO roles(organization_id,name,permissions,builtin) VALUES(org,'reporter',ARRAY['overview.read','reports.aggregate'],true) ON CONFLICT DO NOTHING; END LOOP; PERFORM set_config('milvago.organization_id','',true); END $$`); e != nil {
-		return e
-	}
-	if _, e = tx.Exec(ctx, `DO $$ DECLARE org uuid; BEGIN FOR org IN SELECT id FROM organizations LOOP PERFORM set_config('milvago.organization_id',org::text,true); UPDATE roles SET permissions=ARRAY(SELECT DISTINCT p FROM unnest(permissions||ARRAY['discovery.read','discovery.manage','discovery.catalog.manage','discovery.run']) p) WHERE builtin AND name IN ('owner','admin'); UPDATE roles SET permissions=array_append(permissions,'ai.governance.approve') WHERE builtin AND name='owner' AND NOT ('ai.governance.approve'=ANY(permissions)); UPDATE roles SET permissions=array_append(permissions,'discovery.read') WHERE builtin AND name='viewer' AND NOT ('discovery.read'=ANY(permissions)); END LOOP; PERFORM set_config('milvago.organization_id','',true); END $$`); e != nil {
-		return e
-	}
-	return nil
+	// Built-ins converge from the typed catalogue after the service tables exist.
+	_, e = tx.Exec(ctx, `DO $$ DECLARE org uuid; BEGIN FOR org IN SELECT id FROM organizations LOOP PERFORM set_config('milvago.organization_id',org::text,true); INSERT INTO privacy_settings(organization_id) VALUES(org) ON CONFLICT DO NOTHING; END LOOP; PERFORM set_config('milvago.organization_id','',true); END $$`)
+	return e
 }
 
 func applyInstallerDatabaseSchema(ctx context.Context, tx pgx.Tx, c Config) error {

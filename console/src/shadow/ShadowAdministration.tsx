@@ -46,7 +46,7 @@ function SettingsEditor({ initial, path, scope, reload, dirtyChanged, capabiliti
   // panels stay rendered with their real values -- that is what a visitor came to
   // see -- but the fields are inert and the save bar is replaced by a notice, so
   // nothing invites a click that the server would answer with a refusal.
-  const frozen = readOnly(session);
+  const frozen = readOnly(session)||!can(session,"policy.manage");
   const [purgeOpen, setPurgeOpen] = useState(false);
   // A group or a device overrides the organization: same six sections, no enrollment, no operations.
   const device = scope !== 'organization';
@@ -66,7 +66,7 @@ function SettingsEditor({ initial, path, scope, reload, dirtyChanged, capabiliti
     'capture', 'services',
     // Discovery is read at the organization, so the platforms it may name are chosen
     // there too -- a group or a device override would have nothing to act on.
-    ...(device ? [] : ['platforms' as Area, 'governance' as Area, ...(operations ? ['operations' as Area] : [])]),
+    ...(device ? [] : ['platforms' as Area, ...(can(session,'governance.read') ? ['governance' as Area] : []), ...(operations ? ['operations' as Area] : [])]),
   ] as Area[]);
   const [area, setArea] = useShadowArea(availableAreas, 'capture', !device);
   const [governanceVisited,setGovernanceVisited]=useState(area==='governance');
@@ -103,7 +103,15 @@ function SettingsEditor({ initial, path, scope, reload, dirtyChanged, capabiliti
   }
   function policyForm() { return <form className="panel shadow-config" onSubmit={event => { event.preventDefault(); void submit(); }}><div className="section-heading"><div><h2>{names[area]}</h2><p>{scopeName} · {t("revision")} {revision}</p></div>{dirty && <Badge>{t("draft")}</Badge>}</div><ErrorNotice error={mutation.error} />{saved && <Notice tone="success">{t("configurationSavedInstallationsWillReceiveIt")}</Notice>}{inheritanceAllowed && inheritanceControls()}<fieldset disabled={mutation.pending || frozen}><InheritanceContext.Provider value={inherit}>{panel}</InheritanceContext.Provider></fieldset>{frozen ? <Notice>{t("demonstrationReadOnly")}</Notice> : <div className="config-save-bar"><p>{dirty ? t("changesWillApplyAfterServerValidation") : t("configurationSynchronizedWithTheServer")}</p><button type="button" className="button secondary" disabled={!dirty || mutation.pending} onClick={() => { setConfig(baseline.config); setInherit(baseline.inherit); setSaved(false); mutation.clear(); }}>{t("discardDraft")}</button><button type="submit" className="button primary" disabled={config.privacy.custom_rules.some(labelMatchesPattern) || !dirty || mutation.pending}>{mutation.pending ? t("validating") : t("saveChanges")}</button></div>}</form>; }
   const dlpTarget=scope==='organization'?'#dlp':`#dlp?${scope}=${encodeURIComponent(path.split('/')[3])}`;
-  return <><Notice action={<a className="button secondary" href={dlpTarget}>{t('dlpTitle')}</a>}>{t('dlpMoved')}</Notice><div className="shadow-settings-layout"><nav className="vnav" aria-label={t("shadowAiSections")}>{(['capture','platforms','governance','operations','services'] as Area[]).filter(item=>availableAreas.includes(item)).map((item, index) => <div key={item}>{index===0&&<p className="shadow-nav-caption">{t("shadowDataGroup")}</p>}{item==="services"&&<p className="shadow-nav-caption">{t("shadowAccessGroup")}</p>}<button type="button" aria-pressed={area === item} className={`vnav-item${area === item ? ' active' : ''}`} onClick={() => setArea(item)}><span>{names[item]}</span></button></div>)}</nav>{(governanceVisited||area==='governance')&&<div hidden={area!=='governance'}><AIGovernancePanel/></div>}{area === 'governance' ? null : area === 'platforms' ? platformView() : policyForm()}</div>{mutation.error instanceof ApiError && mutation.error.status === 409 && <Notice tone="warning" action={<button type="button" className="button secondary" onClick={reload}>{t("discardAndReload")}</button>}>{t("yourDraftIsPreservedForA")}</Notice>}{!device && area === 'capture' && can(session, 'content.purge') && <ContentPurge open={purgeOpen} close={() => setPurgeOpen(false)} />}</>;
+  return <><Notice action={<a className="button secondary" href={dlpTarget}>{t('dlpTitle')}</a>}>{t('dlpMoved')}</Notice><div className="shadow-settings-layout"><nav className="vnav" aria-label={t("shadowAiSections")}>{(['capture','platforms','governance','operations','services'] as Area[]).filter(item=>availableAreas.includes(item)).map((item, index) => <div key={item}>{index===0&&<p className="shadow-nav-caption">{t("shadowDataGroup")}</p>}{item==="services"&&<p className="shadow-nav-caption">{t("shadowAccessGroup")}</p>}<button type="button" aria-pressed={area === item} className={`vnav-item${area === item ? ' active' : ''}`} onClick={() => setArea(item)}><span>{names[item]}</span></button></div>)}</nav>{can(session,'governance.read')&&(governanceVisited||area==='governance')&&<div hidden={area!=='governance'}><fieldset disabled={!can(session,"governance.manage")}><AIGovernancePanel/></fieldset></div>}{area === 'governance' ? null : area === 'platforms' ? platformView() : policyForm()}</div>{mutation.error instanceof ApiError && mutation.error.status === 409 && <Notice tone="warning" action={<button type="button" className="button secondary" onClick={reload}>{t("discardAndReload")}</button>}>{t("yourDraftIsPreservedForA")}</Notice>}{!device && area === 'capture' && can(session, 'content.purge') && <ContentPurge open={purgeOpen} close={() => setPurgeOpen(false)} />}</>;
+}
+
+export function PurgeAction(){
+ const {session}=useContext(Context);
+ const t=useText();
+ const [open,setOpen]=useState(false);
+ if(readOnly(session)||!can(session,"content.purge"))return null;
+ return <><button type="button" className="button secondary" onClick={()=>setOpen(true)}>{t("purgeContent")}</button><ContentPurge open={open} close={()=>setOpen(false)}/></>;
 }
 
 function ContentPurge({ open, close }: Readonly<{ open: boolean; close: () => void }>) {

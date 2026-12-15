@@ -110,7 +110,7 @@ func (a *App) targetOrganization(r *http.Request, tx pgx.Tx, s *Session, permiss
 }
 
 func (a *App) organizationKey(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	org, e := a.targetOrganization(r, tx, s, permInstallersManage)
+	org, e := a.targetOrganization(r, tx, s, "deployment_keys.read")
 	if e != nil {
 		return e
 	}
@@ -131,7 +131,19 @@ func (a *App) revokeOrganizationKey(w http.ResponseWriter, r *http.Request, tx p
 }
 
 func (a *App) changeDeploymentKey(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session, mint bool) error {
-	org, e := a.targetOrganization(r, tx, s, permInstallersManage)
+	if !hasPermission(s.Permissions, "deployment_keys.read") {
+		return forbidden()
+	}
+	if id := r.PathValue("id"); id != "" && id != s.OrganizationID {
+		if !uuidPattern.MatchString(id) {
+			return forbidden()
+		}
+		permissions, err := a.permissionsFor(r.Context(), tx, s, id)
+		if err != nil || !hasPermission(permissions, "deployment_keys.read") {
+			return forbidden()
+		}
+	}
+	org, e := a.targetOrganization(r, tx, s, map[bool]string{true: "deployment_keys.rotate", false: "deployment_keys.revoke"}[mint])
 	if e != nil {
 		return e
 	}

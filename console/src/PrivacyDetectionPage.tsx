@@ -20,7 +20,7 @@ type Health={items:{provider:string;state:string;catalog_revision:number;devices
 // Shared by the diagnostic table and the banner so the two never name the same state
 // differently; the detector verdicts themselves are computed server-side.
 const detectionStates:Record<string,TranslationKey>={dom_only:"detectionDOMOnly",no_transport:"detectionNoTransport",partial:"detectionPartialTransport",degraded_dom:"detectionDegraded",suspect:"detectionSuspect",insufficient_data:"reportsInsufficientData",ok:"detectionHealthy"};
-export function PrivacyPanel(){const r=useResource<Privacy>("/api/privacy"),{session}=useContext(Context);return <><ResourceView resource={r}>{v=><><PrivacyForm key={v.revision} value={v} reload={r.reload}/><PublisherSharingForm key={`publisher-${v.revision}`} value={v} reload={r.reload}/></>}</ResourceView>{can(session,"identity.erase")&&<AliasRotation done={r.reload}/ >}</>}
+export function PrivacyPanel(){const r=useResource<Privacy>("/api/privacy"),{session}=useContext(Context);return <><ResourceView resource={r}>{v=><fieldset disabled={!can(session,"privacy.manage")&&!session.demo_read_only}><PrivacyForm key={v.revision} value={v} reload={r.reload}/><PublisherSharingForm key={`publisher-${v.revision}`} value={v} reload={r.reload}/></fieldset>}</ResourceView>{can(session,"identity.rotate")&&<AliasRotation done={r.reload}/ >}</>}
 export function PrivacyForm({value,reload}:Readonly<{value:Privacy;reload:()=>void}>){
  const t=useText(),{session,refreshSession}=useContext(Context),m=useMutation(),[config,setConfig]=useState(value.config),[reason,setReason]=useState("");
  const set=<K extends keyof PrivacyConfig>(key:K,v:PrivacyConfig[K])=>setConfig(c=>({...c,[key]:v}));
@@ -129,7 +129,7 @@ function WithheldExplanation({k}:Readonly<{k:number}>){
 }
 function download(name:string,content:string){const url=URL.createObjectURL(new Blob([content],{type:"text/csv;charset=utf-8"}));const link=document.createElement("a");link.href=url;link.download=name;link.click();URL.revokeObjectURL(url)}
 export function ReportsPanel(){
- const t=useText(),r=useResource<Aggregate>("/api/shadow/aggregate");
+ const {session}=useContext(Context);const t=useText(),r=useResource<Aggregate>("/api/shadow/aggregate");
  // The tab and the shape live above ResourceView: reload() sets its data to undefined and
  // unmounts its children, which would silently reset any state held inside them.
  const [chosen,setChosen]=useState<Breakdown>("teams"),[shape,setShape]=useState<"table"|"map">("table"),[selected,setSelected]=useState<Selection[]>([]);
@@ -142,12 +142,12 @@ export function ReportsPanel(){
   const nameOf=(c:{team?:string;group?:string})=>{const value=breakdown==="teams"?c.team:c.group;return value==="unassigned"||!value?t("unattributed"):value};
   const suppressedOf=(x:Aggregate["items"][number])=>breakdown==="teams"?x.report.suppressed:x.report.group_suppressed;
   const heading=breakdown==="teams"?t("privacyTeam"):t("group");
-  function exportCsv(){
+  function exportCsv(){if(session.access_version){const a=document.createElement("a");a.href="/api/reports/export?breakdown="+breakdown;a.download="reports.csv";a.click();return;}
    const rows=d.items.flatMap(x=>(cellsOf(x)??[]).map(c=>[x.week_start,nameOf(c),c.tool,c.provider,c.model||t("unknown"),c.prompts,c.responses,c.subjects]));
    const weeks=d.items.map(x=>x.week_start);
    download(`milvago-${breakdown}-${weeks.at(-1)??"empty"}-${weeks[0]??"empty"}.csv`,csvDocument([t("week"),heading,t("tool"),t("service"),t("model"),t("requests"),t("responses"),t("privacySubjects")],rows));
   }
-  return <Card title={t("reports")} description={t("reportsFixedWeeks")} actions={d.items.length>0&&<button className="button small secondary" onClick={exportCsv}>{t("export")}</button>}>
+  return <Card title={t("reports")} description={t("reportsFixedWeeks")} actions={can(session,"reports.export")&&d.items.length>0&&<button className="button small secondary" onClick={exportCsv}>{t("export")}</button>}>
    {!teams&&!groups&&<Notice tone="warning">{t("reportsNoBreakdown")}</Notice>}
    {teams&&groups&&<Tabs label={t("reportsSections")} selected={breakdown} onSelect={value=>{setChosen(value as Breakdown);setSelected([])}} items={[{id:"teams",name:t("teams")},{id:"groups",name:t("groups")}]}/>}
    <fieldset className="segment" aria-label={t("reports")}>

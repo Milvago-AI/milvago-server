@@ -1,6 +1,8 @@
 import { HistoricalJobs } from "./HistoricalJobs";
 import { UsageOverview } from './UsageOverview';
 import { useTheme } from './useTheme';
+import { EffectiveAccess } from "./RolesPanel";
+import { AIGovernancePanel } from "./AIGovernance";
 import { DlpPage } from "./dlp/DlpPage";
 import { AliasRotation } from "./AliasRotation";
 import { ObservabilityPage } from "./ObservabilityPage";
@@ -12,7 +14,7 @@ import type { SetupStatus } from "./SetupPage";
 import { CartographyPage } from "./shadow/CartographyPage";
 import { ReportPage } from "./shadow/ReportPage";
 import { ConversationsPage } from "./shadow/ConversationsPage";
-import { ShadowAdministration, ScopedSettings } from "./shadow/ShadowAdministration";
+import { ShadowAdministration, ScopedSettings, PurgeAction } from "./shadow/ShadowAdministration";
 import { DeviceUpdateStatus } from "./shadow/UpdateStatus";
 import { ConnectorRegistrationPanel } from "./ConnectorRegistrationPanel";
 import { DeploymentKeyPanel, InstallerDialog } from "./InstallerDialog";
@@ -143,6 +145,7 @@ const pageViews: Partial<Record<Page, (context: PageContext) => ReactNode>> = {
   // (console.go): rendering the overview on that body left the page without its
   // counters and without the reminder of pending devices, silently.
   overview: ({ session, t }) => {
+    if (!can(session,"overview.read")) return <Empty title={t("accessRestricted")} />;
     const aggregateOnly =
       session.privacy?.aggregate_only ||
       !can(session, "events.read") ||
@@ -158,11 +161,11 @@ const pageViews: Partial<Record<Page, (context: PageContext) => ReactNode>> = {
     );
   },
   map: ({ session, t }) => {
-    if (!canAnalyze(session)) return <Empty title={t("analystAccessRequired")} />;
+    if (session.privacy?.aggregate_only || !can(session,"cartography.read")) return <Empty title={t("analystAccessRequired")} />;
     return <CartographyPage />;
   },
   events: ({ session, t }) => {
-    if (!canAnalyze(session))
+    if (session.privacy?.aggregate_only || !can(session,"conversations.read"))
       return <Empty title={t("accessRequiresAnAnalystOrAdministrator")} />;
     return <><ConversationsPage /><HistoricalJobs /></>;
   },
@@ -172,7 +175,7 @@ const pageViews: Partial<Record<Page, (context: PageContext) => ReactNode>> = {
     return <DevicesPage />;
   },
   groups: ({ session, t }) => {
-    if (session.privacy?.aggregate_only || !can(session, "devices.read"))
+    if (session.privacy?.aggregate_only || !can(session, "groups.read"))
       return <Empty title={t("accessRestricted")} />;
     return <GroupsPage />;
   },
@@ -205,7 +208,7 @@ const pageViews: Partial<Record<Page, (context: PageContext) => ReactNode>> = {
     );
   },
   roles: ({ session, t }) => {
-    if (!can(session, "roles.manage")) return <Empty title={t("ownerAccessRequired")} />;
+    if (!can(session, "roles.read")&&!can(session,"roles.manage")) return <Empty title={t("accessRestricted")} />;
     return (
       <>
         <PageBar title={t("roles")} info={t("defineRolesAndTheirPermissions")} />
@@ -214,7 +217,7 @@ const pageViews: Partial<Record<Page, (context: PageContext) => ReactNode>> = {
     );
   },
   audit: ({ session, t }) => {
-    if (!can(session, "audit.read")) return <Empty title={t("ownerAccessRequired")} />;
+    if (!can(session, "audit.read")) return <Empty title={t("accessRestricted")} />;
     return (
       <>
         <PageBar title={t("auditLog")} />
@@ -226,8 +229,8 @@ const pageViews: Partial<Record<Page, (context: PageContext) => ReactNode>> = {
   // Erasing an identity without being able to manage privacy gives alias
   // rotation alone: the page exists, its content follows the stronger right.
   privacy: ({ session, t, refreshSession }) => {
-    const manages = can(session, "settings.manage");
-    if (!manages && !can(session, "identity.erase"))
+    const manages = can(session, "privacy.read");
+    if (!manages && !can(session, "identity.rotate"))
       return <Empty title={t("accessRestricted")} />;
     return (
       <>
@@ -261,10 +264,11 @@ const pageViews: Partial<Record<Page, (context: PageContext) => ReactNode>> = {
       </>
     );
   },
-  dlp: () => <DlpPage />,
+  dlp: ({session,t}) => can(session,"dlp.read") ? <DlpPage /> : <Empty title={t("accessRestricted")}/>,
   shadow: ({ session, t }) => {
-    if (!can(session, "policy.manage")) return <Empty title={t("accessRestricted")} />;
-    return <ShadowAdministration />;
+    if (can(session,"policy.read")) return <><ShadowAdministration />{!can(session,"policy.manage")&&can(session,"content.purge")&&<PurgeAction/>}</>;
+    if (!can(session,"governance.read")&&!can(session,"content.purge")) return <Empty title={t("accessRestricted")} />;
+    return <>{can(session,"governance.read")&&<fieldset disabled={!can(session,"governance.manage")}><AIGovernancePanel/></fieldset>}{can(session,"content.purge")&&<PurgeAction/>}</>;
   },
   organizations: ({ session, t }) => {
     if (session.edition !== "commercial") return <Empty title={t("enterpriseEditionOnly")} />;
@@ -303,6 +307,7 @@ export function App() {
   const [sessionError, setSessionError] = useState<unknown>();
   const [loading, setLoading] = useState(true);
   const [page, setPage] = useState<Page>(pageFromHash);
+  useEffect(()=>{if(!session?.access_version||page!=="overview"||can(session,"overview.read")||globalThis.location.hash)return; const first=([["conversations.read","events"],["cartography.read","map"],["reports.aggregate","reports"],["devices.read","devices"],["discovery.read","applications"],["dlp.read","dlp"],["policy.read","shadow"],["content.purge","shadow"],["governance.read","shadow"],["members.read","members"],["roles.read","roles"],["audit.read","audit"],["privacy.read","privacy"],["retention.read","settings"],["installers.download","settings"]] as [string,Page][]).find(([p,v])=>can(session,p)&&(!session.privacy?.aggregate_only||!["events","map","devices"].includes(v)));if(first)setPage(first[1])},[session,page]);
   const [switching, setSwitching] = useState(false);
   const [actionError, setActionError] = useState<unknown>();
   const t: Translate = (key, params) => translate(language, key, params);
@@ -615,7 +620,7 @@ export function App() {
   if (page === "report")
     return (
       <Context.Provider value={contextValue}>
-        {canAnalyze(session) ? <ReportPage /> : <Empty title={t("analystAccessRequired")} />}
+        {can(session,"cartography.read") && !session.privacy?.aggregate_only ? <ReportPage /> : <Empty title={t("analystAccessRequired")} />}
       </Context.Provider>
     );
   async function switchOrganization(id: string) {
@@ -703,7 +708,7 @@ function OverviewPage() {
           const pending = data.pending_devices;
           return (
             <>
-              {pending > 0 && canManageDevices(session) && (
+              {pending > 0 && can(session,"devices.approve") && (
                 <section className="todo" aria-label={t("toDo")}>
                   <div className="todo-row">
                     <Icon name="alert" />
@@ -802,7 +807,7 @@ function DeviceGroupField({ device, changed }: Readonly<{ device: Device; change
     <span className="muted">{t("noGroup")}</span>
   );
   const label = device.group_id ? device.group_name || device.group_id : t("noGroup");
-  if (!can(session, "devices.manage")) {
+  if (!can(session, "devices.assign_group")) {
     return device.group_id ? <span className="tags"><a className="tag tag-on" href={`#groups?id=${device.group_id}`}>{label}</a></span> : link;
   }
   async function choose(value: string) {
@@ -1018,8 +1023,7 @@ function DevicesPage() {
           actions={
             <>
               <RefreshButton onClick={resource.reload} />
-              {/* The server requires installers.manage on the download itself. */}
-              {can(session, "installers.manage") && (
+              {can(session, "installers.download") && can(session,"deployment_keys.read") && (
                 <button
                   className="button primary"
                   onClick={() => setInstallers(true)}
@@ -1101,7 +1105,7 @@ function DevicesPage() {
                           {t("delete")}
                         </button>
                       )}
-                      {canManageDevices(session) && device.status === "pending" && (
+                      {can(session,"devices.approve") && device.status === "pending" && (
                         <button
                           className="button small primary"
                           disabled={mutation.pending}
@@ -1110,7 +1114,7 @@ function DevicesPage() {
                           {t("approve")}
                         </button>
                       )}
-                      {canManageDevices(session) && device.status !== "revoked" && (
+                      {can(session,"devices.revoke") && device.status !== "revoked" && (
                         <button
                           className="button small danger"
                           disabled={mutation.pending}
@@ -1389,7 +1393,7 @@ function DevicesPage() {
                             </td>
                             <td>
                               <div className="row-actions">
-                                {canManageDevices(session) &&
+                                {can(session,"devices.approve") &&
                                   device.status === "pending" && (
                                     <button
                                       className="button small primary"
@@ -1401,7 +1405,7 @@ function DevicesPage() {
                                       {t("approve")}
                                     </button>
                                   )}
-                                {canManageDevices(session) &&
+                                {can(session,"devices.revoke") &&
                                   device.status !== "revoked" && (
                                     <button
                                       className="button small danger"
@@ -1574,8 +1578,8 @@ function MembersPanel() {
   const path = page === 1 && size === 50 ? "/api/members" : `/api/members?limit=${size}&offset=${(page - 1) * size}`;
   const resource = useResource<MembersResponse>(path);
   const { current, pages } = useBoundedPage(page, setPage, size, resource.data?.total ?? resource.data?.items.length);
-  const roleList = useResource<{ items: { name: string }[] }>("/api/roles");
-  const roleNames = roleList.data?.items.map((r) => r.name) ?? ["viewer", "admin"];
+  const roleList = useResource<{ items: { name: string;permissions?:string[] }[] }>(can(session,"roles.read")?"/api/roles":"");
+  const roleNames = roleList.data?.items.filter(r=>r.permissions?.every(p=>can(session,p))??!session.access_version).map((r) => r.name) ?? (session.access_version?[]:["viewer","admin"]);
   const [inviting, setInviting] = useState(false);
   const [importing, setImporting] = useState(false);
   const [editing, setEditing] = useState<{
@@ -1607,7 +1611,7 @@ function MembersPanel() {
               <div className="row-actions">
                 <PageSize value={size} label={t("perPage")} change={value => { setSize(value); setPage(1); }} />
                 <span className="count-badge">{total}</span>
-                {canManage(session) && (
+                {can(session,"members.invite") && (
                   <button
                     className="button secondary"
                     onClick={() => setInviting(true)}
@@ -1616,7 +1620,7 @@ function MembersPanel() {
                     {t("inviteAMember")}
                   </button>
                 )}
-                {canManage(session) && data.directory_configured === true && (
+                {can(session,"members.invite") && data.directory_configured === true && (
                   <Button
                     variant="secondary"
                     icon="users"
@@ -1670,13 +1674,14 @@ function MembersPanel() {
                         <td>{languageLabel(t, member.language)}</td>
                         <td>{member.organization_name ?? "—"}</td>
                         <td>
+                          {session.access_version&&can(session,"roles.read")&&member.organization_id===session.organization.id&&<EffectiveAccess user={member.id}/>}
                           {canManage(session) &&
                           member.organization_id === session.organization.id &&
                           member.id !== session.user.id &&
                           (member.role !== "owner" ||
                             session.organization.role === "owner") ? (
                             <div className="row-actions">
-                              <button
+                              <button disabled={!can(session,"members.assign_role")}
                                 className="button small secondary"
                                 onClick={() => {
                                   setSuccess("");
@@ -1686,7 +1691,7 @@ function MembersPanel() {
                                 <Icon name="shield" />
                                 {t("changeRole")}
                               </button>
-                              <button
+                              <button disabled={!can(session,"members.update_language")}
                                 className="button small secondary"
                                 onClick={() => {
                                   setSuccess("");
@@ -1696,7 +1701,7 @@ function MembersPanel() {
                                 <Icon name="globe" />
                                 {t("changeLanguage")}
                               </button>
-                              <button
+                              <button disabled={!can(session,"members.remove")}
                                 className="button small danger"
                                 onClick={() => {
                                   setSuccess("");
@@ -2193,12 +2198,14 @@ function SettingsPanel() {
   const { session } = useContext(Context);
   const resource = useResource<Settings>("/api/settings");
   const [area, setArea] = useState<SettingsArea>("organization");
+  const [showInstaller,setShowInstaller]=useState(false);
   // The licence area is informational for everyone who can see Settings at all --
   // only the instance owner gets the form to change it (LicensePanel itself guards that).
   const areas: SettingsArea[] = ["organization", "license"];
-  if (can(session, "directory.manage") && !session.license?.restricted) areas.push("directory", "sso");
+  if (can(session, "ldap.manage") && !session.license?.restricted) areas.push("directory");
+  if(can(session,"sso.manage")&&!session.license?.restricted) areas.push("sso");
   // The guard that shows the section must be the one the server enforces on it.
-  if (can(session, "installers.manage")) areas.push("installers");
+  if(can(session,"deployment_keys.read")) areas.push("installers");
   // Self-registration is an instance-level decision written on the identity provider,
   // so the server refuses it to anyone but the root organization's owner. The client
   // cannot know which organization is root without asking, so it shows the section to
@@ -2229,7 +2236,11 @@ function SettingsPanel() {
     if (current === "directory") { return <DirectoryCard />; }
     if (current === "sso") { return <SsoCard />; }
     if (current === "connectors") { return <ConnectorRegistrationPanel />; }
-    return <DeploymentKeyPanel />;
+    return <>
+      {can(session,"installers.download")&&<button type="button" className="button secondary" onClick={()=>setShowInstaller(true)}>{t("downloadAgent")}</button>}
+      {showInstaller&&can(session,"installers.download")&&<InstallerDialog close={()=>setShowInstaller(false)} />}
+      <DeploymentKeyPanel />
+    </>;
   }
   return (
     <div className="settings-layout">
@@ -2265,15 +2276,14 @@ function SettingsEditor({ initial }: Readonly<{ initial: Settings }>) {
   const [baseline, setBaseline] = useState(JSON.stringify(initial));
   const [saved, setSaved] = useState(false);
   const mutation = useMutation();
-  const manage = session.organization.role === "owner";
+  const retention=can(session,"retention.manage"); const manage = retention || can(session,"organizations.manage") || !!initial.public_url_editable || !!initial.default_language_editable;
   async function save(e: SubmitEvent) {
     e.preventDefault();
     setSaved(false);
     try {
       const updated = await mutation.run<Settings>("/api/settings", "PUT", {
         name: settings.name,
-        event_retention_days: settings.event_retention_days,
-        audit_retention_days: settings.audit_retention_days ?? 730,
+        ...(retention ? { event_retention_days: settings.event_retention_days, audit_retention_days: settings.audit_retention_days ?? 730 } : {}),
         public_url: settings.public_url,
         ...(settings.default_language_editable ? { default_language: settings.default_language ?? "en" } : {}),
       });
@@ -2312,7 +2322,7 @@ function SettingsEditor({ initial }: Readonly<{ initial: Settings }>) {
           <input
             required
             maxLength={120}
-            value={settings.name}
+            disabled={!can(session,"organizations.manage")} value={settings.name}
             onChange={(e) => {
               setSaved(false);
               setSettings({ ...settings, name: e.target.value });
@@ -2345,14 +2355,14 @@ function SettingsEditor({ initial }: Readonly<{ initial: Settings }>) {
           </select>
           <span className="field-help">{t("appliesToSignInAndUsers")}</span>
         </label>
-        <label>
+        {can(session,"retention.read") && <><label>
           {t("eventRetentionDays")}
           <input
             type="number"
             required
             min={1}
             max={1095}
-            value={settings.event_retention_days}
+            disabled={!retention} value={settings.event_retention_days}
             onChange={(e) => {
               setSaved(false);
               setSettings({
@@ -2368,10 +2378,10 @@ function SettingsEditor({ initial }: Readonly<{ initial: Settings }>) {
         <label>
           {t("auditRetentionDays")}
           <input type="number" required min={730} max={1095}
-            value={settings.audit_retention_days ?? 730}
+            disabled={!retention} value={settings.audit_retention_days ?? 730}
             onChange={e => { setSaved(false); setSettings({ ...settings, audit_retention_days: Number(e.target.value) }); }} />
           <span className="field-help">{t("auditRetentionDaysHelp")}</span>
-        </label>
+        </label></>}
       </fieldset>
       {manage && (
         <div className="settings-actions">
@@ -2581,7 +2591,7 @@ function OrganizationDetail({ org, reload }: Readonly<{ org: Org; reload: () => 
           <dd>{org.role || <span className="muted">—</span>}</dd>
         </dl>
       </Card>
-      {can(session, "installers.manage") && (
+      {can(session, "deployment_keys.read") && (
         <DeploymentKeyPanel organization={org.id} />
       )}
     </>

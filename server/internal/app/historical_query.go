@@ -232,20 +232,25 @@ func (query historicalQuery) validate(now time.Time) error {
 func (query historicalQuery) requiredPermissions() []string {
 	var base string
 	switch query.Family {
-	case "events", "conversations":
+	case "conversations":
+		base = "conversations.read"
+	case "events":
 		base = permEventsRead
 	case "discovery":
 		base = permDiscoveryRead
 	case "inventory", "health":
 		base = permPolicyManage
 	case "dlp":
-		base = permEventsRead
+		base = "dlp.decisions.read"
 	case "audit":
 		base = permAuditRead
 	default:
 		return nil
 	}
-	permissions := []string{base}
+	permissions := []string{base, "history.query"}
+	if query.Family != "dlp" && (query.Filters.Conversation.hasDLP() || query.Filters.DLP != nil) {
+		permissions = append(permissions, "dlp.decisions.read")
+	}
 	if query.Family == "inventory" && len(query.Filters.Providers) == 0 {
 		permissions = append(permissions, permDiscoveryRead, "devices.read")
 	}

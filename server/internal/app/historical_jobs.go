@@ -135,6 +135,11 @@ func openHistoricalJobStorage(ctx context.Context, pool *pgxpool.Pool, limits *h
 	if err = tx.QueryRow(ctx, `SELECT max_jobs,max_bytes,org_jobs,org_bytes,actor_jobs,actor_bytes FROM public.historical_budget WHERE singleton`).Scan(&stored.Jobs, &stored.Bytes, &stored.OrganizationJobs, &stored.OrganizationBytes, &stored.ActorJobs, &stored.ActorBytes); err != nil || !stored.valid() || (limits != nil && stored != *limits) {
 		return nil, errHistoricalArtifactEvidence
 	}
+	if limits != nil {
+		if err = upgradeHistoricalJobAccess(ctx, tx); err != nil {
+			return nil, err
+		}
+	}
 	if err = validateHistoricalJobAPI(ctx, tx); err != nil {
 		return nil, err
 	}

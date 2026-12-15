@@ -136,19 +136,19 @@ func readAIGovernance(ctx context.Context, tx pgx.Tx, org string) (aiGovernanceL
 	return layer, err
 }
 func (a *App) registerAIGovernanceRoutes() {
-	a.console("GET /api/ai-governance/systems", permPolicyManage, a.aiGovernanceSystems)
-	a.console("POST /api/ai-governance/systems/validate", permPolicyManage, a.validateAIGovernanceSystems)
-	a.sessionOnly("PUT /api/ai-governance/systems", permPolicyManage, a.putAIGovernanceSystems)
+	a.console("GET /api/ai-governance/systems", "governance.read", a.aiGovernanceSystems)
+	a.console("POST /api/ai-governance/systems/validate", "governance.manage", a.validateAIGovernanceSystems)
+	a.sessionOnly("PUT /api/ai-governance/systems", "governance.manage", a.putAIGovernanceSystems)
 	a.console("GET /api/ai-governance/framework", permDiscoveryRead, a.aiGovernanceFramework)
-	a.console("GET /api/ai-governance/policy", permPolicyManage, a.aiGovernancePolicy)
-	a.console("POST /api/ai-governance/validate", permPolicyManage, a.validateAIGovernance)
-	a.sessionOnly("PUT /api/ai-governance/policy", permPolicyManage, a.putAIGovernancePolicy)
+	a.console("GET /api/ai-governance/policy", "governance.read", a.aiGovernancePolicy)
+	a.console("POST /api/ai-governance/validate", "governance.manage", a.validateAIGovernance)
+	a.sessionOnly("PUT /api/ai-governance/policy", "governance.manage", a.putAIGovernancePolicy)
 	a.console("GET /api/ai-governance/effective", permDiscoveryRead, a.aiGovernanceEffective)
 	a.console("GET /api/ai-governance/approval-options", permAIGovernanceApprove, a.aiGovernanceApprovalOptions)
 	a.console("GET /api/ai-governance/exceptions", permDevicesRead, a.aiGovernanceExceptions)
 	a.sessionOnly("POST /api/ai-governance/exceptions", permAIGovernanceApprove, a.approveAIGovernanceException)
 	a.sessionOnly("POST /api/ai-governance/exceptions/{id}/revoke", permAIGovernanceApprove, a.revokeAIGovernanceException)
-	a.console("GET /api/ai-governance/history", permPolicyManage, a.aiGovernanceHistory)
+	a.console("GET /api/ai-governance/history", "governance.read", a.aiGovernanceHistory)
 }
 func (a *App) aiGovernancePolicy(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	if err := requireIndividual(r); err != nil {
@@ -449,7 +449,7 @@ func readAIGovernanceExceptions(ctx context.Context, tx pgx.Tx, org string, devi
 	return items, rows.Err()
 }
 func (a *App) aiGovernanceExceptions(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	if !hasPermission(s.Permissions, permPolicyManage) && !hasPermission(s.Permissions, permAIGovernanceApprove) {
+	if !hasPermission(s.Permissions, "governance.read") && !hasPermission(s.Permissions, permAIGovernanceApprove) {
 		return forbidden()
 	}
 	if err := discoveryDetails(r, s); err != nil {

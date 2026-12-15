@@ -149,7 +149,7 @@ func setupProjectionFixtureKey(t *testing.T, p *projectionFixture) {
 	t.Helper()
 	f := p.observabilityFixture
 	p.sessions["owner"], p.csrfs["owner"] = f.owner, f.csrf
-	w := f.call("POST", "/api/profile/api-keys", map[string]any{"name": "projection audit", "expires_in_days": 30, "permissions": permissionCatalog}, f.csrf)
+	w := f.call("POST", "/api/profile/api-keys", map[string]any{"name": "projection audit", "expires_in_days": 30, "permissions": availableKeyScopes()}, f.csrf)
 	requireHTTP(t, w, 201)
 	var created struct {
 		Secret string `json:"secret"`
@@ -222,6 +222,23 @@ func (p *projectionFixture) routes() []projectionRoute {
 		{pattern: "GET /api/session", path: "/api/session", expect: 200},
 		{pattern: "GET /api/profile", path: "/api/profile", expect: 200},
 		{pattern: "PUT /api/profile", exempt: "mutation of the caller's own profile"},
+		{pattern: "GET /api/permissions/catalog", path: "/api/permissions/catalog"},
+		{pattern: "GET /api/roles/templates", path: "/api/roles/templates"},
+		{pattern: "GET /api/profile/permissions", path: "/api/profile/permissions"},
+		{pattern: "GET /api/members/{id}/permissions", path: "/api/members/11111111-1111-4111-8111-111111111111/permissions"},
+		{pattern: "GET /api/roles/{name}/impact", path: "/api/roles/viewer/impact"},
+		{pattern: "GET /api/organization/api-keys", path: "/api/organization/api-keys"},
+		{pattern: "DELETE /api/organization/api-keys/{id}", exempt: "mutation"},
+		{pattern: "GET /api/reports/export", path: "/api/reports/export?breakdown=teams"},
+		{pattern: "GET /api/dlp/draft", path: "/api/dlp/draft"},
+		{pattern: "PUT /api/dlp/draft", exempt: "mutation"},
+		{pattern: "POST /api/dlp/draft/publish", exempt: "mutation"},
+		{pattern: "GET /api/devices/{id}/dlp/draft", path: "/api/devices/11111111-1111-4111-8111-111111111111/dlp/draft"},
+		{pattern: "PUT /api/devices/{id}/dlp/draft", exempt: "mutation"},
+		{pattern: "POST /api/devices/{id}/dlp/draft/publish", exempt: "mutation"},
+		{pattern: "GET /api/groups/{id}/dlp/draft", path: "/api/groups/11111111-1111-4111-8111-111111111111/dlp/draft"},
+		{pattern: "PUT /api/groups/{id}/dlp/draft", exempt: "mutation"},
+		{pattern: "POST /api/groups/{id}/dlp/draft/publish", exempt: "mutation"},
 		{pattern: "GET /api/overview", path: "/api/overview", expect: 200},
 		{pattern: "GET /api/events", path: "/api/events", expect: 200},
 		{pattern: "GET /api/devices", path: "/api/devices", expect: 200},

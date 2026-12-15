@@ -34,12 +34,12 @@ func initializeDeviceGroups(ctx context.Context, tx pgx.Tx, role string) error {
 }
 
 func (a *App) registerDeviceGroupRoutes() {
-	a.console("GET /api/groups", permDevicesRead, a.deviceGroups)
-	a.console("POST /api/groups", permDevicesManage, a.createDeviceGroup)
-	a.console("PUT /api/groups/{id}", permDevicesManage, a.updateDeviceGroup)
-	a.console("DELETE /api/groups/{id}", permDevicesManage, a.deleteDeviceGroup)
-	a.console("PUT /api/devices/{id}/group", permDevicesManage, a.assignDeviceGroup)
-	a.console("GET /api/groups/{id}/shadow", permPolicyManage, a.groupShadowSettings)
+	a.console("GET /api/groups", "groups.read", a.deviceGroups)
+	a.console("POST /api/groups", "groups.manage", a.createDeviceGroup)
+	a.console("PUT /api/groups/{id}", "groups.manage", a.updateDeviceGroup)
+	a.console("DELETE /api/groups/{id}", "groups.manage", a.deleteDeviceGroup)
+	a.console("PUT /api/devices/{id}/group", "devices.assign_group", a.assignDeviceGroup)
+	a.console("GET /api/groups/{id}/shadow", "policy.read", a.groupShadowSettings)
 	a.console("PUT /api/groups/{id}/shadow", permPolicyManage, a.putGroupShadow)
 }
 

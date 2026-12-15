@@ -33,18 +33,18 @@ func (a *App) registerInstallerRoutes() {
 	// One durable deployment key per organization replaces the short-lived,
 	// per-platform installation package. The download names the platform; the key
 	// names the organization.
-	a.console("GET /api/deployment-key", permInstallersManage, a.organizationKey)
-	a.console("POST /api/deployment-key/rotate", permInstallersManage, a.rotateOrganizationKey)
-	a.console("POST /api/deployment-key/revoke", permInstallersManage, a.revokeOrganizationKey)
-	a.console("GET /api/installer/{platform}", permInstallersManage, a.downloadInstaller)
-	a.sessionOnly("POST /api/installer/windows/package", permInstallersManage, a.downloadWindowsPackage)
-	a.sessionOnly("POST /api/installer/windows/provision", permInstallersManage, a.downloadWindowsProvision)
-	a.console("GET /api/installer/windows/script", permInstallersManage, a.downloadWindowsScript)
+	a.console("GET /api/deployment-key", "deployment_keys.read", a.organizationKey)
+	a.console("POST /api/deployment-key/rotate", "deployment_keys.rotate", a.rotateOrganizationKey)
+	a.console("POST /api/deployment-key/revoke", "deployment_keys.revoke", a.revokeOrganizationKey)
+	a.console("GET /api/installer/{platform}", "installers.download", a.downloadInstaller)
+	a.sessionOnly("POST /api/installer/windows/package", "installers.download", a.downloadWindowsPackage)
+	a.sessionOnly("POST /api/installer/windows/provision", "installers.download", a.downloadWindowsProvision)
+	a.console("GET /api/installer/windows/script", "installers.download", a.downloadWindowsScript)
 	if Edition == "commercial" {
 		// Reached from an organization's own page, without switching session into it.
-		a.console("GET /api/organizations/{id}/deployment-key", permInstallersManage, a.organizationKey)
-		a.console("POST /api/organizations/{id}/deployment-key/rotate", permInstallersManage, a.rotateOrganizationKey)
-		a.console("POST /api/organizations/{id}/deployment-key/revoke", permInstallersManage, a.revokeOrganizationKey)
+		a.console("GET /api/organizations/{id}/deployment-key", "deployment_keys.read", a.organizationKey)
+		a.console("POST /api/organizations/{id}/deployment-key/rotate", "deployment_keys.rotate", a.rotateOrganizationKey)
+		a.console("POST /api/organizations/{id}/deployment-key/revoke", "deployment_keys.revoke", a.revokeOrganizationKey)
 	}
 	a.mux.HandleFunc("POST /v2/install", func(w http.ResponseWriter, r *http.Request) {
 		if err := a.installEndpoint(w, r); err != nil {

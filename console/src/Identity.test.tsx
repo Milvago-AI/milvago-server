@@ -232,7 +232,7 @@ describe('Identity: profile, member account types and LDAP directory', () => {
 
   it('no longer shows the MFA link or checkbox on settings, and the PUT body omits require_mfa', async () => {
     window.location.hash = '#settings';
-    const ownerSession: Session = { ...session, organization: { ...session.organization, role: 'owner' } };
+    const ownerSession: Session = { ...session, permissions: [...basePermissions, 'organizations.manage', 'retention.manage', 'retention.read'], organization: { ...session.organization, role: 'owner' } };
     const fetchMock = serve({ '/api/settings': settingsBase }, (url, init) => {
       if (url === '/api/session') return reply(ownerSession);
       if (url === '/api/settings' && init?.method === 'PUT') return reply(settingsBase);

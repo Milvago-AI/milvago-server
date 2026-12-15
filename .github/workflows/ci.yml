@@ -197,6 +197,12 @@ jobs:
           docker restart "$FIXTURE_DATABASE_CONTAINER"
       - run: go run ../scripts/discovery-fixture.go
         working-directory: server
+      - name: Check permission migrations, concurrency and tenant isolation on PostgreSQL 19
+        working-directory: server
+        run: >-
+          go test -race ./internal/app
+          -run '^(TestRoleRevisionAndFreshnessIntegration|TestAccessMigrationOnlyExpandsOnce|TestAccessConcurrentRoleRevisions|TestAccessDraftPublication|TestAccessUpgradeAndTenantIsolation|TestPrivacyConcurrentSessionWithdrawal|TestPrivacyConcurrentRoleWithdrawal|TestPrivacyAPIKeyLockOrder)$'
+          -count=1 -timeout=10m -v
       - name: Verify native privacy pins and migration admission
         run: go test -race ./internal/app -run '^TestIdentityBindingNative|^TestIdentityBindingProtocol|^TestIdentityBindingIngest|^TestProductionConversationCustody' -count=1 -timeout=10m
         working-directory: server

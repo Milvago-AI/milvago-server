@@ -64,6 +64,7 @@ const utcDate = (offset: number) => new Date(Date.now() + offset * 86400000).toI
 // The server reauthorizes each page; a job identifier is never a download grant.
 export function HistoricalJobs({ only }: { only?: WorkspaceScope }) {
   const { session } = useContext(Context);
+  if(session.access_version&&!session.permissions.includes('history.query'))return null;
   return <HistoricalWorkspace only={only} key={`${session.organization.id}:${session.user.id}:${session.permissions.join(',')}:${Boolean(session.privacy?.aggregate_only)}:${only ?? '*'}`} />;
 }
 

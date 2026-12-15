@@ -94,7 +94,7 @@ func TestHistoricalQueryPermissionRequirementsNeverDefaultToEmptyAuthority(t *te
 		t.Fatal(err)
 	}
 	required := query.requiredPermissions()
-	if len(required) != 3 || required[0] != "events.read" || required[1] != "content.read" || required[2] != "identity.reveal" {
+	if len(required) != 4 || required[0] != "events.read" || required[1] != "history.query" || required[2] != "content.read" || required[3] != "identity.reveal" {
 		t.Fatal("sensitive history lost a permission requirement", required)
 	}
 	for _, family := range []string{"events", "conversations", "inventory", "health", "discovery", "dlp", "audit"} {
@@ -110,7 +110,7 @@ func TestHistoricalQueryPermissionRequirementsNeverDefaultToEmptyAuthority(t *te
 	query.Content = false
 	query.Identity = false
 	query.Family = "inventory"
-	if got := query.requiredPermissions(); len(got) != 3 || got[0] != "policy.manage" || got[1] != "discovery.read" || got[2] != "devices.read" {
+	if got := query.requiredPermissions(); len(got) != 4 || got[0] != "policy.manage" || got[1] != "history.query" || got[2] != "discovery.read" || got[3] != "devices.read" {
 		t.Fatal("AI inventory weakened its normal route permission", got)
 	}
 }

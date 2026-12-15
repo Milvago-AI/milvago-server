@@ -43,6 +43,9 @@ func (a *App) saveShadowFilter(w http.ResponseWriter, r *http.Request, tx pgx.Tx
 	if e := decode(w, r, &body); e != nil {
 		return e
 	}
+	if body.Shared && !hasPermission(s.Permissions, "filters.share") {
+		return forbidden()
+	}
 	if !validMetadata(body.Name, 120) {
 		return bad("A filter name must contain 1 to 120 characters.")
 	}
@@ -215,23 +218,23 @@ func (a *App) registerShadowRoutes() {
 	a.mux.HandleFunc("DELETE /v2/identity", a.unbindDeviceAssociation)
 	a.mux.HandleFunc("GET /auth/device", a.deviceAssociation)
 	a.mux.HandleFunc("POST /auth/device", a.deviceAssociation)
-	a.console("GET /api/shadow/settings", permPolicyManage, a.shadowSettings)
+	a.console("GET /api/shadow/settings", "policy.read", a.shadowSettings)
 	a.console("PUT /api/shadow/settings", permPolicyManage, a.putShadowSettings)
-	a.console("GET /api/devices/{id}/shadow", permPolicyManage, a.deviceShadow)
+	a.console("GET /api/devices/{id}/shadow", "policy.read", a.deviceShadow)
 	a.console("PUT /api/devices/{id}/shadow", permPolicyManage, a.putDeviceShadow)
 	a.console("GET /api/shadow/events", permEventsRead, a.shadowEvents)
 	a.console("GET /api/shadow/events/{id}", permEventsRead, a.shadowEventDetail)
-	a.console("GET /api/shadow/conversations", permEventsRead, a.shadowConversations)
+	a.console("GET /api/shadow/conversations", "conversations.read", a.shadowConversations)
 	// The thread key is a query parameter, not a path segment: a conversation
 	// identifier comes from the AI platform, is not a UUID, and can hold
 	// characters a path would have to escape.
-	a.console("GET /api/shadow/conversation", permEventsRead, a.shadowConversation)
-	a.console("GET /api/shadow/cartography", permEventsRead, a.cartography)
+	a.console("GET /api/shadow/conversation", "conversations.read", a.shadowConversation)
+	a.console("GET /api/shadow/cartography", "cartography.read", a.cartography)
 	a.console("GET /api/shadow/filters", permEventsRead, a.savedShadowFilters)
 	a.console("POST /api/shadow/filters", permEventsRead, a.saveShadowFilter)
 	a.console("PUT /api/shadow/filters/{id}", permEventsRead, a.saveShadowFilter)
 	a.console("DELETE /api/shadow/filters/{id}", permEventsRead, a.deleteShadowFilter)
-	a.console("GET /api/shadow/export", permEventsRead, a.shadowExport)
+	a.console("GET /api/shadow/export", "exports.create", a.shadowExport)
 	// Reading prompt content is `content.read`, held through a role like every other
 	// permission (product decision, 2026-09-15); there is no longer a per-member grant to
 	// register here.

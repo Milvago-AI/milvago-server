@@ -4,7 +4,7 @@ import { saveBlob, WINDOWS_PACKAGE_NAME, WINDOWS_PACKAGE_PATH } from './download
 import { secondFactorRequired, verifySecondFactor } from './secondFactor';
 import type { DeploymentKey, Platform, Settings } from './api';
 import type { ShadowSettings } from './shadow/types';
-import { Card, Context, DateValue, Dialog, ErrorNotice, Icon, Loading, Notice, ResourceView, Status, useMutation, useResource, useText } from './ui';
+import { can, Card, Context, DateValue, Dialog, ErrorNotice, Icon, Loading, Notice, ResourceView, Status, useMutation, useResource, useText } from './ui';
 
 /** Fixed, non-attacker-influenced download filenames: never interpolate a server-provided field
  * directly into a filename. Anything other than the two known platforms falls back to a generic safe name. */
@@ -197,7 +197,7 @@ function InstallerDialogBody({
  * it has bought; what they can do is replace it or withdraw it. */
 export function DeploymentKeyPanel({ organization }: Readonly<{ organization?: string }>) {
   const t = useText();
-  const base = organization ? `/api/organizations/${encodeURIComponent(organization)}/deployment-key` : '/api/deployment-key';
+  const {session}=useContext(Context); const base = organization ? `/api/organizations/${encodeURIComponent(organization)}/deployment-key` : '/api/deployment-key';
   const resource = useResource<{ key: DeploymentKey | null }>(base);
   const mutation = useMutation();
   const [confirming, setConfirming] = useState<'rotate' | 'revoke'>();
@@ -242,8 +242,8 @@ export function DeploymentKeyPanel({ organization }: Readonly<{ organization?: s
               </Notice>
             ) : (
               <div className="actions">
-                <button className="button secondary" disabled={mutation.pending} onClick={() => setConfirming('rotate')}>{data.key ? t("rotate") : t("generateAKey")}</button>
-                {data.key && <button className="button danger" disabled={mutation.pending} onClick={() => setConfirming('revoke')}>{t("revoke")}</button>}
+                <button className="button secondary" disabled={mutation.pending||!can(session,"deployment_keys.rotate")} onClick={() => setConfirming('rotate')}>{data.key ? t("rotate") : t("generateAKey")}</button>
+                {data.key && <button className="button danger" disabled={mutation.pending||!can(session,"deployment_keys.revoke")} onClick={() => setConfirming('revoke')}>{t("revoke")}</button>}
               </div>
             )}
           </div>

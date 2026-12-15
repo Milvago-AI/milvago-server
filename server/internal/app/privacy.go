@@ -337,6 +337,9 @@ func requireIndividual(r *http.Request) error {
 	return nil
 }
 func (a *App) requireFreshMFA(r *http.Request, tx pgx.Tx, s *Session) error {
+	return freshMembershipMFA(r, tx, s)
+}
+func freshMembershipMFA(r *http.Request, tx pgx.Tx, s *Session) error {
 	// Never a credential acting without a person at the keyboard: a key, or an access
 	// token whose session row carries the token's auth_time as a verification time.
 	if s.APIKeyID != "" || s.tokenAuth || !s.MFA || len(s.TokenHash) == 0 {
@@ -617,6 +620,9 @@ func protectShadow(r *http.Request, tx pgx.Tx, v *ShadowEventView) error {
 	p := privacyFor(r)
 	if p == nil {
 		return errors.New(msgPrivacyContextMissing)
+	}
+	if !canReadDecisions(r) {
+		v.DLP = nil
 	}
 	// The sealed name travelled with the row: every read path already joins `devices d`
 	// (shadowProjection selects d.hostname_ciphertext), so there is no per-row lookup
@@ -1212,8 +1218,8 @@ func (a *App) privateDevices(w http.ResponseWriter, r *http.Request, tx pgx.Tx, 
 	return nil
 }
 func (a *App) registerPrivacyRoutes() {
-	a.console("GET /api/privacy", "", a.getPrivacy)
-	a.sessionOnly("PUT /api/privacy", permSettingsManage, a.putPrivacy)
+	a.console("GET /api/privacy", "privacy.read", a.getPrivacy)
+	a.sessionOnly("PUT /api/privacy", "privacy.manage", a.putPrivacy)
 	a.sessionOnly("POST /api/subjects/{id}/reveal", permIdentityReveal, a.revealIdentity)
 	// Erasure has no console screen and that is deliberate, not an oversight: it is an
 	// irreversible act performed on request, reached with a session credential and a
@@ -1225,7 +1231,7 @@ func (a *App) registerPrivacyRoutes() {
 	// and never a plaintext identity.
 	a.sessionOnly("DELETE /api/subjects/{id}", permIdentityErase, a.eraseIdentity)
 	a.sessionOnly("GET /api/subjects/{id}/erasure", permIdentityErase, a.getIdentityErasureStatus)
-	a.sessionOnly("POST /api/privacy/alias-key/rotate", permIdentityErase, a.rotateAliasKey)
+	a.sessionOnly("POST /api/privacy/alias-key/rotate", "identity.rotate", a.rotateAliasKey)
 	a.console("GET /api/shadow/aggregate", permReportsAggregate, a.aggregateReports)
 }
 
