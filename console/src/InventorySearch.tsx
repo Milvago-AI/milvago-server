@@ -1,7 +1,8 @@
 import { useContext, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Card, Context, can, DateValue, Empty, ErrorNotice, readOnly, ResourceView, useMutation, useResource, useText } from './ui';
+import { Card, Context, can, CurrentPresenceNotice, DateValue, Empty, ErrorNotice, readOnly, ResourceView, useMutation, useText } from './ui';
 import { ReachedByDialog } from './DiscoveryPage';
+import { PreparationNotice, usePreparedResource } from './preparedResource';
 import { EventFilters } from './shadow/EventFilters';
 import type { Criteria } from './shadow/types';
 
@@ -20,7 +21,7 @@ export function inventoryFromHash(): Criteria {
   return result;
 }
 type Item = { family: 'application' | 'platform' | 'candidate'; id: string; name: string; vendor: string; type: string; devices: number | null; observations: number; states: string[]; status: string; last_seen: string; promotable?: boolean; accounts?: number; blocked?: number };
-type Page = { items: Item[]; total: number; next_cursor: string; discovery_enabled?: boolean };
+type Page = { items: Item[]; total: number; next_cursor: string; discovery_enabled?: boolean; window_days?: number };
 type Selection = { type: 'application'; id: string; name: string };
 const stateLabels = { indication: 'discoveryIndication', installed: 'discoveryInstalled', executed: 'discoveryExecuted', interface_recognized: 'discoveryInterface', presence: 'inventoryPresence', new: 'discoveryReview', review: 'discoveryReview', authorized: 'discoveryAuthorized', unauthorized: 'discoveryUnauthorized', false_positive: 'discoveryFalsePositive', ignored: 'detectionIgnore', promoted: 'catalogPromoteCandidate' } as const;
 function validPage(data: Page) {
@@ -39,7 +40,7 @@ export function InventorySearch({ select, nativeDetail }: Readonly<{ select: (va
   const [native, setNative] = useState<string>();
   const scope = serializeInventory(criteria);
   const cursor = cursors[cursors.length - 1];
-  const resource = useResource<Page>(`/api/discovery/inventory?${scope}${scope ? '&' : ''}limit=50${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}`);
+  const resource = usePreparedResource<Page>(`/api/discovery/inventory?${scope}${scope ? '&' : ''}limit=50${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}`);
   const manage = can(session, 'policy.manage');
   const mutation = useMutation();
   const reload = useRef(resource.reload); reload.current = resource.reload;
@@ -71,7 +72,9 @@ export function InventorySearch({ select, nativeDetail }: Readonly<{ select: (va
     <EventFilters criteria={criteria} change={change} configuration={{ fields, operators: inventoryOperators, label: t('inventorySearch'), placeholder: t('inventorySearchPlaceholder'), help: t('inventorySearchHelp'), example: 'app:(claude|cursor) device:^LT-COM environment:host|wsl', period: false }}/>
     <Card title={t('discoverySoftwareServices')} description={t('inventorySearchScope')} actions={resource.data && validPage(resource.data) ? <span className="muted" role="status">{t('resultsCount', [resource.data.total])}</span> : undefined}>
       <ErrorNotice error={mutation.error}/>
+      {resource.preparing && <PreparationNotice/>}
       <ResourceView resource={resource}>{data => !validPage(data) ? <ErrorNotice error={new Error('Invalid inventory response')} retry={resource.reload}/> : <>
+        <CurrentPresenceNotice days={data.window_days}/>
         {!data.items.length ? <Empty title={t('discoveryNoObservation')}>{t('inventoryNoMatch')}{manage && <p><a className="text-link" href="#shadow?area=platforms">{t(data.discovery_enabled === false ? 'discoveryDisabledHint' : data.discovery_enabled === true ? 'discoveryEnabledEmptyHint' : 'discoveryEmptyHint')}</a></p>}</Empty> : <div className="table-scroll discovery-table"><table><thead><tr>
           <th>{t('application')}</th><th>{t('type')}</th><th>{t('vendor')}</th><th>{t('discoveryEvidence')}</th><th>{t('devices')}</th><th>{t('aiGovTechnicalReview')}</th><th>{t('lastObservation')}</th>{manage && <th>{t('actions')}</th>}
         </tr></thead><tbody>{data.items.map(row => {

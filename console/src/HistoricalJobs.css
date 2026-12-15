@@ -1,0 +1,19 @@
+.historical-workspace .historical-lookup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+  padding: 0 20px 16px;
+}
+.historical-workspace .historical-lookup label { flex: 1 1 280px; }
+.historical-workspace > p { margin: 0 20px 20px; }
+.object-drawer .historical-form {
+  display: grid;
+  gap: var(--dialog-gap, 16px);
+  padding: var(--dialog-padding, 24px);
+}
+.historical-form > p { margin: 0; }
+.historical-pagination { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+.historical-results .table-scroll { max-width: 100%; }
+.historical-results table { width: max-content; min-width: 100%; table-layout: auto; }
+.historical-results th, .historical-results td { white-space: nowrap; word-break: normal; overflow-wrap: normal; }

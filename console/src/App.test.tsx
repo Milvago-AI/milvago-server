@@ -31,6 +31,29 @@ beforeEach(() => {
   Object.defineProperty(HTMLDialogElement.prototype, 'close', { configurable: true, value() { this.removeAttribute('open'); } });
 });
 describe('Console workflows', () => {
+  it('edits three-year event retention and preserves the audit retention setting', async () => {
+    window.location.hash = '#settings';
+    const initial = { ...confirmedSettings, audit_retention_days: 1000 };
+    let saved: Record<string, unknown> | undefined;
+    serve({ '/api/settings': initial }, (url, init) => {
+      if (url === '/api/session') return reply({ ...session, organization: { ...session.organization, role: 'owner' } });
+      if (url === '/api/settings' && init?.method === 'PUT') {
+        saved = JSON.parse(String(init.body));
+        return reply({ ...initial, ...saved });
+      }
+      return undefined;
+    });
+    render(<App />);
+    const audit = await screen.findByRole('spinbutton', { name: /Conservation de l’audit \(jours\)/ });
+    const event = screen.getByRole('spinbutton', { name: /Conservation des événements/ });
+    expect(audit).toHaveValue(1000);
+    expect(audit).toHaveAttribute('min', '730');
+    expect(audit).toHaveAttribute('max', '1095');
+    expect(event).toHaveAttribute('max', '1095');
+    fireEvent.change(event, { target: { value: '1095' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Enregistrer les paramètres' }));
+    await waitFor(() => expect(saved).toMatchObject({ event_retention_days: 1095, audit_retention_days: 1000 }));
+  });
   it('follows the system without persisting it and prioritizes the shared theme cookie', async () => {
     vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: false }));
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(reply({ error: 'unauthorized' }, 401));

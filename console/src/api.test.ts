@@ -27,3 +27,14 @@ describe('request errors', () => {
     expect(failure).toMatchObject({ status: 500, code: 'request_failed', message: 'HTTP 500' });
   });
 });
+
+it('sends an explicit idempotency key alongside the existing CSRF and credential policy', async () => {
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 202 }));
+  try {
+    await request('/api/history/jobs', { method: 'POST', body: { v: 1 }, csrf: 'synthetic-csrf', idempotencyKey: 'synthetic-request' });
+    expect(fetcher).toHaveBeenCalledWith('/api/history/jobs', expect.objectContaining({
+      credentials: 'same-origin', cache: 'no-store', method: 'POST',
+      headers: expect.objectContaining({ 'Idempotency-Key': 'synthetic-request', 'X-CSRF-Token': 'synthetic-csrf', 'Content-Type': 'application/json' }),
+    }));
+  } finally { fetcher.mockRestore(); }
+});
