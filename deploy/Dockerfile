@@ -11,7 +11,7 @@ RUN cargo test --locked && cargo build --release --locked --target wasm32-unknow
 
 FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS ui
 WORKDIR /build/console
-RUN node -e 'if (process.versions.node !== "26.14.0") process.exit(1)'
+RUN node -e 'if (process.versions.node !== "26.15.0") process.exit(1)'
 COPY console/package*.json ./
 RUN npm ci --ignore-scripts
 COPY console/ ./

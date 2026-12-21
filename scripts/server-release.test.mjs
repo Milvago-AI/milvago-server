@@ -12,6 +12,15 @@ const sourceFiles = collectPublicInstallationSource(sourceRoot, 'a'.repeat(40));
 const sourceMarkers = "SOURCE_FILES='@SOURCE_FILES@'\n@SOURCE_BOOTSTRAP_WORKERS@\ncat <<'MILVAGO_PUBLIC_SOURCE_NODE_1'\n@SOURCE_BOOTSTRAP_NODE@\nMILVAGO_PUBLIC_SOURCE_NODE_1\n";
 import { releaseVersion, releaseImage, releaseBackupImage, releaseIdentityImage, backupReleaseMetadata, identityReleaseMetadata, newerVersion, renderInstaller, unpublishedWorkflowRecovery, requiresRelease } from './server-release.mjs';
 
+test('the console build checks the Node version from its pinned image', () => {
+  const dockerfile = readFileSync(join(sourceRoot, 'deploy/Dockerfile'), 'utf8');
+  const stage = dockerfile.match(/^FROM node:(\d+\.\d+\.\d+)-[^@\s]+@sha256:[a-f0-9]{64} AS ui\r?\n([\s\S]*?)(?=^FROM )/m);
+  assert.ok(stage, 'expected a digest-pinned Node image for the console');
+  const guard = stage[2].match(/^RUN node -e 'if \(process\.versions\.node !== "(\d+\.\d+\.\d+)"\) process\.exit\(1\)'$/m);
+  assert.ok(guard, 'expected a Node version check in the console stage');
+  assert.equal(guard[1], stage[1]);
+});
+
 test('release versions exclude floating tags and ambiguous versions', () => {
   assert.equal(releaseVersion('1.0.0\n'),'1.0.0');
   for(const input of ['latest','1.0','v1.0.0','01.0.0','1.0.0-dev','1.0.0\n2.0.0']) assert.throws(()=>releaseVersion(input));
