@@ -466,6 +466,7 @@ describe('Console workflows', () => {
     expect(screen.queryByText('Aucun poste ne correspond')).not.toBeInTheDocument();
   });
   it('changes the language from the profile form only, and the theme from the sidebar', async () => {
+    vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: true }));
     // The sidebar lost its language control (product decision, 2026-09-11): the user
     // block at its foot leads to the profile, whose form saves the language on the
     // account. The sidebar keeps the theme toggle and sign-out.
@@ -473,6 +474,8 @@ describe('Console workflows', () => {
     // An explicit browser choice, so that going back to "default" below has to be
     // applied and not merely left alone: with the sidebar shortcut gone, the
     // account language is the only thing the profile save changes.
+    // The test clicks the light-mode toggle even on a light system.
+    document.cookie = 'milvago_theme=dark;Path=/;SameSite=Lax';
     localStorage.setItem('milvago.language', 'fr');
     let accountLanguage = '';
     serve({ '/api/overview': { period_hours: 24, events: 0, navigations: 0, blocked: 0, devices: 0, active_devices: 0, providers: [], timeline: [] }, '/api/profile/api-keys': { items: [], content_access_available: false }, '/api/profile': profile }, (url, init) => {

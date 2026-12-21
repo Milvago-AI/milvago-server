@@ -18,7 +18,7 @@ Direct modules: the `require` entries in `server/go.mod` without `// indirect`.
 | github.com/tetratelabs/wazero | v1.12.0 | Apache-2.0 |
 | github.com/prometheus/client_golang | v1.25.0 | Apache-2.0 |
 | go.yaml.in/yaml/v3 | v3.0.6 | MIT AND Apache-2.0 |
-| golang.org/x/crypto | v0.60.0 | BSD-3-Clause |
+| golang.org/x/crypto | v0.62.0 | BSD-3-Clause |
 | golang.org/x/oauth2 | v0.38.0 | BSD-3-Clause |
 | golang.org/x/sys | v0.51.0 | BSD-3-Clause |
 
@@ -31,19 +31,19 @@ Versions are the exact pins declared there, as resolved in `console/package-lock
 |---|---|---|---|
 | react | 19.3.1 | MIT | runtime |
 | react-dom | 19.3.1 | MIT | runtime |
-| lucide-react | 1.89.0 | ISC | runtime |
-| @fontsource-variable/inter | 5.3.1 | OFL-1.1 | runtime |
+| lucide-react | 1.92.0 | ISC | runtime |
+| @fontsource-variable/inter | 5.3.2 | OFL-1.1 | runtime |
 | @testing-library/jest-dom | 8.0.0 | MIT | dev |
 | @testing-library/react | 16.3.3 | MIT | dev |
-| @testing-library/user-event | 14.6.14 | MIT | dev |
-| @types/node | 26.6.11 | MIT | dev |
-| @types/react | 19.3.3 | MIT | dev |
+| @testing-library/user-event | 14.6.15 | MIT | dev |
+| @types/node | 26.6.12 | MIT | dev |
+| @types/react | 19.3.4 | MIT | dev |
 | @types/react-dom | 19.3.0 | MIT | dev |
 | @vitejs/plugin-react | 6.3.1 | MIT | dev |
 | @vitest/coverage-v8 | 5.1.2 | MIT | dev |
-| jsdom | 31.0.1 | MIT | dev |
+| jsdom | 31.3.0 | MIT | dev |
 | typescript | 7.0.2 | Apache-2.0 | dev |
-| vite | 8.4.2 | MIT | dev |
+| vite | 8.4.4 | MIT | dev |
 | vitest | 5.1.2 | MIT | dev |
 
 ## Shared DLP engine (`dlp-engine/`)
@@ -69,10 +69,10 @@ by `deploy/Dockerfile` (build stages and the shipped base).
 | Image | Tag | License | Role |
 |---|---|---|---|
 | postgres | 19.0-trixie | PostgreSQL License | compose service (database) |
-| axllent/mailpit | v1.34.1 | MIT | compose service (mail) |
-| quay.io/keycloak/keycloak | 26.8.2-4 | Apache-2.0 | compose service (identity) |
+| axllent/mailpit | v1.35.1 | MIT | compose service (mail) |
+| quay.io/keycloak/keycloak | 26.8.3-0 | Apache-2.0 | compose service (identity) |
 | caddy | 2.11.4-alpine | Apache-2.0 | private installer gateway (pinned by digest) |
-| node | 26.14.0-trixie-slim | MIT | build stage (console) |
+| node | 26.15.0-trixie-slim | MIT | build stage (console) |
 | rust | 1.100.1-trixie | MIT OR Apache-2.0 | build stage (DLP) |
 | golang | 1.27.5-trixie | BSD-3-Clause | build stage (server) |
 | gcr.io/distroless/static-debian13 | nonroot | Apache-2.0 | shipped base |

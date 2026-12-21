@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useState } from 'react';
 import { ApiError, request } from './api';
 import { Context, ErrorNotice, useText } from './ui';
 import { secondFactorRequired } from './secondFactor';
@@ -67,7 +67,9 @@ export function HistoricalEventContent({ job, page, device, event, conversation,
     }).catch(failure => { if (!controller.signal.aborted) setError(failure); }).finally(() => window.clearTimeout(timeout));
     return () => { controller.abort(); window.clearTimeout(timeout); };
   }, [job, page, device, event, conversation?.row, conversation?.ordinal]);
-  useEffect(() => {
+  // Keep the blur handler in sync with the committed verification notice
+  // before the user can open its link or change tabs.
+  useLayoutEffect(() => {
     const hide = () => { setValue(undefined); if (!secondFactorRequired(error)) close(); };
     const visibility = () => { if (document.visibilityState !== 'visible') hide(); };
     const remaining = value?.content_expires_at ? Date.parse(value.content_expires_at) - Date.now() : undefined;
