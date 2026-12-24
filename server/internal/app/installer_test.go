@@ -147,6 +147,7 @@ type installerBootstrapFixture struct {
 	org       string
 	owner     *http.Cookie
 	csrf      string
+	platform  string
 }
 
 func newInstallerBootstrapFixture(t *testing.T) installerBootstrapFixture {
@@ -254,11 +255,11 @@ func (f installerBootstrapFixture) provision(t *testing.T, tenant string) Instal
 		t.Fatal(e)
 	}
 	defer tx.Rollback(ctx)
-	p, e := a.installerProvision(ctx, tx, tenant, "windows")
+	p, e := a.installerProvision(ctx, tx, tenant, f.platformName())
 	if e != nil {
 		t.Fatal(e)
 	}
-	if len(p.BootstrapToken) != 43 || p.Edition != Edition || p.Platform != "windows" || p.UpdatePublicKey == "" {
+	if len(p.BootstrapToken) != 43 || p.Edition != Edition || p.Platform != f.platformName() || p.UpdatePublicKey == "" {
 		t.Fatal("deployment provision malformed")
 	}
 	return p
@@ -345,7 +346,7 @@ func (f installerBootstrapFixture) testRetry(t *testing.T) {
 	var e error
 	f.setApproval(t, "automatic")
 	token := f.provision(t, org).BootstrapToken
-	body := installerRequest("11111111-1111-4111-8111-111111111111")
+	body := f.request("11111111-1111-4111-8111-111111111111")
 	w := f.call(t, "POST", "/v2/install", body, nil, "", token)
 	requireHTTP(t, w, 201)
 	var first map[string]string
@@ -365,20 +366,34 @@ func (f installerBootstrapFixture) testRetry(t *testing.T) {
 	forged = body
 	forged.Hostname = "changed-host"
 	requireHTTP(t, f.call(t, "POST", "/v2/install", forged, nil, "", token), 401)
+	for _, platform := range []string{"windows", "linux", "macos"} {
+		if platform == body.Platform {
+			continue
+		}
+		forged = body
+		forged.Platform = platform
+		requireHTTP(t, f.call(t, "POST", "/v2/install", forged, nil, "", token), 401)
+	}
+	forged = body
+	forged.Version = "0.3.1"
+	requireHTTP(t, f.call(t, "POST", "/v2/install", forged, nil, "", token), 401)
+	forged = body
+	forged.Capabilities = []string{"browser.conversation"}
+	requireHTTP(t, f.call(t, "POST", "/v2/install", forged, nil, "", token), 401)
 	tx, e := tenantTx(ctx, db, org)
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer tx.Rollback(ctx)
-	var sealedToken, sealedCredential, kind string
-	if e = tx.QueryRow(ctx, `SELECT p.secret_ciphertext,i.credential_ciphertext,d.kind FROM installer_profiles p JOIN installer_installations i ON i.profile_id=p.id JOIN devices d ON d.id=i.device_id WHERE i.installation_id=$1`, body.InstallationID).Scan(&sealedToken, &sealedCredential, &kind); e != nil {
+	var sealedToken, sealedCredential, kind, platform string
+	if e = tx.QueryRow(ctx, `SELECT p.secret_ciphertext,i.credential_ciphertext,d.kind,d.platform FROM installer_profiles p JOIN installer_installations i ON i.profile_id=p.id JOIN devices d ON d.id=i.device_id WHERE i.installation_id=$1`, body.InstallationID).Scan(&sealedToken, &sealedCredential, &kind, &platform); e != nil {
 		t.Fatal(e)
 	}
 	expected := "browser"
 	if Edition == "commercial" {
 		expected = "native"
 	}
-	if kind != expected || strings.Contains(sealedToken, token) || strings.Contains(sealedCredential, first["credential"]) {
+	if kind != expected || platform != body.Platform || strings.Contains(sealedToken, token) || strings.Contains(sealedCredential, first["credential"]) {
 		t.Fatal("installation storage or composition invalid")
 	}
 	tx.Rollback(ctx)
@@ -392,7 +407,7 @@ func (f installerBootstrapFixture) testApproval(t *testing.T) {
 	var e error
 	f.setApproval(t, "manual")
 	token := f.provision(t, org).BootstrapToken
-	body := installerRequest("66666666-6666-4666-8666-666666666666")
+	body := f.request("66666666-6666-4666-8666-666666666666")
 	w := f.call(t, "POST", "/v2/install", body, nil, "", token)
 	requireHTTP(t, w, 201)
 	var created map[string]string
@@ -407,7 +422,7 @@ func (f installerBootstrapFixture) testApproval(t *testing.T) {
 		t.Fatal(e)
 	}
 	if status != "pending" {
-		t.Fatal("manual approval bypassed by the MSI path: " + status)
+		t.Fatal("manual approval bypassed by the installer path: " + status)
 	}
 	tx.Rollback(ctx)
 	// A device awaiting approval still repairs its installation.
@@ -468,7 +483,7 @@ func (f installerBootstrapFixture) testReinstallation(t *testing.T) {
 	org, owner, csrf := f.org, f.owner, f.csrf
 	f.setApproval(t, "manual")
 	token := f.provision(t, org).BootstrapToken
-	body := installerRequest("88888888-8888-4888-8888-888888888888")
+	body := f.request("88888888-8888-4888-8888-888888888888")
 	w := f.call(t, "POST", "/v2/install", body, nil, "", token)
 	requireHTTP(t, w, 201)
 	var device map[string]string
@@ -514,7 +529,7 @@ func (f installerBootstrapFixture) testRotation(t *testing.T) {
 	if before == after {
 		t.Fatal("rotation reused the secret")
 	}
-	body := installerRequest("33333333-3333-4333-8333-333333333333")
+	body := f.request("33333333-3333-4333-8333-333333333333")
 	requireHTTP(t, f.call(t, "POST", "/v2/install", body, nil, "", before), 401)
 	w := f.call(t, "POST", "/v2/install", body, nil, "", after)
 	requireHTTP(t, w, 201)
@@ -546,7 +561,7 @@ func (f installerBootstrapFixture) testRotation(t *testing.T) {
 	if f.read(t, owner, csrf, "/api/deployment-key") != nil {
 		t.Fatal("a restart reissued a deliberately revoked key")
 	}
-	requireHTTP(t, f.call(t, "POST", "/v2/install", installerRequest("44444444-4444-4444-8444-444444444444"), nil, "", third), 401)
+	requireHTTP(t, f.call(t, "POST", "/v2/install", f.request("44444444-4444-4444-8444-444444444444"), nil, "", third), 401)
 	requireHTTP(t, f.call(t, "GET", "/api/installer/windows", nil, owner, csrf, ""), 409)
 	// Devices already installed are untouched by a revocation.
 	requireHTTP(t, f.call(t, "GET", "/v2/policy", nil, nil, "", device["credential"]), 200)
@@ -615,7 +630,7 @@ func (f installerBootstrapFixture) assertChildIsolation(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer tx.Rollback(ctx)
-	if _, e = a.installerProvision(ctx, tx, org, "windows"); e == nil {
+	if _, e = a.installerProvision(ctx, tx, org, f.platformName()); e == nil {
 		t.Fatal("child transaction read the parent key")
 	}
 }
@@ -637,7 +652,7 @@ func (f installerBootstrapFixture) setNetworkEnrollment(t *testing.T, enrollment
 func (f installerBootstrapFixture) enrolNetworkDevice(t *testing.T, token, id string, domains []machineDomain) (int, string) {
 	t.Helper()
 	ctx, db, org := t.Context(), f.db, f.org
-	body := installerRequest(id)
+	body := f.request(id)
 	body.MachineDomains = domains
 	w := f.call(t, "POST", "/v2/install", body, nil, "", token)
 	if w.Code != 201 {

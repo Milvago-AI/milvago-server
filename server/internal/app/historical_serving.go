@@ -173,6 +173,16 @@ func recordHistoricalPurposes(config *Config, session []byte) error {
 	for _, key := range journal {
 		forbidden[sha256.Sum256(key)] = struct{}{}
 	}
+	if len(config.vaultRoot) != 0 {
+		if len(config.vaultRoot) != 32 {
+			return errors.New("invalid vault root")
+		}
+		fingerprint := sha256.Sum256(config.vaultRoot)
+		if _, shared := forbidden[fingerprint]; shared {
+			return errors.New("vault root must be dedicated to the vault")
+		}
+		forbidden[fingerprint] = struct{}{}
+	}
 	config.historicalForbidden = forbidden
 	config.historicalPurposeReady = true
 	return nil

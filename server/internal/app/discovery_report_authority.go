@@ -4,20 +4,22 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 )
 
 type discoveryReportAuthority struct {
-	tx           pgx.Tx
-	organization string
-	device       string
-	catalog      json.RawMessage
+	tx              pgx.Tx
+	organization    string
+	device          string
+	catalog         json.RawMessage
+	completedReplay bool
 }
 
 // Each call takes fresh transaction-scoped authority locks. The caller owns the
 // successful transaction; an unsuccessful call never hands one off.
-func (a *App) lockDiscoveryReportAuthority(r *http.Request, report discoveryReport) (_ *discoveryReportAuthority, err error) {
+func (a *App) lockDiscoveryReportAuthority(r *http.Request, report discoveryReport, pageHash string) (_ *discoveryReportAuthority, err error) {
 	tx, org, device, err := a.deviceTx(r)
 	if err != nil {
 		return nil, err
@@ -92,17 +94,33 @@ func (a *App) lockDiscoveryReportAuthority(r *http.Request, report discoveryRepo
 			return nil, bad("Reserved discovery coverage scope.")
 		}
 	}
+	completedReplay := false
 	if report.RunID != nil {
 		if !uuidPattern.MatchString(*report.RunID) {
 			return nil, bad("Invalid discovery run.")
 		}
-		var active bool
-		if err = tx.QueryRow(r.Context(), `SELECT true FROM discovery_runs WHERE organization_id=$1 AND device_id=$2 AND id=$3 AND status IN ('pending','running') AND expires_at>now() FOR SHARE`, org, device, *report.RunID).Scan(&active); errors.Is(err, pgx.ErrNoRows) {
+		var status string
+		if err = tx.QueryRow(r.Context(), `SELECT status FROM discovery_runs WHERE organization_id=$1 AND device_id=$2 AND id=$3 AND status IN ('pending','running','completed') AND expires_at>now() FOR SHARE`, org, device, *report.RunID).Scan(&status); errors.Is(err, pgx.ErrNoRows) {
 			return nil, apiError{409, "run_not_active", "This collection is no longer active."}
 		} else if err != nil {
 			return nil, err
 		}
+		if status == "completed" {
+			// The final response may have been lost after the run committed.
+			// Only a byte-identical page from the current finalized scan is
+			// eligible. The server-computed digest also binds the run ID.
+			err = tx.QueryRow(r.Context(), `SELECT true FROM discovery_scans
+                WHERE organization_id=$1 AND device_id=$2 AND scope=$3 AND sequence=$4
+                  AND finalized AND pages=$5 AND page_hashes->>($6::text)=$7
+                FOR UPDATE`, org, device, report.Scope, report.Sequence, report.Pages, strconv.Itoa(report.Page), pageHash).Scan(&completedReplay)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, apiError{409, "run_not_active", "This collection is no longer active."}
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	handedOff = true
-	return &discoveryReportAuthority{tx: tx, organization: org, device: device, catalog: catalog}, nil
+	return &discoveryReportAuthority{tx: tx, organization: org, device: device, catalog: catalog, completedReplay: completedReplay}, nil
 }

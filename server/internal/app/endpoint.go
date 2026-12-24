@@ -2,8 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
@@ -14,6 +12,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"milvago/server/internal/agentchannel"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -163,11 +163,15 @@ func (a *App) identifyDevice(r *http.Request) (deviceIdentified, error) {
 		return d, nil
 	}
 	var d deviceIdentified
-	bearer := r.Header.Get("Authorization")
-	if !strings.HasPrefix(bearer, "Bearer ") || len(bearer) != 50 {
-		return d, apiError{401, "device_unauthorized", msgDeviceCredentialRequired}
+	if verified, ok := requestDeviceDigest(r); ok {
+		d.digest = verified
+	} else {
+		bearer := r.Header.Get("Authorization")
+		if !strings.HasPrefix(bearer, "Bearer ") || len(bearer) != 50 {
+			return d, apiError{401, "device_unauthorized", msgDeviceCredentialRequired}
+		}
+		d.digest = hash(strings.TrimPrefix(bearer, "Bearer "))
 	}
-	d.digest = hash(strings.TrimPrefix(bearer, "Bearer "))
 	if cached, ok := a.deviceRouting.get(d.digest, time.Now()); ok {
 		d.org, d.id = cached.organization, cached.device
 	} else {
@@ -190,6 +194,11 @@ func (a *App) identifyDevice(r *http.Request) (deviceIdentified, error) {
 			return d, apiError{401, "device_unauthorized", msgDeviceCredentialRequired}
 		}
 		a.deviceRouting.put(d.digest, d.org, d.id, time.Now())
+	}
+	// A cached digest cannot move a certificate between organizations.
+	if pin, ok := r.Context().Value(verifiedDevicePin{}).(agentchannel.Pin); ok &&
+		(a.config.channel == nil || !a.config.channel.verifier.AuthorizedFor(pin, d.org, time.Now())) {
+		return deviceIdentified{}, apiError{401, "device_unauthorized", msgDeviceCredentialRequired}
 	}
 	// Checked once the device is identified, so the budget cannot be escaped by
 	// presenting a different credential, and before the transaction and the row
@@ -300,7 +309,7 @@ func (a *App) devicePolicyRequest(w http.ResponseWriter, r *http.Request) error 
 		return e
 	}
 	config := map[string]json.RawMessage{}
-	cfg.Revision, e = a.projectLegacyDLP(r, tx, org, id, config, cfg)
+	cfg.Revision, e = a.projectLegacyDLP(r, tx, org, id, config, cfg, 1)
 	if e != nil {
 		return e
 	}
@@ -320,15 +329,13 @@ func (a *App) devicePolicyRequest(w http.ResponseWriter, r *http.Request) error 
 	if e != nil {
 		return e
 	}
-	signature := ed25519.Sign(a.policyKey(org), raw)
 	if e = a.touchDevicePresence(r.Context(), tx, org, id); e != nil {
 		return e
 	}
 	if e = tx.Commit(r.Context()); e != nil {
 		return e
 	}
-	reply(w, 200, map[string]string{"payload": base64.StdEncoding.EncodeToString(raw), "signature": base64.StdEncoding.EncodeToString(signature)})
-	return nil
+	return a.sendShortPolicy(w, r, org, id, "legacy-browser", payload.Revision, raw)
 }
 
 // rulesFromServices flattens Shadow AI services into v1 domain rules: observe

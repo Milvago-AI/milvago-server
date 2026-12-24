@@ -126,31 +126,34 @@ func qualifyMonthMixedReaders(t *testing.T, ctx context.Context, f *observabilit
 	if offered != 16695*scale {
 		t.Fatal("combined month did not complete its declared offered business load", offered)
 	}
+	// A query can exhaust the drain deadline before the select runs. On failure
+	// sample only bounded queue metadata using the parent context.
 	drain, stop := context.WithTimeout(load, 5*time.Second)
 	defer stop()
 	for {
-		var pending bool
-		if err = f.admin.QueryRow(drain, `SELECT EXISTS(SELECT 1 FROM readmodel_work WHERE organization_id=$1 AND family='shadow')`, f.org).Scan(&pending); err != nil {
-			t.Fatal("combined month could not check its durable backlog", err)
-		}
-		_, invisible, valid, err := reducedMonthFreshness(drain, f, started, liveProvider, 0)
+		pending, err := reducedMonthShadowPending(drain, f)
 		if err != nil {
-			t.Fatal("combined month could not check its final published visibility", err)
+			logReducedMonthPendingWork(t, ctx, f)
+			t.Fatalf("combined month could not check its durable backlog: deadline=%t canceled=%t", errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled))
 		}
-		if !pending && invisible == 0 && valid {
+		eligible, invisible, valid, err := reducedMonthFreshness(drain, f, started, liveProvider, 0)
+		if err != nil {
+			logReducedMonthPendingWork(t, ctx, f)
+			t.Fatalf("combined month could not check its final published visibility: deadline=%t canceled=%t", errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled))
+		}
+		if !pending && eligible == (offered+1)/2 && invisible == 0 && valid {
 			break
 		}
 		select {
 		case <-drain.Done():
 			logReducedMonthPendingWork(t, ctx, f)
-			t.Fatal("combined month did not publish all accepted work within its final five-second bound", pending, invisible, valid)
+			t.Fatal("combined month did not publish all accepted work within its final five-second bound", pending, eligible, invisible, valid)
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	var projected int
-	if err = f.admin.QueryRow(load, `SELECT coalesce(sum(visits),0)::integer FROM readmodel_presence_hours
- WHERE organization_id=$1 AND provider=$2 AND bucket_start>=$3 AND bucket_start<$4`, f.org, liveProvider,
-		started.UTC().Truncate(24*time.Hour), started.Add(time.Duration(30*scale)*time.Second).UTC().Truncate(24*time.Hour).Add(24*time.Hour)).Scan(&projected); err != nil || projected != (offered+1)/2 {
+	projected, err := reducedMonthPublishedVisits(load, f, liveProvider,
+		started.UTC().Truncate(24*time.Hour), started.Add(time.Duration(30*scale)*time.Second).UTC().Truncate(24*time.Hour).Add(24*time.Hour))
+	if err != nil || projected != (offered+1)/2 {
 		t.Fatal("combined month lost current presence during concurrent historical reads", projected, offered, err)
 	}
 	assertProductionConversationCustody(t, load, f, offered/2)
@@ -171,7 +174,12 @@ func reducedMonthPendingWork(ctx context.Context, f *observabilityFixture) ([]by
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var metadata []byte
-	err := f.admin.QueryRow(ctx, `WITH sample AS MATERIALIZED (
+	tx, err := productionObservationTx(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	defer rollbackReadmodelWork(tx)
+	err = tx.QueryRow(ctx, `WITH sample AS MATERIALIZED (
  SELECT dirty_models,attempts,queued_at,available_at,bucket_start FROM readmodel_work
  WHERE organization_id=$1 AND family='shadow' LIMIT 5001
  ), groups AS (
@@ -417,4 +425,73 @@ func TestReadmodelWorkerPhysicalSQLProfileReset(t *testing.T) {
 	if calls() != 1 {
 		t.Fatal("physical profiler lost post-reset live statements")
 	}
+}
+
+// The observer can be cancelled while holding the only administrator
+// connection. A replacement has no session tenant. Fail closed if its
+// empty view could be mistaken for an empty queue or missing projections.
+func TestReadmodelWorkerMonthObservationAfterReconnect(t *testing.T) {
+	p, _, at := newPresenceSnapshotFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	f := p.observabilityFixture
+	if _, err := f.admin.Exec(ctx, `INSERT INTO public.readmodel_work(organization_id,device_id,device_scoped,family,bucket_start,dirty_models)
+ VALUES($1,$2,true,'shadow',date_trunc('hour',statement_timestamp(),'UTC') - interval '72 hours',1)`, f.org, p.device); err != nil {
+		t.Fatal(err)
+	}
+	check := func(stage string) {
+		t.Helper()
+		count, err := reducedMonthPublishedVisits(ctx, f, snapshotFixtureHost, at, at.Add(time.Hour))
+		if err != nil || count != 2 {
+			t.Error(stage, "projected visits", count, err)
+		}
+		pending, err := reducedMonthShadowPending(ctx, f)
+		if err != nil || !pending {
+			t.Error(stage, "pending work", pending, err)
+		}
+		raw, err := reducedMonthPendingWork(ctx, f)
+		var metadata struct{ Groups []struct{ Markers int } }
+		if err != nil || json.Unmarshal(raw, &metadata) != nil || len(metadata.Groups) != 1 || metadata.Groups[0].Markers != 1 {
+			t.Error(stage, "pending diagnostic lost marker", err)
+		}
+	}
+	check("before reset")
+	f.admin.Reset()
+	for _, scope := range []string{"", "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"} {
+		if scope != "" {
+			if _, err := f.admin.Exec(ctx, `SELECT set_config('milvago.organization_id',$1,false)`, scope); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check("replacement")
+		var restored bool
+		if err := f.admin.QueryRow(ctx, `SELECT coalesce(current_setting('milvago.organization_id',true),'')=$1
+   AND NOT EXISTS(SELECT 1 FROM readmodel_work WHERE organization_id=$2)
+   AND NOT EXISTS(SELECT 1 FROM readmodel_presence_hours WHERE organization_id=$2)`, scope, f.org).Scan(&restored); err != nil || !restored {
+			t.Fatal("observation changed session scope or tenant isolation", err)
+		}
+	}
+}
+
+func reducedMonthShadowPending(ctx context.Context, f *observabilityFixture) (bool, error) {
+	var pending bool
+	tx, err := productionObservationTx(ctx, f)
+	if err != nil {
+		return false, err
+	}
+	defer rollbackReadmodelWork(tx)
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM readmodel_work WHERE organization_id=$1 AND family='shadow')`, f.org).Scan(&pending)
+	return pending, err
+}
+
+func reducedMonthPublishedVisits(ctx context.Context, f *observabilityFixture, provider string, from, until time.Time) (int, error) {
+	var projected int
+	tx, err := productionObservationTx(ctx, f)
+	if err != nil {
+		return 0, err
+	}
+	defer rollbackReadmodelWork(tx)
+	err = tx.QueryRow(ctx, `SELECT coalesce(sum(visits),0)::integer FROM readmodel_presence_hours
+ WHERE organization_id=$1 AND provider=$2 AND bucket_start>=$3 AND bucket_start<$4`, f.org, provider, from, until).Scan(&projected)
+	return projected, err
 }

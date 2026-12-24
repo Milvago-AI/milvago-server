@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ai.milvago.community.manifest-renewal</string>
+  <key>WorkingDirectory</key>
+  <string>/opt/milvago-offline/community</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>exec ./node ./scripts/renew-macos-manifests.mjs renew "$PWD/spool" "$RELEASE" hybrid 3&lt;keys/update.der 4&lt;keys/publisher.der 5&lt;keys/durable.der</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>RELEASE</key>
+    <string>REPLACE_VERSION</string>
+    <key>MILVAGO_UPDATE_PUBLIC_KEY</key>
+    <string>REPLACE_UPDATE_PUBLIC_KEY</string>
+    <key>MILVAGO_PUBLISHER_V2</key>
+    <string>REPLACE_PUBLISHER_PUBLIC_PIN</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>9</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/opt/milvago-offline/community/renewal.log</string>
+  <key>StandardErrorPath</key>
+  <string>/opt/milvago-offline/community/renewal-alerts.log</string>
+</dict>
+</plist>

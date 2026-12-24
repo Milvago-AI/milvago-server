@@ -24,6 +24,10 @@ func initializeInstallers(ctx context.Context, tx pgx.Tx, role string) error {
 			return err
 		}
 	}
+	// Contain only the issuance times and hashes of the two Mac bootstrap documents.
+	if _, err := tx.Exec(ctx, `ALTER TABLE installer_installations ADD COLUMN IF NOT EXISTS document_issuance jsonb NOT NULL DEFAULT '{}'::jsonb`); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, `GRANT SELECT,INSERT,UPDATE,DELETE ON installer_profiles,installer_installations TO `+role+`; GRANT EXECUTE ON FUNCTION installer_identity(bytea) TO `+role)
 	return err
 }

@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -157,9 +158,18 @@ func (a *App) shadowOperations(w http.ResponseWriter, r *http.Request, tx pgx.Tx
 		if edition == "commercial" && Edition != "commercial" {
 			continue
 		}
-		for _, platform := range []string{"windows", "linux"} {
+		for _, platform := range []string{"windows", "linux", "macos"} {
 			_, manifest, err := a.readUpdateManifest(edition, platform)
-			if err == nil && a.releaseArtifactReady(manifest) {
+			if err != nil {
+				continue
+			}
+			var ready bool
+			if platform == "macos" {
+				ready = a.verifyMacOSUpdate(r.Context(), manifest, io.Discard) == nil
+			} else {
+				ready = a.releaseArtifactReady(manifest)
+			}
+			if ready {
 				versions = append(versions, map[string]any{"version": manifest.Version, "edition": manifest.Edition, "platform": manifest.Platform, "expires_at": manifest.ExpiresAt})
 			}
 		}
@@ -198,6 +208,7 @@ func (a *App) shadowMetrics(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s
 }
 func (a *App) registerShadowRoutes() {
 	a.mux.HandleFunc("GET /v4/policy", a.v4Policy)
+	a.registerChannelRoutes()
 	a.mux.HandleFunc("POST /v4/dlp/enforcement", a.deviceFirst(a.dlpEnforcement))
 	a.mux.HandleFunc("GET /v3/policy", a.v3Policy)
 	a.mux.HandleFunc("POST /v3/enforcement", a.deviceFirst(a.modelEnforcement))

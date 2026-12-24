@@ -4,7 +4,7 @@ pub mod model;
 pub mod evaluation;
 pub mod consequences;
 
-pub use evaluation::{evaluate, evaluate_large_unit, validate, normalize_dictionaries};
+pub use evaluation::{control_requirements, requirements_for_facts, TransmissionRequirements, evaluate, evaluate_large_unit, evaluate_native_review_unit, validate, normalize_dictionaries};
 pub use language::{parse, print};
 pub use model::*;
 
@@ -18,6 +18,7 @@ pub fn dispatch(bytes: &[u8]) -> Vec<u8> {
             Validate { policy: Policy },
             Normalize { policy: Policy },
             Consequences { policy: Policy, rule: Rule },
+            ConsequencesNativeReview { policy: Policy, rule: Rule },
             Evaluate { input: Input },
         }
         if bytes.len() > 524288 { return Err("Engine request exceeds the limit".into()); }
@@ -28,6 +29,7 @@ pub fn dispatch(bytes: &[u8]) -> Vec<u8> {
             Request::Validate { policy } => { validate(&policy)?; serde_json::json!({"policy":policy}) }
             Request::Normalize { mut policy } => { normalize_dictionaries(&mut policy)?; serde_json::json!({"policy":policy}) }
             Request::Consequences { policy, rule } => serde_json::json!({"options":consequences::options(&policy,&rule)?}),
+            Request::ConsequencesNativeReview { policy, rule } => serde_json::json!({"options":consequences::options_native_review(&policy,&rule)?}),
             Request::Evaluate { input } => serde_json::json!({"result":evaluate(&input)?}),
         })
     }

@@ -39,6 +39,9 @@ func (a *App) registerInstallerRoutes() {
 	a.console("GET /api/installer/{platform}", permInstallersManage, a.downloadInstaller)
 	a.sessionOnly("POST /api/installer/windows/package", permInstallersManage, a.downloadWindowsPackage)
 	a.sessionOnly("POST /api/installer/windows/provision", permInstallersManage, a.downloadWindowsProvision)
+	a.sessionOnly("GET /api/installer/macos/standalone", permInstallersManage, a.downloadMacOSStandalone)
+	a.sessionOnly("POST /api/installer/macos/package", permInstallersManage, a.downloadMacOSPackage)
+	a.sessionOnly("POST /api/installer/macos/provision", permInstallersManage, a.downloadMacOSProvision)
 	a.console("GET /api/installer/windows/script", permInstallersManage, a.downloadWindowsScript)
 	if Edition == "commercial" {
 		// Reached from an organization's own page, without switching session into it.
@@ -61,10 +64,10 @@ func (a *App) installerProvision(ctx context.Context, tx pgx.Tx, org, id string)
 	if len(a.config.UpdatePublicKey) != ed25519.PublicKeySize {
 		return p, apiError{503, "installer_unavailable", "Installer update verification key is not configured."}
 	}
-	// `id` names the platform being downloaded, not a package: the organization has a
+	// `id` names the requested platform, not a package: the organization has a
 	// single durable deployment key, and the version is whatever the current release
-	// carries at build time.
-	if !slices.Contains([]string{"windows", "linux"}, id) {
+	// carries at build time. Admission here does not make an installer available.
+	if !slices.Contains([]string{"windows", "linux", "macos"}, id) {
 		return p, bad("Unsupported installer platform.")
 	}
 	var keyID string
@@ -105,7 +108,7 @@ type installationRequest struct {
 
 func validateInstallationRequest(body *installationRequest) error {
 	rawSecret, err := base64.RawURLEncoding.DecodeString(body.InstallationSecret)
-	if err != nil || len(rawSecret) != 32 || len(body.InstallationSecret) != 43 || !uuidPattern.MatchString(body.InstallationID) || !validMetadata(body.Hostname, 120) || !slices.Contains([]string{"windows", "linux"}, body.Platform) || !versionPattern.MatchString(body.Version) || len(body.Capabilities) > 50 {
+	if err != nil || len(rawSecret) != 32 || len(body.InstallationSecret) != 43 || !uuidPattern.MatchString(body.InstallationID) || !validMetadata(body.Hostname, 120) || !slices.Contains([]string{"windows", "linux", "macos"}, body.Platform) || !versionPattern.MatchString(body.Version) || len(body.Capabilities) > 50 {
 		return bad("Invalid installation identity or endpoint metadata.")
 	}
 	if !validMachineDomains(body.MachineDomains) {
@@ -164,9 +167,9 @@ func (a *App) installEndpoint(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	defer tx.Rollback(r.Context())
-	var keyID, edition string
+	var keyID, edition, platform, version, parent string
 	var uses, maximum int
-	err = tx.QueryRow(r.Context(), `SELECT id,edition,uses,max_uses FROM installer_profiles WHERE secret_hash=$1 AND platform IS NULL AND NOT revoked AND expires_at>now() FOR UPDATE`, hash(token)).Scan(&keyID, &edition, &uses, &maximum)
+	err = tx.QueryRow(r.Context(), `SELECT id,edition,uses,max_uses,coalesce(platform,''),version,coalesce(configuration->>'deployment_key','') FROM installer_profiles WHERE secret_hash=$1 AND (platform IS NULL OR platform='macos') AND NOT revoked AND expires_at>clock_timestamp() FOR UPDATE`, hash(token)).Scan(&keyID, &edition, &uses, &maximum, &platform, &version, &parent)
 	if err == pgx.ErrNoRows {
 		return installerUnavailable()
 	}
@@ -178,6 +181,21 @@ func (a *App) installEndpoint(w http.ResponseWriter, r *http.Request) error {
 	// never install a commercial agent.
 	if edition != Edition {
 		return installerUnavailable()
+	}
+	if platform == "macos" {
+		if !a.localMacOSOrigin(r.Context(), tx) || platform != body.Platform || version != body.Version || maximum != 1 || !uuidPattern.MatchString(parent) {
+			return installerUnavailable()
+		}
+		var active bool
+		err = tx.QueryRow(r.Context(), `SELECT NOT s.require_mfa AND NOT p.revoked AND p.expires_at>clock_timestamp()
+			FROM installer_profiles p JOIN settings s ON s.organization_id=p.organization_id
+			WHERE p.id=$1 AND p.organization_id=$2 AND p.platform IS NULL FOR UPDATE OF p FOR SHARE OF s`, parent, org).Scan(&active)
+		if err == pgx.ErrNoRows || (err == nil && !active) {
+			return installerUnavailable()
+		}
+		if err != nil {
+			return err
+		}
 	}
 	// An installation is recovered by the identity the agent chose, not by the key
 	// that first bought it: the sealing purpose uses the key stored with the row, so
@@ -194,7 +212,7 @@ func (a *App) installEndpoint(w http.ResponseWriter, r *http.Request) error {
 		// A device awaiting approval recovers its credential; a revoked one never
 		// does. Refusing a pending device here would make a manual-approval fleet
 		// unrepairable until every poste is approved.
-		if !equal(string(hash(body.InstallationSecret)), string(secretHash)) || !bytes.Equal(requestHash, storedRequestHash) || status == "revoked" || ciphertext == "" {
+		if (platform == "macos" && storedKeyID != keyID) || !equal(string(hash(body.InstallationSecret)), string(secretHash)) || !bytes.Equal(requestHash, storedRequestHash) || status == "revoked" || ciphertext == "" {
 			return installerUnavailable()
 		}
 		plain, e := a.openShadow(org, "installer-installation:"+storedKeyID+":"+body.InstallationID, ciphertext)
@@ -212,6 +230,15 @@ func (a *App) installEndpoint(w http.ResponseWriter, r *http.Request) error {
 	}
 	if uses >= maximum {
 		return apiError{409, "installer_exhausted", "Deployment key installation limit has been reached."}
+	}
+	if platform == "macos" {
+		tag, err := tx.Exec(r.Context(), "UPDATE installer_profiles SET uses=uses+1 WHERE id=$1 AND organization_id=$2 AND uses<max_uses", parent, org)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return apiError{409, "installer_exhausted", "Deployment key installation limit has been reached."}
+		}
 	}
 	if err = a.checkDeviceQuota(r.Context(), tx, org); err != nil {
 		return err
@@ -235,7 +262,7 @@ func (a *App) installEndpoint(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	ciphertext, err = a.sealShadow(org, "installer-installation:"+keyID+":"+body.InstallationID, []byte(credential))
+	ciphertext, err = a.sealTenant(r.Context(), tx, org, "installer-installation:"+keyID+":"+body.InstallationID, []byte(credential))
 	if err != nil {
 		return err
 	}

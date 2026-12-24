@@ -60,3 +60,8 @@ BEGIN
   END IF;
  END LOOP;
 END $visibility$;
+
+
+-- Index-only ordering for the latest browser report within one selected device.
+CREATE INDEX IF NOT EXISTS detector_health_browser_latest ON public.detector_health
+ (organization_id,device_id,(payload->>'tool'),window_end DESC,received_at DESC,id DESC);

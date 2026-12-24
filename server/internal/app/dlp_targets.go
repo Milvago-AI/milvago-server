@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"slices"
 	"strings"
 )
@@ -32,11 +31,7 @@ func dlpDeliverySettings(settings DLPSettings, capabilities ...[]string) DLPSett
 	rules := append([]DLPRule{}, policy.Rules...)
 	changed := contextChanged
 	for index, rule := range rules {
-		var effect struct {
-			Action string `json:"action"`
-		}
-		_ = json.Unmarshal(rule.Consequence, &effect)
-		if len(capabilities) > 0 && !slices.Contains(capabilities[0], "dlp-confirm-v1") && effect.Action == "warn" {
+		if len(capabilities) > 0 && !slices.Contains(capabilities[0], "dlp-confirm-v1") && dlpRuleHasConfirmation(rule) {
 			rule.Consequence = dlpJSON(map[string]string{"action": "block"})
 			rule.Review = false
 			rule.Message = "Update Milvago before confirming this submission."

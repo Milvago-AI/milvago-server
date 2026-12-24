@@ -25,6 +25,8 @@ type Config struct {
 	ProjectorConnections      int
 	APIControlConnections     int32
 	APIExtraIngestConnections int32
+	publisherV2               *publisherTrust
+	previousUpdateKey         ed25519.PublicKey
 	// Role selects process responsibilities independently of the database role.
 	// Empty preserves the historical combined process for hand-built configs.
 	Role                              string
@@ -57,6 +59,10 @@ type Config struct {
 	// made the cheap rotation impossible to perform without destroying the rest.
 	ContentKeys     map[int][]byte
 	ContentVersion  int
+	vault           *contentVault
+	vaultRoot       []byte
+	signedPolicies  map[string]*policyIssuer
+	channel         *hybridRuntime
 	UpdatePublicKey ed25519.PublicKey
 	CollectorRoots  *x509.CertPool
 	SigningKey      ed25519.PrivateKey
@@ -84,7 +90,8 @@ type Config struct {
 	// It is a noise decision, not a security boundary: publishing still demands the
 	// root-organization owner and a fresh MFA. Nothing reads this flag from a
 	// request; only the environment sets it.
-	ConsoleDebug bool
+	LocalMacOSEnrollment bool
+	ConsoleDebug         bool
 	// DemoReadOnly refuses every console mutation on this instance, whatever the
 	// caller's role. Set MILVAGO_DEMO_READONLY to 1/true/on/yes.
 	//
@@ -267,6 +274,7 @@ func loadRuntimeConfig(c *Config) error {
 	c.MetricsToken = os.Getenv("MILVAGO_METRICS_TOKEN")
 	c.ShadowMetrics = !slices.Contains([]string{"0", "false", "off", "no"}, strings.ToLower(strings.TrimSpace(os.Getenv("MILVAGO_SHADOW_METRICS"))))
 	c.MCPDisabled = slices.Contains([]string{"0", "false", "off", "no"}, strings.ToLower(strings.TrimSpace(os.Getenv("MILVAGO_MCP"))))
+	c.LocalMacOSEnrollment = os.Getenv("MILVAGO_LOCAL_MACOS_ENROLLMENT") == "1"
 	c.ConsoleDebug = slices.Contains([]string{"1", "true", "on", "yes"}, strings.ToLower(strings.TrimSpace(os.Getenv("MILVAGO_DEBUG"))))
 	c.DemoReadOnly = slices.Contains([]string{"1", "true", "on", "yes"}, strings.ToLower(strings.TrimSpace(os.Getenv("MILVAGO_DEMO_READONLY"))))
 	// Only kept when the instance is read-only: a value left in the environment of an
@@ -389,18 +397,55 @@ func loadCryptographicConfig(c *Config) error {
 		}
 		c.SigningKey = ed25519.NewKeyFromSeed(seed)
 	}
-	return recordHistoricalPurposes(c, key)
+	if os.Getenv("MILVAGO_VAULT_KEY") != "" {
+		root, err := decodeKey("MILVAGO_VAULT_KEY")
+		if err != nil || [32]byte(root) == [32]byte{} || subtle.ConstantTimeCompare(root, key) == 1 ||
+			(len(c.SigningKey) == 64 && subtle.ConstantTimeCompare(root, c.SigningKey.Seed()) == 1) {
+			return errContentVault
+		}
+		for _, other := range c.ContentKeys {
+			if subtle.ConstantTimeCompare(root, other) == 1 {
+				return errContentVault
+			}
+		}
+		c.vaultRoot = root
+	}
+	if err := recordHistoricalPurposes(c, key); err != nil {
+		return err
+	}
+	return loadChannel(c, os.Getenv("MILVAGO_HYBRID_CONFIG"), key)
 }
 
 func loadTrustConfig(c *Config) error {
 	// Updates are served from MILVAGO_INSTALLER_DIRECTORY, next to the installers the
 	// console hands out; only the verification key is configured separately.
 	if raw := os.Getenv("MILVAGO_UPDATE_PUBLIC_KEY"); raw != "" {
-		key, e := base64.StdEncoding.DecodeString(raw)
-		if e != nil || len(key) != ed25519.PublicKeySize {
+		key, e := base64.StdEncoding.Strict().DecodeString(raw)
+		if e != nil || len(key) != ed25519.PublicKeySize || base64.StdEncoding.EncodeToString(key) != raw || [32]byte(key) == [32]byte{} {
 			return errors.New("MILVAGO_UPDATE_PUBLIC_KEY must encode 32 bytes")
 		}
 		c.UpdatePublicKey = ed25519.PublicKey(key)
+	}
+	if raw := os.Getenv("MILVAGO_PUBLISHER_V2"); raw != "" {
+		p, err := parsePublisher(raw)
+		if err != nil || p.classic.Equal(c.UpdatePublicKey) {
+			return errPublisher
+		}
+		c.publisherV2 = p
+	}
+	if !c.publisherReady() && os.Getenv("MILVAGO_INSTALLER_DIRECTORY") != "" {
+		return errors.New("hybrid distribution requires MILVAGO_PUBLISHER_V2")
+	}
+	if raw := os.Getenv("MILVAGO_PREVIOUS_UPDATE_PUBLIC_KEY"); raw != "" {
+		key, err := base64.StdEncoding.Strict().DecodeString(raw)
+		if err != nil || len(key) != ed25519.PublicKeySize || base64.StdEncoding.EncodeToString(key) != raw || [32]byte(key) == [32]byte{} ||
+			len(c.UpdatePublicKey) != ed25519.PublicKeySize || c.publisherV2 == nil || c.publisherV2.classic.Equal(ed25519.PublicKey(key)) || c.UpdatePublicKey.Equal(ed25519.PublicKey(key)) {
+			return errors.New("invalid previous release key or missing independent publisher trust")
+		}
+		c.previousUpdateKey = ed25519.PublicKey(key)
+	}
+	if err := c.checkPublisherSeparation(); err != nil {
+		return err
 	}
 	if path := os.Getenv("MILVAGO_EXPORT_CA_FILE"); path != "" {
 		pem, e := os.ReadFile(path)

@@ -17,7 +17,10 @@ const (
 
 // The browsers whose extension can report. Shared with event ingestion so the two
 // vocabularies cannot drift apart.
-var browserTools = []string{"chrome", "edge", "firefox", "chromium", "brave"}
+var browserTools = []string{"chrome", "edge", "firefox", "chromium", "brave", "safari", "vivaldi", "arc"}
+
+// Detection vocabulary does not grant an unqualified browser request control.
+var browserRequestTools = []string{"chrome", "edge", "firefox", "chromium", "brave"}
 
 // The native tools and states a collector health report may name.
 var collectorHealthTools = []string{"claude-code", "codex", "claude-desktop", "otlp"}

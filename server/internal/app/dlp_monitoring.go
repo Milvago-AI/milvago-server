@@ -194,8 +194,8 @@ func (a *App) dlpStatus(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Se
 			*destination = value
 		}
 	}
-	rows, err := tx.Query(r.Context(), `WITH page AS (SELECT id,kind,capabilities,hostname_ciphertext,group_id FROM devices WHERE status<>'revoked' AND id>$1::uuid AND ($2::uuid IS NULL OR id=$2) AND ($3::uuid IS NULL OR group_id=$3) ORDER BY id LIMIT 101)
-      SELECT d.id,d.kind,d.capabilities,d.hostname_ciphertext,d.group_id,e.channel,e.tool,e.mechanism,e.fingerprint,e.status,e.reported_at FROM page d LEFT JOIN dlp_enforcement e ON e.device_id=d.id ORDER BY d.id,e.channel,e.tool,e.mechanism`, cursor, device, group)
+	rows, err := tx.Query(r.Context(), `WITH page AS (SELECT id,kind,capabilities,hostname_ciphertext,group_id,browsers FROM devices WHERE status<>'revoked' AND id>$1::uuid AND ($2::uuid IS NULL OR id=$2) AND ($3::uuid IS NULL OR group_id=$3) ORDER BY id LIMIT 101)
+      SELECT d.id,d.kind,d.capabilities,d.hostname_ciphertext,d.group_id,d.browsers,e.channel,e.tool,e.mechanism,e.fingerprint,e.status,e.reported_at FROM page d LEFT JOIN dlp_enforcement e ON e.device_id=d.id ORDER BY d.id,e.channel,e.tool,e.mechanism`, cursor, device, group)
 	if err != nil {
 		return err
 	}
@@ -204,6 +204,7 @@ func (a *App) dlpStatus(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Se
 		hostname                                      string
 		group                                         *string
 		caps                                          []string
+		browsers                                      []byte
 		channel, tool, mechanism, fingerprint, status *string
 		reported                                      *time.Time
 	}
@@ -211,7 +212,7 @@ func (a *App) dlpStatus(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Se
 	ids := []string{}
 	for rows.Next() {
 		var v candidate
-		if err = rows.Scan(&v.id, &v.kind, &v.caps, &v.hostname, &v.group, &v.channel, &v.tool, &v.mechanism, &v.fingerprint, &v.status, &v.reported); err != nil {
+		if err = rows.Scan(&v.id, &v.kind, &v.caps, &v.hostname, &v.group, &v.browsers, &v.channel, &v.tool, &v.mechanism, &v.fingerprint, &v.status, &v.reported); err != nil {
 			rows.Close()
 			return err
 		}
@@ -234,6 +235,7 @@ func (a *App) dlpStatus(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Se
 	confirmationRequired := map[string]bool{}
 	contextRequired := map[string]bool{}
 	items := []dlpDeviceStatus{}
+	safariPresent := map[string]bool{}
 	counts := map[string]int{}
 	distinct := map[string]map[string]bool{}
 	count := func(status, id string) {
@@ -248,6 +250,7 @@ func (a *App) dlpStatus(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Se
 			continue
 		}
 		settings, ok := settingsByDevice[v.id]
+		firstDevice := !ok
 		if !ok {
 			settings, err = a.readDLP(r.Context(), tx, s.OrganizationID, "endpoint", "device", v.id, 0)
 			if err != nil {
@@ -280,21 +283,32 @@ func (a *App) dlpStatus(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Se
 		if v.fingerprint != nil {
 			item.Applied = *v.fingerprint
 		}
+		safariComponent := item.Channel == "browser" && item.Tool == "safari"
+		if safariComponent {
+			item.Applied = ""
+		}
+		browserReady := slices.Contains(v.caps, "dlp-v1") && (!confirmationRequired[v.id] || slices.Contains(v.caps, "dlp-confirm-v1")) && (!contextRequired[v.id] || slices.Contains(v.caps, "dlp-contextual-v1"))
 		if !settings.Policy.Inspection || item.Channel == "native" && !settings.Policy.NativeInspection {
 			item.Status = "disabled"
-		} else if !slices.Contains(v.caps, "dlp-v1") || confirmationRequired[v.id] && !slices.Contains(v.caps, "dlp-confirm-v1") || contextRequired[v.id] && !slices.Contains(v.caps, "dlp-contextual-v1") {
+		} else if !browserReady {
 			item.Status = "needs_update"
 		} else if item.Channel == "native" && !validNativeCapability(v.caps) {
 			item.Status = "unavailable"
-		} else if v.reported != nil && item.Expected == item.Applied {
-			if now.Sub(*v.reported) > 3*time.Minute || v.reported.After(now.Add(30*time.Second)) {
-				item.Status = "unavailable"
-			} else if v.status != nil {
-				item.Status = *v.status
+		} else {
+			item = dlpReportedComponent(item, v.status, now)
+		}
+		if firstDevice {
+			diagnostics := safariDLPDiagnostics(item, v.browsers, now, settings.Policy.Inspection, browserReady)
+			safariPresent[v.id] = len(diagnostics) > 0
+			for _, diagnostic := range diagnostics {
+				items = append(items, diagnostic)
+				count(diagnostic.Status, v.id)
 			}
 		}
-		items = append(items, item)
-		count(item.Status, v.id)
+		if !(safariPresent[v.id] && (v.channel == nil || safariComponent)) {
+			items = append(items, item)
+			count(item.Status, v.id)
+		}
 		if v.channel == nil && v.kind == "native" && Edition == "commercial" {
 			native := item
 			native.Channel = "native"
@@ -318,7 +332,7 @@ func (a *App) dlpStatus(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Se
 		}
 		items = []dlpDeviceStatus{}
 		if next != "" {
-			next, err = a.sealIdentity(s.OrganizationID, "dlp-status-cursor", next)
+			next, err = a.sealTenantIdentity(r.Context(), tx, s.OrganizationID, "dlp-status-cursor", next)
 			if err != nil {
 				return err
 			}

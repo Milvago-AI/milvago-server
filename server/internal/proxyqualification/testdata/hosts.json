@@ -1,0 +1,118 @@
+[
+  {
+    "host": "api.example.test",
+    "valid": true
+  },
+  {
+    "host": "a.b",
+    "valid": true
+  },
+  {
+    "host": "1.2-3",
+    "valid": true
+  },
+  {
+    "host": "a.1-2",
+    "valid": true
+  },
+  {
+    "host": "api.0xgg",
+    "valid": true
+  },
+  {
+    "host": "xn--bcher-kva.example",
+    "valid": true
+  },
+  {
+    "host": "localhost",
+    "valid": false
+  },
+  {
+    "host": "*.example.test",
+    "valid": false
+  },
+  {
+    "host": "API.example.test",
+    "valid": false
+  },
+  {
+    "host": "bücher.example",
+    "valid": false
+  },
+  {
+    "host": "192.0.2.1",
+    "valid": false
+  },
+  {
+    "host": "0177.0.0.1",
+    "valid": false
+  },
+  {
+    "host": "0x7f.0x1",
+    "valid": false
+  },
+  {
+    "host": "api.123",
+    "valid": false
+  },
+  {
+    "host": "api.0x12",
+    "valid": false
+  },
+  {
+    "host": "api.0x",
+    "valid": false
+  },
+  {
+    "host": "a..b",
+    "valid": false
+  },
+  {
+    "host": "a.b.",
+    "valid": false
+  },
+  {
+    "host": ".a.b",
+    "valid": false
+  },
+  {
+    "host": "-a.example",
+    "valid": false
+  },
+  {
+    "host": "a-.example",
+    "valid": false
+  },
+  {
+    "host": "api.example:443",
+    "valid": false
+  },
+  {
+    "host": "[::1]",
+    "valid": false
+  },
+  {
+    "host": "a\u0000.example",
+    "valid": false
+  },
+  {
+    "host": "a\n.example",
+    "valid": false
+  },
+  {
+    "host": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example",
+    "valid": true
+  },
+  {
+    "host": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example",
+    "valid": false
+  },
+  {
+    "host": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "valid": true
+  },
+  {
+    "host": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "valid": false
+  }
+]

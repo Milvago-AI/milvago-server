@@ -1,0 +1,120 @@
+rule_files:
+  - ../deploy/monitoring/hybrid.rules.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'milvago_signing_waiting{instance="a"}'
+        values: '24 24 24 0'
+      - series: 'milvago_signing_reserved_bytes{instance="a"}'
+        values: '2000000 2000000 2000000 0'
+      - series: 'milvago_signing_reserved_bytes{instance="b"}'
+        values: '1966080 1966080 1966080 0'
+      - series: 'milvago_signing_waiting{instance="c"}'
+        values: '30 23 23 0'
+      - series: 'milvago_signing_waiting{instance="d"}'
+        values: '25 25 25 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: MilvagoSigningBacklog
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: MilvagoSigningBacklog
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations: &queue
+              summary: Check signing capacity and stagger new installations.
+          - exp_labels: {severity: warning, instance: b}
+            exp_annotations: *queue
+          - exp_labels: {severity: warning, instance: d}
+            exp_annotations: *queue
+      - eval_time: 3m
+        alertname: MilvagoSigningBacklog
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'milvago_signing_refused_total{instance="a"}'
+        values: '20 20 0 0 6 6 6 6 6 6 6'
+      - series: 'milvago_vault_batch_errors_total{instance="b"}'
+        values: '4 4 0 0 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: MilvagoSigningRefusals
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: MilvagoVaultBatchErrors
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: MilvagoSigningRefusals
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations:
+              summary: Check signing delays, client cancellations and HTTP 503 responses.
+      - eval_time: 5m
+        alertname: MilvagoVaultBatchErrors
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: b}
+            exp_annotations:
+              summary: Check vault migration progress and database timeouts before retiring keys.
+      - eval_time: 10m
+        alertname: MilvagoSigningRefusals
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: MilvagoVaultBatchErrors
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'milvago_channel_renew_before_seconds{instance="soon"}'
+        values: '1209600 1209600'
+      - series: 'milvago_channel_renew_before_seconds{instance="healthy"}'
+        values: '1500000 1500000'
+      - series: 'milvago_channel_renew_before_seconds{instance="lastday"}'
+        values: '86460 86460'
+      - series: 'milvago_channel_renew_before_seconds{instance="past"}'
+        values: '1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: MilvagoChannelRenewalDue
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: soon}
+            exp_annotations:
+              summary: Schedule hybrid channel certificate renewal within the remaining window.
+      - eval_time: 1m
+        alertname: MilvagoChannelRenewalUrgent
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: lastday}
+            exp_annotations: &urgent
+              summary: Check hybrid channel certificates and renew immediately.
+          - exp_labels: {severity: critical, instance: past}
+            exp_annotations: *urgent
+  - interval: 1m
+    input_series:
+      - series: 'up{milvago_hybrid="true",instance="a"}'
+        values: '1 1 1 1 1'
+      - series: 'up{milvago_hybrid="true",instance="b"}'
+        values: '0 0 0 0 1'
+      - series: 'up{instance="other"}'
+        values: '1 1 1 1 1'
+      - series: 'up{milvago_hybrid="true",instance="c"}'
+        values: '1 1 1 1 1'
+      - series: 'milvago_channel_renew_before_seconds{milvago_hybrid="true",instance="c"}'
+        values: '1500000+0x4'
+      - series: 'milvago_channel_renew_before_seconds{milvago_hybrid="true",instance="a"}'
+        values: '_ _ _ _ 1500000'
+      - series: 'milvago_channel_renew_before_seconds{milvago_hybrid="true",instance="b"}'
+        values: '_ _ _ _ 1500000'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: MilvagoHybridChannelMissing
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: MilvagoHybridChannelMissing
+        exp_alerts:
+          - exp_labels: {severity: critical, milvago_hybrid: "true", instance: a}
+            exp_annotations: &missing
+              summary: Check the private metrics endpoint and hybrid channel configuration.
+          - exp_labels: {severity: critical, milvago_hybrid: "true", instance: b}
+            exp_annotations: *missing
+      - eval_time: 4m
+        alertname: MilvagoHybridChannelMissing
+        exp_alerts: []

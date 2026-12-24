@@ -63,7 +63,7 @@ func TestDeviceControlPlansKeepLiveCredentialsAndStorageReadiness(t *testing.T) 
 	}
 	var reused bool
 	if err = pool.QueryRow(ctx, `SELECT coalesce(bool_or(generic_plans>=12),false) FROM pg_prepared_statements
- WHERE statement='SELECT capabilities,version FROM devices WHERE id=$1'`).Scan(&reused); err != nil || !reused {
+ WHERE statement='SELECT capabilities,version,platform FROM devices WHERE id=$1'`).Scan(&reused); err != nil || !reused {
 		t.Fatal("configuration delivery did not reuse its prepared plan", reused, err)
 	}
 	advertises := func() bool {

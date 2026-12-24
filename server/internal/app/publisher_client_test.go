@@ -287,7 +287,7 @@ func testPublisherFleetDaily(t *testing.T, f *observabilityFixture, ctx context.
 	if e := json.Unmarshal((*bodies)[0], &b); e != nil {
 		t.Fatal(e)
 	}
-	if b.EngineVersion != "0.7.0" {
+	if b.EngineVersion != "0.9.0" {
 		t.Fatal("publisher advertised another catalogue engine", b.EngineVersion)
 	}
 	if b.Fleet == nil || b.Fleet.Enrolled != 1 || b.Fleet.Active30d != 1 || len(b.ProviderHealth) != 0 {

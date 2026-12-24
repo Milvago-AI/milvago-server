@@ -34,7 +34,7 @@ func initializeDiscoveryObservationStorage(ctx context.Context, tx pgx.Tx, runti
  GRANT EXECUTE ON FUNCTION public.record_discovery_observation(uuid,uuid,uuid,text,bigint,integer,integer,timestamptz,bytea,jsonb,text,timestamptz),public.purge_discovery_observations(uuid,timestamptz,timestamptz,boolean),public.erase_discovery_subject_observations(uuid,uuid,integer),public.discovery_subject_observations_pending(uuid,uuid),public.discovery_observation_storage_ready() TO `+role); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `GRANT EXECUTE ON FUNCTION public.discovery_observations_covered_from(uuid) TO `+role); err != nil {
+	if _, err := tx.Exec(ctx, `GRANT EXECUTE ON FUNCTION public.discovery_vault_pending(uuid),public.discovery_observations_covered_from(uuid) TO `+role); err != nil {
 		return err
 	}
 	if err := validateConversationGlobalRelation(ctx, tx, conversationGlobalRelation{name: "discovery_observation_coverage", columns: []string{"organization_id", "covered_from"}, keys: []string{"organization_id"}, checks: []string{"isfinite(covered_from)"}, foreign: []conversationGlobalForeignKey{{"organizations", []string{"organization_id"}, []string{"id"}}}}, []string{runtimeRole}); err != nil {
@@ -115,6 +115,7 @@ func initializeDiscoveryObservationStorage(ctx context.Context, tx pgx.Tx, runti
 		{"purge_discovery_observations(uuid,timestamptz,timestamptz,boolean)", "bigint", "plpgsql", "v", true, true, true, []string{"search_path=pg_catalog, pg_temp", "plan_cache_mode=force_custom_plan", "jit=off", "TimeZone=utc"}},
 		{"erase_discovery_subject_observations(uuid,uuid,integer)", "bigint", "plpgsql", "v", true, true, true, []string{"search_path=pg_catalog, pg_temp", "plan_cache_mode=force_custom_plan", "jit=off"}},
 		{"discovery_subject_observations_pending(uuid,uuid)", "boolean", "plpgsql", "s", true, true, true, []string{"search_path=pg_catalog, pg_temp", "plan_cache_mode=force_custom_plan", "jit=off"}},
+		{"discovery_vault_pending(uuid)", "boolean", "plpgsql", "s", true, true, true, []string{"search_path=pg_catalog, pg_temp", "plan_cache_mode=force_custom_plan", "jit=off"}},
 		{"discovery_observations_covered_from(uuid)", "timestamptz", "plpgsql", "s", true, true, true, []string{"search_path=pg_catalog, pg_temp", "plan_cache_mode=force_custom_plan", "jit=off"}},
 		{"start_discovery_observation_coverage()", "trigger", "plpgsql", "v", true, false, false, []string{"search_path=pg_catalog, pg_temp", "plan_cache_mode=force_custom_plan", "jit=off"}},
 		{"discovery_observation_storage_ready()", "boolean", "sql", "s", true, false, true, []string{"search_path=pg_catalog, pg_temp"}},
@@ -317,10 +318,18 @@ func prepareDiscoveryObservationDaysAt(ctx context.Context, pool *pgxpool.Pool, 
 // The caller keeps native validation, current authority and the final commit
 // in the ingestion transaction. This function alone does not acknowledge a page.
 func (a *App) recordDiscoveryObservation(ctx context.Context, tx pgx.Tx, org, device string, raw []byte, privateUntil time.Time) (bool, error) {
-	if tx == nil {
+	if tx == nil || a == nil {
 		return false, errDiscoveryObservation
 	}
-	value, err := a.sealDiscoveryObservation(org, device, raw, privateUntil)
+	writer := a
+	if len(a.config.vaultRoot) != 0 {
+		vault, err := a.tenantVault(ctx, tx, org)
+		if err != nil {
+			return false, err
+		}
+		writer = &App{config: Config{vault: vault}}
+	}
+	value, err := writer.sealDiscoveryObservation(org, device, raw, privateUntil)
 	if err != nil {
 		return false, err
 	}

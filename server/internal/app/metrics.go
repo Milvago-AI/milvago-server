@@ -127,6 +127,7 @@ func (a *App) registerMetrics() {
 	}
 	a.metricsOnce.Do(func() {
 		a.metrics = newAppMetrics(a.db)
+		a.registerCryptoMetrics(a.metrics.registry)
 		a.registerExportMetrics(a.metrics.registry)
 		a.mux.HandleFunc("GET /metrics", a.metricsHandler)
 		a.mux.HandleFunc("GET /health", a.ready)

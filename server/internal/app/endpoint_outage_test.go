@@ -92,7 +92,11 @@ func (fixture outageFixture) assertSaturatedPool(t *testing.T, ctx context.Conte
 	original := fixture.f.a.db
 	fixture.f.a.db = pool
 	t.Cleanup(func() { fixture.f.a.db = original; pool.Close() })
+	// Warm only public admission. A cached routing entry would test the
+	// per-device rate check instead of the identity query during saturation.
+	fixture.f.a.deviceRouting.forget(hash(fixture.credential))
 	requireHTTP(t, fixture.policyRequest(ctx, peer), 200)
+	fixture.f.a.deviceRouting.forget(hash(fixture.credential))
 	held, err := pool.Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -103,21 +107,26 @@ func (fixture outageFixture) assertSaturatedPool(t *testing.T, ctx context.Conte
 			held.Release()
 		}
 	})
-	parent, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	started := time.Now()
-	response := fixture.policyRequest(parent, peer)
-	elapsed := time.Since(started)
-	requireHTTP(t, response, 503)
-	var body map[string]string
-	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body["error"] != "rate_limit_unavailable" {
-		t.Fatalf("expected admission to fail closed before identity lookup, got %s", response.Body.String())
-	}
-	if elapsed >= 4*time.Second {
-		t.Fatalf("saturated identity lookup took %s", elapsed)
-	}
-	if err := parent.Err(); err != nil {
-		t.Fatalf("parent context expired: %v", err)
+	// A known peer still has a public quota reservation. A new peer
+	// must acquire its first permit from the same unavailable database.
+	for _, check := range []struct{ address, code string }{
+		{peer, "device_identity_unavailable"},
+		{"198.51.100.10:41002", "rate_limit_unavailable"},
+	} {
+		parent, cancel := context.WithTimeout(ctx, 5*time.Second)
+		started := time.Now()
+		response := fixture.policyRequest(parent, check.address)
+		elapsed := time.Since(started)
+		parentErr := parent.Err()
+		cancel()
+		requireHTTP(t, response, 503)
+		var body map[string]string
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body["error"] != check.code {
+			t.Fatalf("expected %s, got %s", check.code, body["error"])
+		}
+		if elapsed >= 4*time.Second || parentErr != nil {
+			t.Fatalf("saturated %s took %s: %v", check.code, elapsed, parentErr)
+		}
 	}
 	held.Release()
 	released = true

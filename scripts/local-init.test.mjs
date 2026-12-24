@@ -25,6 +25,11 @@ test('actual Community initialization persists separate identity coordinates acr
   const first = execute(); assert.equal(first.status, 0, first.stderr);
   const original = await readFile(join(root, '.env'));
   const realm = await readFile(join(root, '.local/generated/realm.json'));
+  const [consoleClient, management] = JSON.parse(realm).clients;
+  assert.equal(management.clientId, 'milvago-management');
+  assert.equal(management.serviceAccountsEnabled, true);
+  assert.deepEqual(management.defaultClientScopes, ['basic', 'roles', 'kc-admin-api']);
+  assert.ok(!consoleClient.defaultClientScopes.includes('kc-admin-api'));
   const fields = Object.fromEntries(original.toString('utf8').trim().split('\n').map(line => line.split('=')));
   assert.match(fields.MILVAGO_IDENTITY_INSTANCE, /^[a-f0-9]{64}$/);
   assert.match(fields.IDENTITY_DB_ADMIN_PASSWORD, /^[a-f0-9]{64}$/);

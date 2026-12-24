@@ -7,16 +7,25 @@ import (
 	"strings"
 )
 
+func dlpRuleHasConfirmation(rule DLPRule) bool {
+	// A transformed submission has the same confirmation boundary as Warn.
+	// Projecting away only the review flag would silently authorize the send.
+	if rule.Review {
+		return true
+	}
+	var effect struct {
+		Action string `json:"action"`
+	}
+	_ = json.Unmarshal(rule.Consequence, &effect)
+	return effect.Action == "warn"
+}
+
 func dlpHasConfirmation(policy DLPPolicy, activeOnly bool) bool {
 	if activeOnly && !policy.Inspection {
 		return false
 	}
 	return slices.ContainsFunc(policy.Rules, func(rule DLPRule) bool {
-		var effect struct {
-			Action string `json:"action"`
-		}
-		_ = json.Unmarshal(rule.Consequence, &effect)
-		return effect.Action == "warn" && (!activeOnly || rule.Mode == "active")
+		return dlpRuleHasConfirmation(rule) && (!activeOnly || rule.Mode == "active")
 	})
 }
 
@@ -104,11 +113,7 @@ func validateDLPConsequenceChanges(ctx context.Context, before, next DLPPolicy) 
 func dlpConfirmationPolicy(policy DLPPolicy) DLPPolicy {
 	rules := []DLPRule{}
 	for _, rule := range policy.Rules {
-		var effect struct {
-			Action string `json:"action"`
-		}
-		_ = json.Unmarshal(rule.Consequence, &effect)
-		if rule.Mode == "active" && effect.Action == "warn" {
+		if rule.Mode == "active" && dlpRuleHasConfirmation(rule) {
 			rules = append(rules, rule)
 		}
 	}

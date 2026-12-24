@@ -3,9 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -136,12 +134,10 @@ func (a *App) deviceDiscoveryPolicyRequest(w http.ResponseWriter, r *http.Reques
 	}
 	now := time.Now().UTC()
 	payload, _ := json.Marshal(map[string]any{"kind": "discovery_policy", "version": 1, "device_id": device, "revision": revision, "issued_at": now, "expires_at": now.Add(10 * time.Minute), "configuration": configuration, "catalog": catalog, "runs": runs})
-	signature := ed25519.Sign(a.policyKey(org), payload)
 	if err = tx.Commit(r.Context()); err != nil {
 		return err
 	}
-	reply(w, 200, map[string]string{"payload": base64.StdEncoding.EncodeToString(payload), "signature": base64.StdEncoding.EncodeToString(signature)})
-	return nil
+	return a.sendShortPolicy(w, r, org, device, "discovery", revision, payload)
 }
 func discoverySourceAllowed(source string, c DiscoverySettings) bool {
 	switch source {
@@ -203,7 +199,9 @@ func (a *App) ingestDiscoveryReportRequest(w http.ResponseWriter, r *http.Reques
 		return err
 	}
 	r = r.WithContext(context.WithValue(r.Context(), deviceIdentityKey{}, identity))
-	initial, err := a.lockDiscoveryReportAuthority(r, report)
+	digest := sha256.Sum256(raw)
+	hash := hex.EncodeToString(digest[:])
+	initial, err := a.lockDiscoveryReportAuthority(r, report, hash)
 	if err != nil {
 		return err
 	}
@@ -217,13 +215,16 @@ func (a *App) ingestDiscoveryReportRequest(w http.ResponseWriter, r *http.Reques
 	if err = a.validateDiscoveryReport(r.Context(), initial.organization, validatedCatalog, json.RawMessage(raw)); err != nil {
 		return err
 	}
-	current, err := a.lockDiscoveryReportAuthority(r, report)
+	current, err := a.lockDiscoveryReportAuthority(r, report, hash)
 	if err != nil {
 		return err
 	}
 	defer current.tx.Rollback(r.Context())
 	// A successful validation applies only to its exact immutable catalog, even
 	// when the catalog publisher has retained an earlier numeric revision.
+	if initial.completedReplay && !current.completedReplay {
+		return apiError{409, "run_not_active", "This collection is no longer active."}
+	}
 	if current.organization != initial.organization || current.device != initial.device || !bytes.Equal(current.catalog, validatedCatalog) {
 		return apiError{409, "revision_conflict", "Refresh discovery authorization."}
 	}
@@ -231,6 +232,16 @@ func (a *App) ingestDiscoveryReportRequest(w http.ResponseWriter, r *http.Reques
 	now := time.Now().Unix()
 	if report.Sequence <= 0 || report.ObservedAt < now-48*3600 || report.ObservedAt > now+60 {
 		return bad("Discovery timestamp or sequence is invalid.")
+	}
+	if current.completedReplay {
+		// Both authority checks and validation succeeded. The second check
+		// still holds the exact receipt lock. Never reopen or write to a
+		// completed run, even if its original response was never received.
+		if err = tx.Commit(r.Context()); err != nil {
+			return err
+		}
+		reply(w, 200, map[string]bool{"ok": true, "duplicate": true})
+		return nil
 	}
 	if _, err = tx.Exec(r.Context(), `SAVEPOINT discovery_page`); err != nil {
 		return err
@@ -264,8 +275,6 @@ func (a *App) ingestDiscoveryReportRequest(w http.ResponseWriter, r *http.Reques
 	} else if pages != report.Pages || observed.Unix() != report.ObservedAt || complete != report.Complete {
 		return apiError{409, "snapshot_conflict", "Discovery snapshot metadata changed."}
 	}
-	digest := sha256.Sum256(raw)
-	hash := hex.EncodeToString(digest[:])
 	page := strconv.Itoa(report.Page)
 	if previous, ok := hashes[page]; ok {
 		if previous != hash {

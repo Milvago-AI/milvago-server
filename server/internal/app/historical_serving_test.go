@@ -87,10 +87,30 @@ func TestHistoricalServingRejectsActiveAndRetainedRootsSharedWithEveryProducerPu
 		t.Fatal(err)
 	}
 	defer clear(session)
+	config.vaultRoot = bytes.Repeat([]byte{4}, 32)
+	if err := recordHistoricalPurposes(&config, session); err == nil {
+		t.Fatal("journal key reused by vault")
+	}
+	config.vaultRoot = bytes.Repeat([]byte{5}, 32)
+	if err := recordHistoricalPurposes(&config, session); err != nil {
+		t.Fatal(err)
+	}
+	root, key, _ := testHybridCert(t, nil, nil, "test-root")
+	server, serverKey, priv := testHybridCert(t, root, key, "test-server")
+	authority, issuerKey, caKey := testHybridCert(t, nil, nil, "test-authority")
+	seed := bytes.Repeat([]byte{6}, 32)
+	spec := channelSettings{root.Raw, "https://127.0.0.1:1", "https://127.0.0.1:2", "127.0.0.1:1", "127.0.0.1:2", server.Raw, priv, []tenantMaterial{{ID: "11111111-1111-4111-8111-111111111111", Keyset: "test1", Seed: bytes.Repeat([]byte{4}, 32), Certificate: authority.Raw, Key: caKey}}}
+	if err := configureChannel(&config, spec, session); err == nil || config.channel != nil {
+		t.Fatal("journal key reused for signing")
+	}
+	spec.Tenants[0].Seed = seed
+	if err := configureChannel(&config, spec, session); err != nil {
+		t.Fatal(err)
+	}
 	for _, purpose := range []struct {
 		name string
 		root []byte
-	}{{"session", session}, {"content", config.ContentKeys[1]}, {"signing", config.SigningKey[:32]}, {"journal", bytes.Repeat([]byte{4}, 32)}} {
+	}{{"vault", config.vaultRoot}, {"policy", seed}, {"issuer", issuerKey.Bytes()}, {"server", serverKey.Bytes()}, {"session", session}, {"content", config.ContentKeys[1]}, {"signing", config.SigningKey[:32]}, {"journal", bytes.Repeat([]byte{4}, 32)}} {
 		for _, retained := range []bool{false, true} {
 			t.Run(purpose.name+map[bool]string{false: "_active", true: "_retained"}[retained], func(t *testing.T) {
 				active := strings.Repeat("b", 32)

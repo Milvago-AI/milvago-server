@@ -83,8 +83,38 @@ func rpmRelations(names ...string) (rpmpack.Relations, error) {
 	return out, nil
 }
 
+// Only these fixed service names can be interpolated into a scriptlet.
+// Reject a shared or aliased group before RPM unpacks a group-readable profile.
+const rpmPrivateGroupCheck = ` <<'PY' || exit 1
+import grp, pwd, sys
+name = sys.argv[1]
+user = pwd.getpwnam(name)
+group = grp.getgrnam(name)
+if (user.pw_uid == 0 or group.gr_gid == 0 or user.pw_gid != group.gr_gid
+        or user.pw_shell not in ("/sbin/nologin", "/usr/sbin/nologin")
+        or pwd.getpwuid(user.pw_uid).pw_name != name
+        or grp.getgrgid(group.gr_gid).gr_name != name
+        or set(group.gr_mem) - {name}
+        or any(p.pw_name != name and (p.pw_uid == user.pw_uid or p.pw_gid == group.gr_gid)
+               for p in pwd.getpwall())
+        or any(g.gr_gid == group.gr_gid and (g.gr_name != name or set(g.gr_mem) - {name})
+               for g in grp.getgrall())):
+    raise SystemExit(f"Milvago requires a private {name} account and group")
+PY
+`
+
+const rpmAgentAccount = `id -u milvago-agent >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin milvago-agent || exit 1
+python3 -I -B - milvago-agent` + rpmPrivateGroupCheck
+
+const rpmFilterAccount = `id -u milvago-filter >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /sbin/nologin milvago-filter || exit 1
+python3 -I -B - milvago-filter` + rpmPrivateGroupCheck
+
 // newInstallerRPMPlan returns everything the package adds besides the release payload.
 func newInstallerRPMPlan(edition, version string, provision []byte) (installerRPMPlan, error) {
+	firefoxID, err := installerFirefoxID(edition)
+	if err != nil {
+		return installerRPMPlan{}, err
+	}
 	opposite := "commercial"
 	if edition == "commercial" {
 		opposite = "community"
@@ -93,9 +123,9 @@ func newInstallerRPMPlan(edition, version string, provision []byte) (installerRP
 	// Measured on the 0.5.43 Linux binaries (2026-09-23): GLIBC_2.34 at most. Without it a
 	// RHEL 8 host (glibc 2.28) installs the package, then every binary fails to start.
 	// Re-measure when the Linux build image changes (deploy/Endpoint.Dockerfile).
-	requires := []string{"systemd", "python3", "util-linux", "libc.so.6(GLIBC_2.34)(64bit)"}
+	requires := []string{"systemd", "python3", "util-linux", "shadow-utils", "libc.so.6(GLIBC_2.34)(64bit)"}
 	if edition == "commercial" {
-		requires = append(requires, "python3-setools", "python3-libselinux", "policycoreutils-python-utils", "selinux-policy-devel", "checkpolicy", "make", "shadow-utils", "ca-certificates")
+		requires = append(requires, "python3-setools", "python3-libselinux", "policycoreutils-python-utils", "selinux-policy-devel", "checkpolicy", "make", "ca-certificates")
 	}
 	req, err := rpmRelations(requires...)
 	if err != nil {
@@ -129,6 +159,7 @@ User=milvago-agent
 Group=milvago-agent
 RuntimeDirectory=milvago
 RuntimeDirectoryMode=0755
+LoadCredentialEncrypted=milvago-community-device-key
 ExecStartPre=/opt/milvago-community/milvago-browser-agent bootstrap /var/lib/milvago-browser /opt/milvago-community/provision.json "%H"
 ExecStart=/opt/milvago-community/milvago-browser-agent service /var/lib/milvago-browser
 Restart=always
@@ -155,24 +186,10 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 `, 0644))
-		p.pre = "id -u milvago-agent >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin milvago-agent || exit 1\n"
+		p.pre = rpmAgentAccount
 		p.post = `systemd-tmpfiles --create /usr/lib/tmpfiles.d/milvago-community.conf || exit 1
-python3 - <<'PY'
-import json,os,pathlib,re
-package=pathlib.Path('/opt/milvago-community')
-chromium=(package/'extension-id.txt').read_text().strip()
-gecko=(package/'extension-firefox-id.txt').read_text().strip()
-if not re.fullmatch('[a-p]{32}',chromium) or not re.fullmatch(r'[a-z0-9.-]+@milvago\.app',gecko):raise SystemExit('Invalid extension identity')
-manifest={'name':'app.milvago.browser','description':'Milvago browser policy bridge','path':str(package/'milvago-browser-agent'),'type':'stdio','allowed_origins':['chrome-extension://'+chromium+'/']}
-# A umask 027 host would otherwise leave the directories and manifests unreadable to the browser.
-os.umask(0o022)
-def publish(name,body):
- directory=pathlib.Path(name);directory.mkdir(parents=True,exist_ok=True)
- (directory/'app.milvago.browser.json').write_text(json.dumps(body))
-for name in ['/etc/opt/chrome/native-messaging-hosts','/etc/chromium/native-messaging-hosts','/etc/opt/edge/native-messaging-hosts','/etc/opt/brave/native-messaging-hosts']:publish(name,manifest)
-manifest.pop('allowed_origins');manifest['allowed_extensions']=[gecko]
-for name in ['/usr/lib/mozilla/native-messaging-hosts','/usr/lib64/mozilla/native-messaging-hosts']:publish(name,manifest)
-PY
+python3 -I -B - /opt/milvago-community milvago-browser-agent ` + firefoxID + ` <<'PY' || exit 1
+` + rpmNativeRegistration + `PY
 systemctl daemon-reload || exit 1
 # Retire the per-user unit of earlier packages; its file left with the upgrade.
 systemctl --global disable milvago-community.service >/dev/null 2>&1 || :
@@ -195,8 +212,8 @@ fi
 `
 		p.preun = `if [ "$1" = 0 ]; then
  systemctl disable --now milvago-community.service >/dev/null 2>&1 || :
- for directory in /etc/opt/chrome /etc/chromium /etc/opt/edge /etc/opt/brave; do rm -f "$directory/native-messaging-hosts/app.milvago.browser.json"; done
- rm -f /usr/lib/mozilla/native-messaging-hosts/app.milvago.browser.json /usr/lib64/mozilla/native-messaging-hosts/app.milvago.browser.json
+python3 -I -B - /opt/milvago-community milvago-browser-agent ` + firefoxID + ` --remove <<'PY' || echo 'Milvago: browser registration cleanup incomplete.' >&2
+` + rpmNativeRegistration + `PY
 fi
 `
 		p.postun = "systemctl daemon-reload >/dev/null 2>&1 || :\n"
@@ -212,6 +229,13 @@ fi
 		rpmText("/usr/lib/tmpfiles.d/milvago-commercial.conf", `d /run/milvago 0755 milvago-agent milvago-agent -
 d /var/lib/milvago-commercial 0750 milvago-agent milvago-agent -
 d /var/lib/milvago-collector 0700 root root -
+d /var/lib/milvago-browser-policy 0700 root root -
+d /etc/opt/chrome/policies/managed - - - -
+d /etc/opt/edge/policies/managed - - - -
+d /etc/chromium/policies/managed - - - -
+d /etc/brave/policies/managed - - - -
+d /etc/opt/vivaldi/policies/managed - - - -
+d /etc/firefox/policies - - - -
 d /etc/claude-code 0755 root root -
 d /etc/claude-code/managed-settings.d 0755 root root -
 d /etc/codex 0755 root root -
@@ -224,6 +248,7 @@ Wants=network-online.target milvago-collector.service
 Type=simple
 User=milvago-agent
 Group=milvago-agent
+LoadCredentialEncrypted=milvago-commercial-device-key
 ExecStartPre=/opt/milvago-commercial/milvago-commercial-bridge bootstrap /var/lib/milvago-commercial /etc/milvago-commercial/provision.json "%H"
 ExecStart=/opt/milvago-commercial/milvago-commercial-bridge service /var/lib/milvago-commercial
 Restart=always
@@ -266,21 +291,23 @@ ProtectHome=read-only
 RuntimeDirectory=milvago-collector
 RuntimeDirectoryMode=0755
 ReadWritePaths=/var/lib/milvago-collector /etc/claude-code /etc/codex
+ReadWritePaths=/var/lib/milvago-browser-policy /etc/opt/chrome/policies/managed /etc/opt/edge/policies/managed /etc/chromium/policies/managed /etc/brave/policies/managed /etc/opt/vivaldi/policies/managed /etc/firefox/policies
 RestrictAddressFamilies=AF_UNIX AF_INET
 PrivateTmp=yes
 UMask=0077
 [Install]
 WantedBy=multi-user.target
 `, 0644),
-		rpmDirectory("/etc/milvago-model-filter", 0750),
-		rpmpack.RPMFile{Name: "/etc/milvago-model-filter/config.json", Body: []byte(`{"state_dir":"/var/lib/milvago-model-filter/state","provision_file":"/etc/milvago-model-filter/provision.json","bindings":[]}` + "\n"), Mode: 0600, Owner: "root", Group: "root", Type: rpmpack.ConfigFile | rpmpack.NoReplaceFile},
-		rpmpack.RPMFile{Name: "/etc/milvago-model-filter/provision.json", Body: provision, Mode: 0600, Owner: "root", Group: "root", Type: rpmpack.ConfigFile | rpmpack.NoReplaceFile},
+		// Match register-model-filter.sh after installation and rpm --restore.
+		// The pre-install script verifies the dedicated group before unpacking.
+		rpmpack.RPMFile{Name: "/etc/milvago-model-filter", Mode: 040750, Owner: "root", Group: "milvago-filter"},
+		rpmpack.RPMFile{Name: "/etc/milvago-model-filter/config.json", Body: []byte(`{"state_dir":"/var/lib/milvago-model-filter/state","provision_file":"/etc/milvago-model-filter/provision.json","bindings":[]}` + "\n"), Mode: 0640, Owner: "root", Group: "milvago-filter", Type: rpmpack.ConfigFile | rpmpack.NoReplaceFile},
+		rpmpack.RPMFile{Name: "/etc/milvago-model-filter/provision.json", Body: provision, Mode: 0640, Owner: "root", Group: "milvago-filter", Type: rpmpack.ConfigFile | rpmpack.NoReplaceFile},
 	)
 	// --user-group: files and units name the milvago-agent group, which useradd creates
 	// only by distribution default otherwise.
 	p.pre = `test "$(getenforce 2>/dev/null)" = Enforcing || { echo 'Milvago native model confinement requires SELinux Enforcing.' >&2; exit 1; }
-id -u milvago-agent >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin milvago-agent || exit 1
-if [ -f /etc/systemd/system/milvago-model-filter.service ]; then
+` + rpmAgentAccount + rpmFilterAccount + `if [ -f /etc/systemd/system/milvago-model-filter.service ]; then
  systemctl stop milvago-model-filter.service || exit 1
 fi
 `
@@ -301,22 +328,8 @@ if [ "$1" = 1 ]; then
 else
  /opt/milvago-commercial/milvago-collector provision-json /opt/milvago-commercial/provision.json /var/lib/milvago-collector/provision.json || exit 1
 fi
-python3 - <<'PY'
-import json,os,pathlib,re
-package=pathlib.Path('/opt/milvago-commercial')
-chromium=(package/'extension-id.txt').read_text().strip()
-gecko=(package/'extension-firefox-id.txt').read_text().strip()
-if not re.fullmatch('[a-p]{32}',chromium) or not re.fullmatch(r'[a-z0-9.-]+@milvago\.app',gecko):raise SystemExit('Invalid extension identity')
-manifest={'name':'app.milvago.browser','description':'Milvago browser policy bridge','path':str(package/'milvago-commercial-bridge'),'type':'stdio','allowed_origins':['chrome-extension://'+chromium+'/']}
-# A umask 027 host would otherwise leave the directories and manifests unreadable to the browser.
-os.umask(0o022)
-def publish(name,body):
- directory=pathlib.Path(name);directory.mkdir(parents=True,exist_ok=True)
- (directory/'app.milvago.browser.json').write_text(json.dumps(body))
-for name in ['/etc/opt/chrome/native-messaging-hosts','/etc/chromium/native-messaging-hosts','/etc/opt/edge/native-messaging-hosts','/etc/opt/brave/native-messaging-hosts']:publish(name,manifest)
-manifest.pop('allowed_origins');manifest['allowed_extensions']=[gecko]
-for name in ['/usr/lib/mozilla/native-messaging-hosts','/usr/lib64/mozilla/native-messaging-hosts']:publish(name,manifest)
-PY
+python3 -I -B - /opt/milvago-commercial milvago-commercial-bridge ` + firefoxID + ` <<'PY' || exit 1
+` + rpmNativeRegistration + `PY
 systemctl daemon-reload || exit 1
 # Retire the previous RPM user bridge before the machine bridge owns IPC.
 systemctl --global disable milvago-commercial.service >/dev/null 2>&1 || :
@@ -329,6 +342,13 @@ if command -v loginctl >/dev/null; then
    runuser -u "$account" -- env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" systemctl --user daemon-reload >/dev/null 2>&1 || :
   fi
  done
+fi
+if [ "${MILVAGO_DISCOVERY_MANAGED:-0}" = 1 ]; then
+ # The enrollment unit may be offline. Only its protected device or pending
+ # installation can authorize the collector. Never import the bridge cache.
+ systemctl stop milvago-collector.service || exit 1
+ systemctl start milvago-discovery-enroll.service || echo 'Milvago: checking protected offline enrollment.' >&2
+ /opt/milvago-commercial/milvago-collector browser-policy-provision-discovery || exit 1
 fi
 systemctl enable milvago-collector.service milvago-commercial.service || exit 1
 if [ "$1" = 1 ]; then
@@ -349,8 +369,11 @@ fi
 	p.preun = `if [ "$1" = 0 ]; then
  /opt/milvago-commercial/register-model-filter.sh --remove /etc/milvago-model-filter/config.json /opt/milvago-commercial/milvago-model-filter || echo 'Milvago: model filter teardown incomplete; check semodule -l and semanage.' >&2
  systemctl disable --now milvago-commercial.service milvago-collector.service >/dev/null 2>&1 || :
- for directory in /etc/opt/chrome /etc/chromium /etc/opt/edge /etc/opt/brave; do rm -f "$directory/native-messaging-hosts/app.milvago.browser.json"; done
- rm -f /usr/lib/mozilla/native-messaging-hosts/app.milvago.browser.json /usr/lib64/mozilla/native-messaging-hosts/app.milvago.browser.json
+ if [ -e /var/lib/milvago-browser-policy/anchor.json ]; then
+  /opt/milvago-commercial/milvago-collector browser-policy-restore || echo 'Milvago: browser policy restoration incomplete.' >&2
+ fi
+python3 -I -B - /opt/milvago-commercial milvago-commercial-bridge ` + firefoxID + ` --remove <<'PY' || echo 'Milvago: browser registration cleanup incomplete.' >&2
+` + rpmNativeRegistration + `PY
 fi
 `
 	p.postun = "systemctl daemon-reload >/dev/null 2>&1 || :\n"
@@ -467,3 +490,68 @@ func buildInstallerRPM(directory, source string, provision InstallerProvision) (
 	}
 	return result, output.Close()
 }
+
+// Fixed package paths and Firefox IDs come from the server. No provision
+// field or payload-provided string is interpolated into a root shell.
+const rpmNativeRegistration = `import json,os,pathlib,re,stat,sys,tempfile
+package=pathlib.Path(sys.argv[1])
+remove=sys.argv[4:]==['--remove']
+if not remove and len(sys.argv)!=4:raise SystemExit('Invalid registration mode')
+def protected(directory):
+ info=directory.lstat()
+ return stat.S_ISDIR(info.st_mode) and info.st_uid==0 and not info.st_mode&0o022
+if not protected(package.parent) or not protected(package):raise SystemExit('Unsafe browser package directory')
+def identity(name):
+ path=package/name
+ info=path.lstat()
+ if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022 or info.st_size>128:
+  raise SystemExit('Unsafe browser identity')
+ return path.read_bytes().strip(b' \t\n\r').decode('ascii')
+chromium=identity('extension-id.txt')
+gecko=identity('extension-firefox-id.txt')
+if not re.fullmatch('[a-p]{32}',chromium) or gecko!=sys.argv[3]:raise SystemExit('Invalid extension identity')
+manifest={'name':'app.milvago.browser','description':'Milvago browser policy bridge','path':str(package/sys.argv[2]),'type':'stdio','allowed_origins':['chrome-extension://'+chromium+'/']}
+os.umask(0o022)
+def publish(name,body):
+ directory=pathlib.Path('/')
+ for part in pathlib.Path(name).parts[1:]:
+  directory=directory/part
+  if not remove:directory.mkdir(mode=0o755,exist_ok=True)
+  try:safe=protected(directory)
+  except FileNotFoundError:
+   if remove:return
+   raise
+  if not safe:
+   if remove:
+    print('Milvago: skipped unsafe native host directory',file=sys.stderr)
+    return
+   raise SystemExit('Unsafe native host directory')
+ if remove:
+  # Native host locations are shared across editions and installation methods.
+  # Only unlink our exact, unchanged, single-link file in a trusted directory.
+  path=directory/'app.milvago.browser.json'
+  expected=json.dumps(body).encode()
+  try:
+   info=path.lstat()
+   if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022 or info.st_nlink!=1 or info.st_size!=len(expected):return
+   with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as src:
+    if src.read(len(expected)+1)!=expected:return
+    current=path.lstat()
+    if not os.path.samestat(info,os.fstat(src.fileno())) or not os.path.samestat(info,current) or current.st_ctime_ns!=info.st_ctime_ns:return
+    path.unlink()
+  except FileNotFoundError:pass
+  return
+ fd,tmp=tempfile.mkstemp(dir=directory)
+ try:
+  with os.fdopen(fd,'w') as stream:
+   json.dump(body,stream)
+   stream.flush()
+   os.fchmod(stream.fileno(),0o644)
+   os.fsync(stream.fileno())
+  os.replace(tmp,directory/'app.milvago.browser.json')
+ finally:
+  if os.path.lexists(tmp):os.unlink(tmp)
+for name in ['/etc/opt/chrome/native-messaging-hosts','/etc/chromium/native-messaging-hosts','/etc/opt/edge/native-messaging-hosts','/etc/opt/brave/native-messaging-hosts']:publish(name,manifest)
+manifest.pop('allowed_origins');manifest['allowed_extensions']=[gecko]
+for name in ['/usr/lib/mozilla/native-messaging-hosts','/usr/lib64/mozilla/native-messaging-hosts']:publish(name,manifest)
+`

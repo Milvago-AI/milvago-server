@@ -108,10 +108,13 @@ BEGIN
  -- must not freeze new publications, including after a policy change or erasure.
  -- This progress flag only permits reconstruction: no previous payload is reused,
  -- and the current policy, source visibility and erasure fence still apply.
- IF (SELECT count(*) FROM (SELECT 1 FROM public.readmodel_work w
-  WHERE w.organization_id=tenant AND w.family='shadow' LIMIT 5001) pending)>5000
-  AND NOT EXISTS(SELECT 1 FROM public.readmodel_presence_snapshots s WHERE s.organization_id=tenant
-   AND isfinite(s.as_of) AND s.published_once) THEN RETURN false; END IF;
+ -- Keep both checks in one statement snapshot. CASE skips the initial
+ -- queue scan on subsequent refreshes, even if the drained heap is large.
+ IF (CASE WHEN EXISTS(SELECT 1 FROM public.readmodel_presence_snapshots s WHERE s.organization_id=tenant
+   AND isfinite(s.as_of) AND s.published_once) THEN false
+  ELSE (SELECT count(*) FROM (SELECT 1 FROM public.readmodel_work w
+   WHERE w.organization_id=tenant AND w.family='shadow' LIMIT 5001) pending)>5000
+ END) THEN RETURN false; END IF;
  -- Source FK locks precede the root header, as they do in device erasure.
  BEGIN
   PERFORM public.rebuild_presence_history(tenant,data_days,requested_identity_days);
@@ -122,10 +125,12 @@ BEGIN
  END;
  PERFORM 1 FROM public.readmodel_presence_snapshots s WHERE s.organization_id=tenant FOR UPDATE;
  IF NOT FOUND THEN RAISE EXCEPTION 'platform snapshot header is not initialized'; END IF;
+ -- Allow a slow publication to overlap the next rebuild. A coordinator
+ -- tick can cost another second. The hard lifetime stays at four seconds.
  IF EXISTS(SELECT 1 FROM public.readmodel_presence_snapshots s WHERE s.organization_id=tenant
   AND s.retention_days=data_days AND s.identity_days=requested_identity_days AND s.window_days=width_days
   AND greatest(s.identity_cutoff,anchor-requested_identity_days*interval '24 hours')>=effective_cutoff
-  AND s.as_of>anchor-interval '2 seconds' AND s.valid_until>clock_timestamp()+interval '2 seconds') THEN RETURN false; END IF;
+  AND s.as_of>anchor-interval '2 seconds' AND s.valid_until>clock_timestamp()+interval '2500 milliseconds') THEN RETURN false; END IF;
  PERFORM set_config('milvago.identity_retained_after',effective_cutoff::text,true);
  DELETE FROM public.readmodel_presence_snapshot_rows r WHERE r.organization_id=tenant;
  WITH state AS MATERIALIZED (

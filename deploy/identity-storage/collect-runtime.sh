@@ -15,7 +15,7 @@ packages=$root/usr/share/milvago/identity-native-packages.tsv
 
 test "$(dpkg-query -W -f='${Version}' libpq5)" = '19.0-2.pgdg13+1'
 test "$(dpkg-query -W -f='${Version}' postgresql-client-19)" = '19.0-2.pgdg13+1'
-test "$(/usr/local/bin/node --version)" = 'v26.13.0'
+test "$(/usr/local/bin/node --version)" = 'v26.15.0'
 sha256sum -c /usr/local/share/milvago/node-libatomic.sha256 >/dev/null
 test "$(cat /usr/local/share/milvago/node-libatomic-package.tsv)" = "$(printf 'libatomic1:amd64\t14.2.0-19')"
 install -D -m 0644 /usr/local/share/milvago/node-LICENSE "$root/licenses/Node-LICENSE"

@@ -52,6 +52,7 @@ export type Overview = {
   timeline: { hour: string; events: number; blocked: number }[];
 };
 export type Device = {
+  certificate_recovery?: boolean;
   collector_health?: {tool:string;state:string;version?:string;last_ok_at?:string;skipped_trees:number;managed_config_tampered:number}[];
   id: string;
   hostname: string;
@@ -60,8 +61,11 @@ export type Device = {
   status: string;
   last_seen: string | null;
   os_user: string;
+  os_user_hidden?: boolean;
   /** Browsers whose extension last reported to the agent, keyed by tool. */
   browsers?: Record<string, string>;
+  offered_version?: string;
+  browser_versions?: Record<string, { version: string; observed_at: string }>;
   /** What the agent last reported about its own signed update, if anything. */
   update_status?: string;
   update_reported_at?: string | null;
@@ -80,7 +84,7 @@ export type DeviceGroup = {
   created_at: string;
   updated_at: string;
 };
-export type Platform = "windows" | "linux";
+export type Platform = "windows" | "linux" | "macos";
 /** The organization's durable deployment credential. The secret is never part of it. */
 export type DeploymentKey = {
   id: string;

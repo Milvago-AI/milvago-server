@@ -125,7 +125,26 @@ func run(ctx context.Context, log *slog.Logger) (result error) {
 		workers = append(workers, a.RunExports)
 	}
 	log.Info("Milvago listening", "address", c.Listen, "edition", app.Edition, "role", c.ProcessRole())
-	return serveAndDrain(ctx, srv, listener, 110*time.Second, workers...)
+	agents, sockets, err := a.AgentListeners(srv.Handler)
+	if err != nil {
+		listener.Close()
+		return err
+	}
+	group, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, len(agents))
+	for i, agent := range agents {
+		go func() {
+			defer stop()
+			done <- serveAndDrain(group, agent, sockets[i], 110*time.Second)
+		}()
+	}
+	result = serveAndDrain(group, srv, listener, 110*time.Second, workers...)
+	stop()
+	for range agents {
+		result = errors.Join(result, <-done)
+	}
+	return result
 }
 
 // The signal stops new work first. Shutdown is awaited in the main goroutine,

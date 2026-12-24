@@ -119,11 +119,6 @@ func decodePublisherEnvelope(raw []byte, key ed25519.PublicKey, minimum int64, o
 	if d.Decode(&h) != nil || d.Decode(new(any)) != io.EOF || h.Kind != "detection_catalog" || h.Schema != 1 || h.Revision < 1 || h.Revision < minimum || !h.ExpiresAt.After(now) || h.IssuedAt.After(now.Add(time.Minute)) || !h.ExpiresAt.After(h.IssuedAt) || h.ExpiresAt.Sub(h.IssuedAt) > 7*24*time.Hour {
 		return h, nil, errors.New("publisher authority invalid")
 	}
-	for _, v := range []string{h.MinEngine.Extension, h.MinEngine.Bridge} {
-		if !versionPattern.MatchString(v) || versionNewer(v, detectionEngineVersion) {
-			return h, nil, errors.New("publisher engine incompatible")
-		}
-	}
 	content, e := base64.StdEncoding.DecodeString(h.Content)
 	if e != nil {
 		return h, nil, errors.New("invalid publisher content")
@@ -132,6 +127,9 @@ func decodePublisherEnvelope(raw []byte, key ed25519.PublicKey, minimum int64, o
 	digest := hex.EncodeToString(sum[:])
 	if digest != h.ContentHash || (h.Revision == minimum && oldHash != "" && oldHash != digest) {
 		return h, nil, errors.New("publisher content changed")
+	}
+	if e = validatePublisherProxyEngines(h, content); e != nil {
+		return h, nil, e
 	}
 	if _, e = decodeDetection(content); e != nil {
 		return h, nil, e
@@ -344,7 +342,7 @@ func (state *publisherSnapshotState) finishHealth() {
 // Consent rows remain locked through delivery: a completed opt-out cannot race
 // a send assembled from an older consent. Organization IDs stay local.
 func (a *App) publisherSnapshot(ctx context.Context, tx pgx.Tx) (publisherBatch, []publisherConsent, string, bool, error) {
-	batch := publisherBatch{SentAt: time.Now().UTC(), EngineVersion: detectionEngineVersion, ProviderHealth: []publisherHealth{}}
+	batch := publisherBatch{SentAt: time.Now().UTC(), EngineVersion: detectionPublisherEngineVersion, ProviderHealth: []publisherHealth{}}
 	var root string
 	if e := tx.QueryRow(ctx, "SELECT organization_id FROM app_config").Scan(&root); e != nil {
 		return batch, nil, "", false, e

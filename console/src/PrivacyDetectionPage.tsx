@@ -1,3 +1,4 @@
+import { VaultPanel } from "./VaultPanel";
 import { PublisherPanel } from "./PublisherPanel";
 import { DetectionCatalog } from "./DetectionCatalog";
 import { useContext, useState } from "react";
@@ -20,7 +21,7 @@ type Health={items:{provider:string;state:string;catalog_revision:number;devices
 // Shared by the diagnostic table and the banner so the two never name the same state
 // differently; the detector verdicts themselves are computed server-side.
 const detectionStates:Record<string,TranslationKey>={dom_only:"detectionDOMOnly",no_transport:"detectionNoTransport",partial:"detectionPartialTransport",degraded_dom:"detectionDegraded",suspect:"detectionSuspect",insufficient_data:"reportsInsufficientData",ok:"detectionHealthy"};
-export function PrivacyPanel(){const r=useResource<Privacy>("/api/privacy"),{session}=useContext(Context);return <><ResourceView resource={r}>{v=><><PrivacyForm key={v.revision} value={v} reload={r.reload}/><PublisherSharingForm key={`publisher-${v.revision}`} value={v} reload={r.reload}/></>}</ResourceView>{can(session,"identity.erase")&&<AliasRotation done={r.reload}/ >}</>}
+export function PrivacyPanel(){const r=useResource<Privacy>("/api/privacy"),{session}=useContext(Context);return <><ResourceView resource={r}>{v=><><PrivacyForm key={v.revision} value={v} reload={r.reload}/><PublisherSharingForm key={`publisher-${v.revision}`} value={v} reload={r.reload}/></>}</ResourceView>{can(session,"settings.manage")&&<VaultPanel key={session.organization.id} organization={session.organization.id}/> }{can(session,"identity.erase")&&<AliasRotation done={r.reload}/ >}</>}
 export function PrivacyForm({value,reload}:Readonly<{value:Privacy;reload:()=>void}>){
  const t=useText(),{session,refreshSession}=useContext(Context),m=useMutation(),[config,setConfig]=useState(value.config),[reason,setReason]=useState("");
  const set=<K extends keyof PrivacyConfig>(key:K,v:PrivacyConfig[K])=>setConfig(c=>({...c,[key]:v}));

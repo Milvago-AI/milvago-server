@@ -56,7 +56,20 @@ const (
 )
 
 func (a *App) downloadInstaller(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	provision, err := a.installerProvision(r.Context(), tx, s.OrganizationID, r.PathValue("platform"))
+	// Enrollment admission must not select a package builder for a new platform.
+	platform := r.PathValue("platform")
+	extension, media := "", ""
+	switch platform {
+	case "windows":
+		extension, media = "msi", "application/x-msi"
+	case "linux":
+		extension, media = "rpm", "application/x-rpm"
+	case "macos":
+		return apiError{503, "installer_unavailable", "A verified installer release is not available for this platform."}
+	default:
+		return bad("Unsupported installer platform.")
+	}
+	provision, err := a.installerProvision(r.Context(), tx, s.OrganizationID, platform)
 	if err != nil {
 		return err
 	}
@@ -125,7 +138,7 @@ func (a *App) downloadInstaller(w http.ResponseWriter, r *http.Request, tx pgx.T
 	}
 	source = snapshot
 	result := source
-	if provision.Platform != "windows" {
+	if provision.Platform == "linux" {
 		raw, marshalErr := json.Marshal(provision)
 		if marshalErr != nil {
 			return marshalErr
@@ -153,12 +166,6 @@ func (a *App) downloadInstaller(w http.ResponseWriter, r *http.Request, tx pgx.T
 	endBuild()
 	if result != source {
 		_ = os.Remove(source)
-	}
-	extension := "msi"
-	media := "application/x-msi"
-	if provision.Platform == "linux" {
-		extension = "rpm"
-		media = "application/x-rpm"
 	}
 	name := fmt.Sprintf("milvago-%s-%s-%s.%s", Edition, provision.Version, provision.ProfileID[:8], extension)
 	w.Header().Set(headerContentType, media)
@@ -464,19 +471,46 @@ func validateInstallerIdentity(payload, edition string) error {
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
 		return fmt.Errorf("invalid installer session script")
 	}
-	extensionID := filepath.Join(payload, "extension-id.txt")
-	info, err = os.Lstat(extensionID)
-	if err != nil || !info.Mode().IsRegular() {
-		return fmt.Errorf("invalid installer extension identity")
+	expected, err := installerFirefoxID(edition)
+	if err != nil {
+		return err
 	}
-	id, err := readConfined(extensionID)
-	if err != nil || len(strings.TrimSpace(string(id))) != 32 {
-		return fmt.Errorf("invalid installer extension identity")
-	}
-	for _, c := range strings.TrimSpace(string(id)) {
-		if c < 'a' || c > 'p' {
+	for _, name := range []string{"extension-id.txt", "extension-firefox-id.txt"} {
+		path := filepath.Join(payload, name)
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > 128 {
+			return fmt.Errorf("invalid installer identity file %s", name)
+		}
+		raw, err := readConfined(path)
+		if err != nil || len(raw) > 128 {
+			return fmt.Errorf("unreadable installer identity %s", name)
+		}
+		id := strings.Trim(string(raw), " \t\n\r")
+		if name == "extension-firefox-id.txt" {
+			if id != expected {
+				return fmt.Errorf("Firefox identity does not match installer edition")
+			}
+			continue
+		}
+		if len(id) != 32 {
 			return fmt.Errorf("invalid installer extension identity")
+		}
+		for _, c := range id {
+			if c < 'a' || c > 'p' {
+				return fmt.Errorf("invalid installer extension identity")
+			}
 		}
 	}
 	return nil
+}
+
+func installerFirefoxID(edition string) (string, error) {
+	switch edition {
+	case "community":
+		return "browser-community@milvago.app", nil
+	case "commercial":
+		return "browser-enterprise@milvago.app", nil
+	default:
+		return "", fmt.Errorf("unknown installer edition")
+	}
 }

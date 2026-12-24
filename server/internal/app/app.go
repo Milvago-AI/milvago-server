@@ -33,6 +33,9 @@ import (
 const logoutPath = "/auth/logout"
 
 type App struct {
+	crypto               cryptoStats
+	policyRetries        policyRetries
+	readers              vaultReaders
 	config               Config
 	db                   *pgxpool.Pool
 	readDB               *pgxpool.Pool
@@ -134,6 +137,9 @@ type registeredRoute struct {
 var deviceBudget = map[string]int{
 	"/v1/policy":         60,
 	"/v2/policy":         60,
+	"/v5/certificates":   4,
+	"/v5/profile":        4,
+	"/v5/policy":         60,
 	"/v3/policy":         60,
 	"/v2/identity/start": 12,
 	"/v3/enforcement":    60,
@@ -337,6 +343,9 @@ func New(ctx context.Context, c Config, p *pgxpool.Pool, logger *slog.Logger) (*
 		return nil, e
 	}
 	a := &App{config: c, db: p, log: logger, mux: http.NewServeMux()}
+	if c.channel != nil && c.channel.allowLegacy {
+		logger.Warn("hybrid migration mode permits legacy agent requests on the public API")
+	}
 	if !c.ServesAPI() {
 		if c.ProcessRole() == RoleMaintenance {
 			if e := a.initBackgroundIdentity(); e != nil {
@@ -380,6 +389,7 @@ func New(ctx context.Context, c Config, p *pgxpool.Pool, logger *slog.Logger) (*
 	a.console("POST /api/devices/{id}/revoke", permDevicesManage, a.revoke)
 	// Deleting a device cascades through its whole history. Keep this action
 	// session-only and limited to device managers.
+	a.sessionOnly("POST /api/devices/{id}/certificate/recover", permDevicesManage, a.recoverCertificate)
 	a.sessionOnly("DELETE /api/devices/{id}", permDevicesManage, a.deleteDevice)
 	a.console("GET /api/members", permMembersRead, a.members)
 	a.console("GET /api/roles", permMembersRead, a.roles)
@@ -446,6 +456,12 @@ func (a *App) Handler() http.Handler {
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/auth/") || strings.HasPrefix(r.URL.Path, "/v1/") || strings.HasPrefix(r.URL.Path, "/v2/") || strings.HasPrefix(r.URL.Path, "/v3/") || r.URL.Path == mcpPath || isProbePath(r.URL.Path) || isMetricsPath(r.URL.Path) {
 			w.Header().Set("Cache-Control", "no-store")
+		}
+		if a.rejectPublicAgent(r) {
+			a.crypto.publicRejected.Add(1)
+			w.Header().Set("Cache-Control", "no-store")
+			reply(w, http.StatusForbidden, map[string]string{"error": "hybrid_channel_required", "message": "Use the dedicated agent channel."})
+			return
 		}
 		if a.config.DemoReadOnly && demoRefuses(r.Method, r.URL.Path) {
 			reply(w, 403, map[string]string{"error": "demo_read_only", "message": "This demonstration instance is read-only."})

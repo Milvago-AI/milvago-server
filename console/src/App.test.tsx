@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
@@ -45,37 +45,53 @@ describe('Console workflows', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Activer le thème sombre' }));
     expect(document.cookie).toContain('milvago_theme=dark');
   });
-  it('downloads an installer for the organization without creating any package', async () => {
+  it('downloads the standalone macOS installer without opening a verification dialog', async () => {
+    window.location.hash = '#devices';
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn().mockReturnValue('blob:installer') });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      expect(this.download).toBe('milvago-macos-installer.pkg');
+    });
+    const fetchMock = serve({ '/api/devices': devices([]), '/api/settings': confirmedSettings, '/api/shadow/settings': deviceShadowSettings }, url =>
+      url === '/api/installer/macos/standalone' ? new Response('pkg', { headers: { 'Content-Type': 'application/octet-stream' } }) : undefined);
+    render(<App />); const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /Télécharger l’agent/ }));
+    await user.click(await screen.findByRole('button', { name: 'Télécharger l’installateur macOS (.pkg)' }));
+    expect(click).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls.some(([url]) => url === '/api/installer/macos/package')).toBe(false);
+    expect(screen.queryByRole('dialog', { name: 'Vérifier le second facteur' })).not.toBeInTheDocument();
+  });
+  it.each(['windows', 'macos'] as const)('downloads the %s installer for the organization', async platform => {
     window.location.hash = '#devices';
     const createObjectURL = vi.fn().mockReturnValue('blob:installer-file');
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
-    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { expect(this.download).toBe('milvago-windows-package.zip'); });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { expect(this.download).toBe(`milvago-${platform}-package.zip`); });
     const automatic = { ...deviceShadowSettings, config: { ...deviceShadowSettings.config, enrollment: { approval: 'automatic' as const, cidrs: [] } } };
-    const fetchMock = serve({ '/api/devices': devices([]), '/api/settings': confirmedSettings, '/api/shadow/settings': automatic }, url => url === '/api/installer/windows/package' ? new Response('package', { headers: { 'X-Milvago-Installer-Version': '0.5.10' } }) : undefined);
+    const fetchMock = serve({ '/api/devices': devices([]), '/api/settings': confirmedSettings, '/api/shadow/settings': automatic }, url => url === `/api/installer/${platform}/package` ? new Response('package', { headers: { 'Content-Type': 'application/zip', 'X-Milvago-Installer-Version': '0.5.10' } }) : undefined);
     render(<App />); const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /Télécharger l’agent/ }));
-    const windows = await screen.findByRole('button', { name: 'Windows ZIP' });
-    await waitFor(() => expect(windows).toBeEnabled());
-    await user.click(windows);
+    const button = await screen.findByRole('button', { name: platform === 'windows' ? 'Windows ZIP' : 'ZIP d’enrôlement macOS' });
+    await waitFor(() => expect(button).toBeEnabled());
+    await user.click(button);
     expect(click).toHaveBeenCalledOnce();
     expect(screen.getAllByRole('status')).toContain(await screen.findByText('Version téléchargée : 0.5.10'));
-    expect(fetchMock).toHaveBeenCalledWith('/api/installer/windows/package', expect.objectContaining({ method: 'POST', credentials: 'same-origin', headers: expect.objectContaining({ 'X-CSRF-Token': 'session-csrf', Accept: 'application/zip' }) }));
+    expect(fetchMock).toHaveBeenCalledWith(`/api/installer/${platform}/package`, expect.objectContaining({ method: 'POST', credentials: 'same-origin', headers: expect.objectContaining({ 'X-CSRF-Token': 'session-csrf', Accept: 'application/zip' }) }));
     // The package is assembled for this download; no deployment key is created.
-    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/installer/windows/package')).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([url]) => url === `/api/installer/${platform}/package`)).toHaveLength(1);
   });
-  it('asks before redirecting for Windows ZIP second-factor verification', async () => {
+  it.each(['windows', 'macos'] as const)('asks before redirecting for %s second-factor verification', async platform => {
     window.location.hash = '#devices';
     const navigate = vi.spyOn(browser, 'navigate').mockImplementation(() => {});
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     const fetchMock = serve({ '/api/devices': devices([]), '/api/settings': confirmedSettings, '/api/shadow/settings': deviceShadowSettings }, url =>
-      url === '/api/installer/windows/package' ? reply({ error: 'fresh_mfa_required', message: 'Verify again.' }, 403) : undefined);
+      url === `/api/installer/${platform}/package` ? reply({ error: 'fresh_mfa_required', message: 'Verify again.' }, 403) : undefined);
     render(<App />); const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: /Télécharger l’agent/ }));
-    const windows = await screen.findByRole('button', { name: 'Windows ZIP' });
-    await user.click(windows);
+    const button = await screen.findByRole('button', { name: platform === 'windows' ? 'Windows ZIP' : 'ZIP d’enrôlement macOS' });
+    await user.click(button);
     const confirmation = await screen.findByRole('dialog', { name: 'Vérifier le second facteur' });
-    expect(within(confirmation).getByText(/Le ZIP Windows est protégé/)).toBeInTheDocument();
+    expect(within(confirmation).getByText(platform === 'windows' ? /Le ZIP Windows est protégé/ : /Le ZIP macOS exige/)).toBeInTheDocument();
     expect(navigate).not.toHaveBeenCalled();
     expect(sessionStorage.getItem('milvago.second-factor-retry')).toBeNull();
     expect(screen.queryByText('Verify again.')).not.toBeInTheDocument();
@@ -85,12 +101,38 @@ describe('Console workflows', () => {
     expect(screen.queryByRole('dialog', { name: 'Vérifier le second facteur' })).not.toBeInTheDocument();
     expect(navigate).not.toHaveBeenCalled();
 
-    await user.click(windows);
+    await user.click(button);
     const renewed = await screen.findByRole('dialog', { name: 'Vérifier le second facteur' });
     await user.click(within(renewed).getByRole('button', { name: 'Continuer vers la vérification' }));
     expect(navigate).toHaveBeenCalledWith(expect.stringContaining('/auth/login?mfa=1&lang='));
-    expect(JSON.parse(sessionStorage.getItem('milvago.second-factor-retry')!)).toMatchObject({ path: '/api/installer/windows/package', method: 'POST', download: 'windows-package' });
-    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/installer/windows/package')).toHaveLength(2);
+    expect(JSON.parse(sessionStorage.getItem('milvago.second-factor-retry')!)).toMatchObject({ path: `/api/installer/${platform}/package`, method: 'POST', download: `${platform}-package` });
+    expect(fetchMock.mock.calls.filter(([url]) => url === `/api/installer/${platform}/package`)).toHaveLength(2);
+  });
+
+  it('shows an unavailable macOS release without starting a download', async () => {
+    window.location.hash = '#devices';
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    serve({ '/api/devices': devices([]), '/api/settings': confirmedSettings, '/api/shadow/settings': deviceShadowSettings }, url =>
+      url === '/api/installer/macos/package' ? reply({ error: 'installer_unavailable' }, 503) : undefined);
+    render(<App />); const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /Télécharger l’agent/ }));
+    await user.click(await screen.findByRole('button', { name: 'ZIP d’enrôlement macOS' }));
+    expect(await screen.findByText('Aucune version vérifiée n’est disponible pour cette plateforme.')).toBeInTheDocument();
+    expect(click).not.toHaveBeenCalled();
+  });
+  it('shows a release that became unavailable on returning from second-factor verification', async () => {
+    window.location.hash = '#devices';
+    sessionStorage.setItem('milvago.second-factor-retry', JSON.stringify({
+      path: '/api/installer/macos/package', download: 'macos-package', method: 'POST',
+      org: session.organization.id, user: session.user.id, at: Date.now(), hash: '#devices',
+    }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    serve({ '/api/devices': devices([]) }, url =>
+      url === '/api/installer/macos/package' ? reply({ error: 'installer_unavailable' }, 503) : undefined);
+    render(<App />);
+    expect(await screen.findByText('Aucune version vérifiée n’est disponible pour cette plateforme.')).toBeInTheDocument();
+    expect(sessionStorage.getItem('milvago.second-factor-retry')).toBeNull();
+    expect(click).not.toHaveBeenCalled();
   });
   it('clears an old downloaded version when a later package does not confirm one', async () => {
     window.location.hash = '#devices';
@@ -227,6 +269,178 @@ describe('Console workflows', () => {
     expect(screen.queryByRole('button', { name: 'Modifier le rôle' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Retirer l’accès' })).not.toBeInTheDocument();
   });
+  it('discards the protected view after a stalled tab check and ignores a late success', async () => {
+    vi.stubGlobal('BroadcastChannel', undefined);
+    let finish!: (response: Response) => void;
+    let returning = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      if (String(url) === '/api/session')
+        return returning ? new Promise<Response>(resolve => { finish = resolve; }) : reply(session);
+      if (String(url) === '/api/overview') return reply({ providers: [], timeline: [] });
+      return reply({}, 404);
+    });
+    render(<App />);
+    const logout = await screen.findByRole('button', { name: 'Déconnexion' });
+    vi.useFakeTimers();
+    try {
+      returning = true;
+      fireEvent(window, new Event('focus'));
+      expect(document.body.hidden).toBe(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+      expect(logout).not.toBeInTheDocument();
+      expect(document.body.hidden).toBe(false);
+      await act(async () => { finish(reply(session)); });
+      expect(screen.getByRole('button', { name: /Se connecter/ })).toBeVisible();
+    } finally { vi.useRealTimers(); }
+  });
+  it.each(['missing', 'offline', 'new login', 'other user', 'other organization', 'invalid'])(
+    'checks the session on tab return without notifications: %s', async reason => {
+      vi.stubGlobal('BroadcastChannel', undefined);
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('disabled'); });
+      let returning = false;
+      const calls = serve({ '/api/overview': { providers: [], timeline: [] } }, url => {
+        if (!returning || url !== '/api/session') return;
+        if (reason === 'missing') return reply({}, 401);
+        if (reason === 'offline') throw new TypeError('offline');
+        if (reason === 'new login') return reply({ ...session, csrf_token: 'changed' });
+        if (reason === 'other user') return reply({ ...session, user: { ...session.user, id: 'other' } });
+        if (reason === 'other organization') return reply({ ...session, organization: { ...session.organization, id: 'other' } });
+        return reply(null);
+      });
+      const view = render(<App />);
+      const logout = await screen.findByRole('button', { name: 'Déconnexion' });
+      returning = true;
+      fireEvent(window, new Event('focus'));
+      expect(document.body.hidden).toBe(true);
+      await waitFor(() => expect(logout).not.toBeInTheDocument());
+      expect(document.body.hidden).toBe(false);
+      expect(screen.getByRole('button', { name: /Se connecter/ })).toBeVisible();
+      expect(calls.mock.calls.some(([url]) => url === '/auth/logout')).toBe(false);
+      view.unmount();
+      const count = calls.mock.calls.length;
+      fireEvent(window, new Event('focus'));
+      expect(calls).toHaveBeenCalledTimes(count);
+    });
+  it('keeps state hidden during suspension and accepts only the latest check on return', async () => {
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    const checks: ((r: Response) => void)[] = [];
+    let returning = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      if (String(url) === '/api/session')
+        return returning ? new Promise<Response>(resolve => checks.push(resolve)) : reply(session);
+      if (String(url) === '/api/overview') return reply({ providers: [], timeline: [] });
+      return reply({}, 404);
+    });
+    const view = render(<App />);
+    const logout = await screen.findByRole('button', { name: 'Déconnexion' });
+    returning = true;
+    hidden.mockReturnValue(true);
+    fireEvent(document, new Event('visibilitychange'));
+    expect(document.body.hidden).toBe(true);
+    expect(checks).toHaveLength(0);
+    hidden.mockReturnValue(false);
+    fireEvent(document, new Event('visibilitychange'));
+    hidden.mockReturnValue(true);
+    fireEvent(document, new Event('visibilitychange'));
+    hidden.mockReturnValue(false);
+    fireEvent(document, new Event('visibilitychange'));
+    expect(checks).toHaveLength(2);
+    await act(async () => { checks[0](reply({}, 401)); });
+    expect(document.body.hidden).toBe(true);
+    await act(async () => { checks[1](reply(session)); });
+    expect(document.body.hidden).toBe(false);
+    expect(logout).toBeVisible();
+    hidden.mockReturnValue(true);
+    fireEvent(document, new Event('visibilitychange'));
+    expect(document.body.hidden).toBe(true);
+    view.unmount();
+    expect(document.body.hidden).toBe(false);
+  });
+  it('clears the other tab without making a second logout request or accepting unrelated storage events', async () => {
+    const fetchMock = serve({ '/api/overview': { providers: [], timeline: [] } });
+    render(<App />);
+    const logout = await screen.findByRole('button', { name: 'Déconnexion' });
+    const signal = (key: string, value: string | null) =>
+      fireEvent(window, new StorageEvent('storage', { storageArea: localStorage, key, newValue: value }));
+    signal('milvago.language', 'logout');
+    signal('milvago.session.end', null);
+    signal('milvago.session.end', 'unknown');
+    expect(logout).toBeInTheDocument();
+    signal('milvago.session.end', 'logout');
+    expect(logout).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Se connecter/ })).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([url]) => url === '/auth/logout')).toBe(false);
+  });
+  it('does not restore a signed-out view from a delayed session response', async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async url =>
+      String(url) === '/api/session' ? pending : reply({}, 404));
+    render(<App />);
+    fireEvent(window, new StorageEvent('storage', { storageArea: localStorage, key: 'milvago.session.end', newValue: 'logout' }));
+    await act(async () => { finish(reply(session)); await pending; });
+    expect(screen.queryByRole('button', { name: 'Déconnexion' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Se connecter/ })).toBeInTheDocument();
+  });
+  it('checks a restored history entry against the server before displaying protected data', async () => {
+    let signedIn = true;
+    serve({ '/api/overview': { providers: [], timeline: [] } }, url =>
+      url === '/api/session' && !signedIn ? reply({}, 401) : undefined);
+    render(<App />);
+    const logout = await screen.findByRole('button', { name: 'Déconnexion' });
+    signedIn = false;
+    fireEvent(window, new PageTransitionEvent('pageshow', { persisted: false }));
+    expect(logout).toBeInTheDocument();
+    fireEvent(window, new PageTransitionEvent('pageshow', { persisted: true }));
+    expect(logout).not.toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /Se connecter/ })).toBeInTheDocument();
+  });
+  it('accepts only a logout signal from the shared channel and detaches on unmount', async () => {
+    const close = vi.fn();
+    let channel!: { onmessage: ((event: MessageEvent) => void) | null };
+    vi.stubGlobal('BroadcastChannel', class {
+      constructor(readonly name: string) { channel = this; }
+      onmessage = null;
+      close = close;
+    });
+    serve({ '/api/overview': { providers: [], timeline: [] } });
+    const view = render(<App />);
+    const logout = await screen.findByRole('button', { name: 'Déconnexion' });
+    act(() => channel.onmessage!(new MessageEvent('message', { data: { action: 'logout' } })));
+    expect(logout).toBeInTheDocument();
+    act(() => channel.onmessage!(new MessageEvent('message', { data: 'logout' })));
+    expect(logout).not.toBeInTheDocument();
+    view.unmount();
+    expect(close).toHaveBeenCalledOnce();
+    expect(channel.onmessage).toBeNull();
+  });
+  it('sends only a logout signal after success even with browser storage denied', async () => {
+    const post = vi.fn();
+    vi.stubGlobal('BroadcastChannel', class { postMessage = post; close() {} });
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('disabled'); });
+    const navigate = vi.spyOn(navigation, 'navigate').mockImplementation(() => {});
+    serve({ '/api/overview': { providers: [], timeline: [] } }, url =>
+      url === '/auth/logout' ? reply({ ok: true, logout_url: '/' }) : undefined);
+    render(<App />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Déconnexion' }));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(post.mock.calls).toEqual([['logout']]);
+  });
+  it.each([true, false])('continues logout without a broadcast channel when storage is available: %s', async available => {
+    vi.stubGlobal('BroadcastChannel', undefined);
+    const store = vi.spyOn(Storage.prototype, 'setItem');
+    if (!available) store.mockImplementation(() => { throw new Error('disabled'); });
+    const navigate = vi.spyOn(navigation, 'navigate').mockImplementation(() => {});
+    serve({ '/api/overview': { providers: [], timeline: [] } }, url =>
+      url === '/auth/logout' ? reply({ ok: true, logout_url: '/' }) : undefined);
+    render(<App />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Déconnexion' }));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/'));
+    expect(store).toHaveBeenCalledWith('milvago.session.end', 'logout');
+    expect(localStorage.getItem('milvago.session.end')).toBeNull();
+    expect(screen.getByRole('button', { name: /Se connecter/ })).toBeInTheDocument();
+  });
   it('ends the identity-provider session using the server logout redirect after a CSRF-protected request', async () => {
     const logoutUrl = 'https://identity.example.org/realms/milvago/protocol/openid-connect/logout?client_id=console&post_logout_redirect_uri=https%3A%2F%2Fconsole.example.org';
     const navigate = vi.spyOn(navigation, 'navigate').mockImplementation(() => {});
@@ -238,11 +452,16 @@ describe('Console workflows', () => {
     expect(await screen.findByRole('button', { name: /Se connecter/ })).toBeInTheDocument();
   });
   it('keeps the console visible and does not redirect when logout fails', async () => {
+    const post = vi.fn();
+    vi.stubGlobal('BroadcastChannel', class { postMessage = post; close() {} });
+    const store = vi.spyOn(Storage.prototype, 'setItem');
     const navigate = vi.spyOn(navigation, 'navigate').mockImplementation(() => {});
     serve({ '/api/overview': { period_hours: 24, events: 0, navigations: 0, blocked: 0, devices: 0, active_devices: 0, providers: [], timeline: [] } }, url => url === '/auth/logout' ? reply({ error: 'logout_failed', message: 'Déconnexion indisponible.' }, 502) : undefined);
     render(<App />); const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Déconnexion' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Déconnexion indisponible.');
+    expect(post).not.toHaveBeenCalled();
+    expect(store).not.toHaveBeenCalledWith('milvago.session.end', expect.anything());
     expect(navigate).not.toHaveBeenCalled();
     expect(screen.getByRole('navigation', { name: 'Navigation principale' })).toBeInTheDocument();
   });
@@ -450,6 +669,8 @@ describe('Console workflows', () => {
     // An explicit browser choice, so that going back to "default" below has to be
     // applied and not merely left alone: with the sidebar shortcut gone, the
     // account language is the only thing the profile save changes.
+    // The test clicks the light-mode toggle even on a light system.
+    document.cookie = 'milvago_theme=dark;Path=/;SameSite=Lax';
     localStorage.setItem('milvago.language', 'fr');
     let accountLanguage = '';
     serve({ '/api/overview': { period_hours: 24, events: 0, navigations: 0, blocked: 0, devices: 0, active_devices: 0, providers: [], timeline: [] }, '/api/profile/api-keys': { items: [], content_access_available: false }, '/api/profile': profile }, (url, init) => {
@@ -610,6 +831,20 @@ describe('Console workflows', () => {
     expect(screen.getByRole('checkbox', { name: 'Activer la collecte' })).toBeEnabled();
     await user.click(screen.getByRole('button', { name: 'Enregistrer les changements' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(`/api/devices/${uuid}/shadow`, expect.objectContaining({ method: 'PUT', body: expect.not.stringContaining('"enrollment"') })));
+  });
+  it('shows the offered Mac version separately from the last browser observation', async () => {
+    const id = '11111111-1111-4111-8111-111111111111';
+    window.location.hash = `#devices?id=${id}`;
+    const mac = { id, hostname: 'Mac de test', platform: 'macos', status: 'approved', version: '0.8.21',
+      offered_version: '0.8.23', last_seen: null, os_user: '', browsers: {},
+      browser_versions: { safari: { version: '0.8.22', observed_at: '2026-09-10T08:00:00Z' } } };
+    serve({ '/api/devices': devices([mac]) });
+    render(<App />);
+    expect(await screen.findByText('Version proposée 0.8.23')).toBeInTheDocument();
+    expect(screen.getByText('0.8.21')).toBeInTheDocument();
+    expect(screen.getByText(/Version signalée 0.8.22/)).toBeInTheDocument();
+    expect(screen.getByText('Vivaldi')).toBeInTheDocument();
+    expect(screen.queryByText('Actif')).not.toBeInTheDocument();
   });
   it('filters devices by name, user and system and opens a device page', async () => {
     window.location.hash = '#devices';

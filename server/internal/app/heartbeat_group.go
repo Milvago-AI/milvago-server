@@ -89,13 +89,7 @@ func (a *ingestAdmission) claimHeartbeatGroup(ctx context.Context, requests []de
 			continue
 		}
 		key := request.organization + "/" + request.device
-		a.mu.Lock()
-		_, busy := a.devices[key]
-		if !busy {
-			a.devices[key] = struct{}{}
-		}
-		a.mu.Unlock()
-		if busy {
+		if err := a.reserveDevice(ctx, request.ctx, key, len(requests) == 1); err != nil {
 			<-a.technicalPending
 			continue
 		}
@@ -105,7 +99,7 @@ func (a *ingestAdmission) claimHeartbeatGroup(ctx context.Context, requests []de
 	forget := func() {
 		a.mu.Lock()
 		for _, key := range keys {
-			delete(a.devices, key)
+			a.releaseDeviceLocked(key)
 			<-a.technicalPending
 		}
 		a.mu.Unlock()

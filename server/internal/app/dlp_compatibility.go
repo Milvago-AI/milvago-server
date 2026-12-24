@@ -26,7 +26,7 @@ func guardLegacyDLPWrite(ctx context.Context, tx pgx.Tx, target string, old, nex
 	return nil
 }
 
-func (a *App) projectLegacyDLP(r *http.Request, tx pgx.Tx, org, device string, config map[string]json.RawMessage, shadow ShadowSettings) (int64, error) {
+func (a *App) projectLegacyDLP(r *http.Request, tx pgx.Tx, org, device string, config map[string]json.RawMessage, shadow ShadowSettings, version int) (int64, error) {
 	settings, err := a.readDLP(r.Context(), tx, org, "endpoint", "device", device, 0)
 	if err != nil {
 		return 0, err
@@ -43,7 +43,7 @@ func (a *App) projectLegacyDLP(r *http.Request, tx pgx.Tx, org, device string, c
 	if err := tx.QueryRow(r.Context(), `SELECT capabilities FROM devices WHERE id=$1`, device).Scan(&caps); err != nil {
 		return 0, err
 	}
-	revision, err := a.enrichDLPPolicy(r, tx, org, device, config, caps, shadow.Revision, settings)
+	revision, err := a.enrichDLPPolicy(r, tx, org, device, config, caps, shadow.Revision, settings, version)
 	if err != nil {
 		return 0, err
 	}

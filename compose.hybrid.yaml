@@ -1,0 +1,29 @@
+# Local pilot only. Load after the compact profile. Mount a directory so
+# atomic replacement by the migration job is visible to the API.
+services:
+  migrate:
+    environment:
+      MILVAGO_HYBRID_PROVISION_DIR: /run/milvago-channel
+      MILVAGO_UPDATE_PUBLIC_KEY: ${MILVAGO_UPDATE_PUBLIC_KEY:?Missing update public key}
+      MILVAGO_PUBLISHER_V2: ${MILVAGO_PUBLISHER_V2:?Missing public publisher pin}
+    volumes:
+      - type: bind
+        source: ${MILVAGO_HYBRID_DIRECTORY:?Missing private directory}
+        target: /run/milvago-channel
+        bind:
+          create_host_path: false
+  application:
+    user: "65532:65532"
+    environment:
+      MILVAGO_AGENT_CHANNEL_MODE: ${MILVAGO_AGENT_CHANNEL_MODE:?Missing channel mode}
+      MILVAGO_HYBRID_CONFIG: /run/milvago-channel/channel.json
+    volumes:
+      - type: bind
+        source: ${MILVAGO_HYBRID_DIRECTORY:?Missing private directory}
+        target: /run/milvago-channel
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:4443:4443"
+      - "127.0.0.1:4444:4444"

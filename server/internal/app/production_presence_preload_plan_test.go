@@ -129,7 +129,7 @@ func productionPresencePreloadFragmentPlan(t *testing.T, devices int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	query = strings.NewReplacer("host=''", "true", "=host", "=''", "b.retention_days=days", "b.retention_days=31", "b.retention_days<>days", "b.retention_days<>31",
+	query = strings.NewReplacer("host=''", "true", "=host", "=''", ".retention_days=days", ".retention_days=31", ".retention_days<>days", ".retention_days<>31",
 		"tenant", "$1::uuid", "lower_bound", "$2::timestamptz", "upper_bound", "$3::timestamptz").Replace(strings.TrimSuffix(strings.TrimSpace(query), ";"))
 	config := f.admin.Config().Copy()
 	config.ConnConfig.User, config.ConnConfig.Password = "milvago_projector", "fixture-projector"

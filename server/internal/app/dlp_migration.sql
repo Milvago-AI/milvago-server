@@ -65,6 +65,11 @@ CREATE TABLE IF NOT EXISTS dlp_device_policy_history (
  FOREIGN KEY(organization_id,device_id) REFERENCES devices(organization_id,id) ON DELETE CASCADE,
  FOREIGN KEY(organization_id,fingerprint) REFERENCES dlp_policy_snapshots(organization_id,fingerprint) ON DELETE CASCADE
 );
+ALTER TABLE devices
+ ADD COLUMN IF NOT EXISTS active_cert_sha384 bytea CHECK(octet_length(active_cert_sha384)=48),
+ ADD COLUMN IF NOT EXISTS pending_cert_hash bytea CHECK(octet_length(pending_cert_hash)=32),
+ ADD COLUMN IF NOT EXISTS pending_cert_until timestamptz,
+ ADD COLUMN IF NOT EXISTS pending_credential_hash bytea CHECK(octet_length(pending_credential_hash)=32);
 CREATE SEQUENCE IF NOT EXISTS dlp_policy_revision;
 CREATE TABLE IF NOT EXISTS dlp_device_policy_versions (
  organization_id uuid NOT NULL REFERENCES organizations ON DELETE CASCADE,
@@ -74,6 +79,16 @@ CREATE TABLE IF NOT EXISTS dlp_device_policy_versions (
  PRIMARY KEY(organization_id,device_id),
  FOREIGN KEY(organization_id,device_id) REFERENCES devices(organization_id,id) ON DELETE CASCADE
 );
+-- A pre-upgrade delivery has no known consent generation until the device refreshes.
+ALTER TABLE dlp_device_policy_versions
+ ADD COLUMN IF NOT EXISTS base_revision bigint,
+ ADD COLUMN IF NOT EXISTS policy_version smallint,
+ ADD COLUMN IF NOT EXISTS signed_revision bigint,
+ ADD COLUMN IF NOT EXISTS signed_keyset text,
+ ADD COLUMN IF NOT EXISTS signed_digest bytea CHECK(octet_length(signed_digest)=48),
+ ADD COLUMN IF NOT EXISTS signed_pair bytea CHECK(octet_length(signed_pair)=29856),
+ ADD COLUMN IF NOT EXISTS plain_base_revision bigint,
+ ADD COLUMN IF NOT EXISTS plain_revision bigint;
 DO $$ DECLARE t text; BEGIN
  FOREACH t IN ARRAY ARRAY['dlp_settings','dlp_policy_snapshots','dlp_decisions','dlp_enforcement','dlp_device_policy_versions','dlp_device_policy_history'] LOOP
   EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY',t);

@@ -26,7 +26,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '26.13.0'
+          node-version: '26.15.0'
       - name: Determine publication scope
         id: scope
         run: node scripts/server-release.mjs scope
@@ -37,7 +37,7 @@ jobs:
           --tmpfs /scratch:rw,exec,nosuid,nodev,size=512m,uid=65532,gid=65532
           --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/repo,readonly"
           --workdir /repo --env HOME=/scratch --env TMPDIR=/scratch
-          node:26.13.0-trixie-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39
+          node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818
           node --test
           scripts/server-release.test.mjs scripts/installer-url.test.mjs scripts/installer-docker.test.mjs
           scripts/installer-lock.test.mjs scripts/backup-installer.test.mjs scripts/check-public-installer.test.mjs
@@ -50,7 +50,7 @@ jobs:
           scripts/install-origin.test.mjs scripts/install-schema.test.mjs scripts/check-production-installer.test.mjs
           scripts/public-install-source.test.mjs scripts/public-install-source-workers.test.mjs
           scripts/identity-install-input.test.mjs scripts/identity-install.test.mjs
-          scripts/identity-installer.test.mjs
+          scripts/identity-installer.test.mjs scripts/identity-admin-scope.test.mjs
       - run: node --test scripts/login-otp.test.mjs
       - run: node scripts/server-release.mjs check
       - run: node scripts/check-production-installer.mjs
@@ -109,13 +109,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '26.14.0'
+          node-version: '26.15.0'
           cache: npm
           cache-dependency-path: console/package-lock.json
       - run: npm ci --ignore-scripts
         working-directory: console
-      - run: rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
-      - run: cargo +1.100.0 test --locked --manifest-path dlp-engine/Cargo.toml
+      - run: rustup toolchain install 1.100.1 --profile minimal --target wasm32-unknown-unknown
+      - run: cargo +1.100.1 test --locked --manifest-path dlp-engine/Cargo.toml
       - run: sh scripts/build-dlp.sh
       - run: sh scripts/build-discovery.sh
       - run: npm test
@@ -133,7 +133,7 @@ jobs:
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
-      - run: rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
+      - run: rustup toolchain install 1.100.1 --profile minimal --target wasm32-unknown-unknown
       - run: sh scripts/build-dlp.sh
       - run: sh scripts/build-discovery.sh
       # No build tag: this builds and tests the Community edition.
@@ -176,7 +176,7 @@ jobs:
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
-      - run: rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
+      - run: rustup toolchain install 1.100.1 --profile minimal --target wasm32-unknown-unknown
       - run: sh scripts/build-dlp.sh && sh scripts/build-discovery.sh
       - name: Compile the production native PostgreSQL fixture
         env:
@@ -206,7 +206,7 @@ jobs:
           go test -race ./internal/app
           -run '^Test(ContentEnvelopeDirtyInsertExpiryAndDeleteRemainExact|ContentEnvelopeVersioning|ContentKeysParsing|DLPMatchReadsRejectMalformedScopeAndContractDrift|DatabaseDurabilityGuardKeepsTransactionsAndAutocommitsClosed|HistoricalEventSourceRetentionIncreaseCannotResurrectFrozenPrefix|HistoricalHealthSourceRetentionIncreaseCannotResurrectFrozenPrefix|HistoricalJobsErasureHTTPInvalidatesResultsAndWaitsForBoundedCleanup|HistoricalJobsErasureRefusesWeakenedInvalidatorBeforeAccepting|IdentityBindingBatchRejectsInvalidScopeAndTimes|IngestPipelineContractReadinessAndRepair|IngestQueryCountsKeepsBatchedPrivacyReadsInsideBudget|PrivacyProjections|ConversationGlobalSourceReadHTTPConversationsAndInventoryDeclinePhysicalFence|HealthSourceIndexBuildsOneProtectedLeafPerPassWithRuntimeWrites|HealthSourceIndexRejectsWrongDefinitionAndUnprotectedDefault|PartitionRetirementDrainsDecisionReferencesInBoundedBatches|DLPDecisionLookupResumesAcrossHashPartitions)$'
           -count=1 -timeout=10m
-      - run: MILVAGO_INVENTORY_LOAD=1 go test ./internal/app -run 'TestDiscovery|TestPrivacyReadLevel|TestRetention|TestTemporalStorage|TestPartitionStatistics|TestIngestRegistry|TestFactStorage|TestHealthStorage|TestDetectorHealthReport|TestPartitionRetirement|TestLegacyStorage|TestIngestAdmission|TestDeviceRate|TestReadmodelOutbox|TestReadmodelWorker|TestPresenceReadmodel|TestBoundedFactPurge|TestBoundedAuxiliaryPurge|TestBoundedAggregateReport|TestBoundedAuthenticationCleanup|TestHeartbeat|TestLoginOutcomeCookie|TestDatabaseSecurityAndHTTP|TestDeviceAuthorizationDatabaseOutage|TestDefaultLanguageIntegration|TestMachineNamesIndependentOfPersonalIdentity|TestDLPMandatory|TestDLPStorage|TestDLPRegistry|TestStorageBackfillTransaction|TestAuditStorage|TestAuditRegistry|TestRuntimeRefusesTablePrivileges|TestEventFactTime|TestPartitionWorker|TestBusinessRetention|TestDLPPolicyAndHistoricalAttribution|TestEventIdentityRetention|TestEraseSubject|TestServingPool|TestEventRegistry|TestStorageBackfill|TestInventoryProjection|TestInventorySearch|TestLegacyConversationPage|TestPaginatedMetadata|TestSharedRate|TestSharedPublicQuota|TestRejectedIngest|TestUpdateReadOnlyResponses|TestAssociationGETEndsTransaction|TestHeartbeatValidationErrors|TestUpdateArtifactErrors|TestIngestionBatchPipeline|TestEventTransactionsPreserveAdmissionCapacity|TestDetectionBuiltin|TestDetectionCatalogPublish|TestPublisherClientDatabase' -count=1 -timeout=60m
+      - run: MILVAGO_INVENTORY_LOAD=1 go test ./internal/app -run 'TestSafariConsentLifecycle|TestSafariReportingDLPStatusKeepsNativeFallbackAndDistinctPrivacy|TestDiscovery|TestPrivacyReadLevel|TestRetention|TestTemporalStorage|TestPartitionStatistics|TestIngestRegistry|TestFactStorage|TestHealthStorage|TestDetectorHealthReport|TestPartitionRetirement|TestLegacyStorage|TestIngestAdmission|TestDeviceRate|TestReadmodelOutbox|TestReadmodelWorker|TestPresenceReadmodel|TestBoundedFactPurge|TestBoundedAuxiliaryPurge|TestBoundedAggregateReport|TestBoundedAuthenticationCleanup|TestHeartbeat|TestLoginOutcomeCookie|TestDatabaseSecurityAndHTTP|TestDeviceAuthorizationDatabaseOutage|TestDefaultLanguageIntegration|TestMachineNamesIndependentOfPersonalIdentity|TestDLPMandatory|TestDLPStorage|TestDLPRegistry|TestStorageBackfillTransaction|TestAuditStorage|TestAuditRegistry|TestRuntimeRefusesTablePrivileges|TestEventFactTime|TestPartitionWorker|TestBusinessRetention|TestDLPPolicyAndHistoricalAttribution|TestEventIdentityRetention|TestEraseSubject|TestServingPool|TestEventRegistry|TestStorageBackfill|TestInventoryProjection|TestInventorySearch|TestLegacyConversationPage|TestPaginatedMetadata|TestSharedRate|TestSharedPublicQuota|TestRejectedIngest|TestUpdateReadOnlyResponses|TestAssociationGETEndsTransaction|TestHeartbeatValidationErrors|TestUpdateArtifactErrors|TestIngestionBatchPipeline|TestEventTransactionsPreserveAdmissionCapacity|TestDetectionBuiltin|TestDetectionCatalogPublish|TestPublisherClientDatabase' -count=1 -timeout=60m
         working-directory: server
 
 

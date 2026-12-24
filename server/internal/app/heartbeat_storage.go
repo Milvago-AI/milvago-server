@@ -92,12 +92,22 @@ func (a *App) prepareDeviceHeartbeatCompared(ctx context.Context, tx pgx.Tx, org
 	}
 	update.presenceDue = presenceDue
 	if user != nil {
-		current, err := a.openIdentity(org, "device-user:"+device, cipher)
+		// A cold cache must not require another pool connection while
+		// the heartbeat already holds the tenant transaction and row lock.
+		identity := a
+		if len(a.config.vaultRoot) != 0 && strings.HasPrefix(cipher, vaultPrefix) {
+			vault, err := a.tenantVault(ctx, tx, org)
+			if err != nil {
+				return update, err
+			}
+			identity = &App{config: Config{vault: vault}}
+		}
+		current, err := identity.openIdentity(org, "device-user:"+device, cipher)
 		if err != nil {
 			return update, err
 		}
 		if current != *user {
-			next, err := a.sealIdentity(org, "device-user:"+device, *user)
+			next, err := identity.sealTenantIdentity(ctx, tx, org, "device-user:"+device, *user)
 			if err != nil {
 				return update, err
 			}

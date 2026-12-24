@@ -18,6 +18,7 @@ const ingestHTTPRequestWait = time.Second
 type ingestAdmission struct {
 	once                                            sync.Once
 	mu                                              sync.Mutex
+	deviceWaiters                                   map[string]chan struct{}
 	devices                                         map[string]struct{}
 	business, technical                             chan struct{}
 	businessPending, technicalPending               chan struct{}
@@ -60,6 +61,7 @@ func (a *ingestAdmission) initializeSplit(business, technical int) {
 		a.businessRequestWaiters = make(chan struct{}, ingestHTTPWaitersPerClass)
 		a.technicalRequestWaiters = make(chan struct{}, ingestHTTPWaitersPerClass)
 		a.devices = make(map[string]struct{})
+		a.deviceWaiters = make(map[string]chan struct{})
 	})
 }
 
@@ -183,6 +185,70 @@ func (a *App) registerIngestAdmissionMetrics() {
 	}
 }
 
+// A report and a heartbeat from the same installation can overlap briefly.
+// Reserve at most one waiting request in the existing pending budget. It
+// holds neither a transaction slot nor a connection. A mixed heartbeat
+// batch must never wait for one device while already reserving others.
+const ingestDeviceWait = 100 * time.Millisecond
+
+func (a *ingestAdmission) reserveDevice(ctx, request context.Context, key string, mayWait bool) error {
+	a.mu.Lock()
+	if _, busy := a.devices[key]; !busy {
+		a.devices[key] = struct{}{}
+		a.mu.Unlock()
+		return nil
+	}
+	if !mayWait || a.deviceWaiters[key] != nil {
+		a.mu.Unlock()
+		return ingestBusy()
+	}
+	ready := make(chan struct{})
+	a.deviceWaiters[key] = ready
+	a.mu.Unlock()
+
+	timer := time.NewTimer(ingestDeviceWait)
+	defer timer.Stop()
+	var err error
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-request.Done():
+		err = request.Err()
+	case <-timer.C:
+		err = ingestBusy()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.deviceWaiters, key)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = request.Err()
+	}
+	if err != nil {
+		// A concurrent release can already have handed off ownership. In
+		// that case this waiter is responsible for returning the reservation.
+		select {
+		case <-ready:
+			delete(a.devices, key)
+		default:
+		}
+	}
+	return err
+}
+
+// Called once per reservation with mu held. Leave the key reserved until
+// the waiter accepts the handoff so that another caller cannot overtake it.
+func (a *ingestAdmission) releaseDeviceLocked(key string) {
+	if ready := a.deviceWaiters[key]; ready != nil {
+		close(ready)
+	} else {
+		delete(a.devices, key)
+	}
+}
+
 func (a *ingestAdmission) acquire(ctx context.Context, key string, technical bool, capacity int) (func(), error) {
 	a.initialize(capacity)
 	if err := ctx.Err(); err != nil {
@@ -197,17 +263,18 @@ func (a *ingestAdmission) acquire(ctx context.Context, key string, technical boo
 	default:
 		return nil, ingestBusy()
 	}
-	a.mu.Lock()
-	if _, exists := a.devices[key]; exists {
-		a.mu.Unlock()
+	if err := a.reserveDevice(ctx, ctx, key, true); err != nil {
 		<-pending
-		return nil, ingestBusy()
+		return nil, err
 	}
-	a.devices[key] = struct{}{}
-	a.mu.Unlock()
-	forget := func() { a.mu.Lock(); delete(a.devices, key); a.mu.Unlock(); <-pending }
+	forget := func() { a.mu.Lock(); a.releaseDeviceLocked(key); a.mu.Unlock(); <-pending }
 	select {
 	case slots <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-slots
+			forget()
+			return nil, err
+		}
 		var once sync.Once
 		return func() { once.Do(func() { <-slots; forget() }) }, nil
 	case <-ctx.Done():

@@ -327,3 +327,82 @@ func TestProductionReadmodelMigrationBaseRefreshCannotCommitLegacyAuthority(t *t
 		}
 	}
 }
+
+func TestProductionPresencePublisherUpgrade(t *testing.T) {
+	p := newProjectionFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	runtimeRole := p.a.config.RuntimeRole
+	const projector = "milvago_projector"
+	if err := initializeProductionReadmodels(ctx, p.admin, runtimeRole, projector); err != nil {
+		t.Fatal(err)
+	}
+
+	// Install the previous queue gate while keeping the rest of the owner
+	// function, its OID, and the fixture's restricted privileges unchanged.
+	const start = "CREATE OR REPLACE FUNCTION public.rebuild_presence_platform_snapshot("
+	_, after, ok := strings.Cut(strings.ReplaceAll(readmodelSnapshotSQL, "\r\n", "\n"), start)
+	pre, tail, gate := strings.Cut(after, " -- Keep both checks in one statement snapshot.")
+	_, tail, next := strings.Cut(tail, " -- Source FK locks precede the root header,")
+	post, _, end := strings.Cut(tail, "END $publish$;")
+	if !ok || !gate || !next || !end {
+		t.Fatal("snapshot migration fixture no longer matches embedded definition")
+	}
+	old := start + pre + ` IF (SELECT count(*) FROM (SELECT 1 FROM public.readmodel_work w
+  WHERE w.organization_id=tenant AND w.family='shadow' LIMIT 5001) pending)>5000
+  AND NOT EXISTS(SELECT 1 FROM public.readmodel_presence_snapshots s WHERE s.organization_id=tenant
+   AND isfinite(s.as_of) AND s.published_once) THEN RETURN false; END IF;
+ -- Source FK locks precede the root header,` + post + "END $publish$;"
+	if _, err := p.admin.Exec(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	const inspect = `SELECT p.oid,p.proacl::text,position('IF (CASE WHEN EXISTS' in p.prosrc)>0,
+  NOT has_function_privilege($1,p.oid,'EXECUTE') AND has_function_privilege($2,p.oid,'EXECUTE')
+  FROM pg_catalog.pg_proc p WHERE oid='public.rebuild_presence_platform_snapshot(uuid,integer)'::regprocedure`
+	var original uint32
+	var grants string
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			if err := initializeRuntimeReadmodels(ctx, p.admin, runtimeRole, projector); err != nil {
+				t.Fatal("publisher upgrade failed", err)
+			}
+		}
+		var oid uint32
+		var acl string
+		var updated, restricted bool
+		if err := p.admin.QueryRow(ctx, inspect, runtimeRole, projector).Scan(&oid, &acl, &updated, &restricted); err != nil || updated != (attempt > 0) || !restricted {
+			t.Fatal("unexpected publisher version or authority", attempt, err)
+		}
+		if attempt == 0 {
+			original, grants = oid, acl
+		} else if original != oid || grants != acl {
+			t.Fatal("publisher identity or permissions changed")
+		}
+	}
+}
+
+func TestProductionPresencePublisherRejectsExposedFunction(t *testing.T) {
+	p, _, _ := newPresenceSnapshotFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, change := range []string{
+		`GRANT EXECUTE ON FUNCTION public.rebuild_presence_platform_snapshot(uuid,integer) TO milvago_runtime`,
+		`GRANT EXECUTE ON FUNCTION public.rebuild_presence_platform_snapshot(uuid,integer) TO milvago_projector WITH GRANT OPTION`,
+		`REVOKE EXECUTE ON FUNCTION public.rebuild_presence_platform_snapshot(uuid,integer) FROM milvago_projector`,
+		`ALTER FUNCTION public.rebuild_presence_platform_snapshot(uuid,integer) SECURITY INVOKER`,
+	} {
+		func() {
+			tx, err := p.admin.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rollbackReadmodelWork(tx)
+			if _, err = tx.Exec(ctx, change); err != nil {
+				t.Fatal(err)
+			}
+			if err = refreshPresenceSnapshotPublisher(ctx, tx, p.a.config.RuntimeRole, "milvago_projector"); err == nil || err.Error() != "presence snapshot publisher authority is invalid" {
+				t.Fatal("unsafe publisher authority was not rejected", err)
+			}
+		}()
+	}
+}

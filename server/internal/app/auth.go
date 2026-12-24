@@ -491,6 +491,16 @@ func (a *App) completeLogin(w http.ResponseWriter, r *http.Request, ctx context.
 			return e
 		}
 	}
+	// A step-up replaces this browser's session only. Retire it in the
+	// same transaction so a failed login leaves the old session intact.
+	if flow.attempt.stepUp && mfa {
+		if previous, err := r.Cookie(a.cookieName("session")); err == nil && previous.Value != "" {
+			if _, err = tx.Exec(ctx, `DELETE FROM sessions WHERE token_hash=$1 AND user_id=$2 AND organization_id=$3`,
+				hash(previous.Value), user, org); err != nil {
+				return err
+			}
+		}
+	}
 	session, expiry, e := a.createLoginSession(ctx, tx, org, user, flow, mfa)
 	if e != nil {
 		return e

@@ -21,20 +21,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"milvago/server/internal/updaterelease"
 )
 
-type UpdateManifest struct {
-	Format       string    `json:"format,omitempty"`
-	Version      string    `json:"version"`
-	Edition      string    `json:"edition"`
-	Platform     string    `json:"platform"`
-	Protocol     int       `json:"protocol"`
-	SHA256       string    `json:"sha256"`
-	Size         int64     `json:"size"`
-	ExpiresAt    time.Time `json:"expires_at"`
-	Artifact     string    `json:"artifact"`
-	RollbackFrom []string  `json:"rollback_from"`
-}
+type UpdateManifest = updaterelease.Manifest
+
 type signedEnvelope struct {
 	Payload   string `json:"payload"`
 	Signature string `json:"signature"`
@@ -83,7 +75,19 @@ func versionNewer(v, current string) bool {
 	return false
 }
 func validUpdateTarget(edition, platform string) bool {
-	return slices.Contains([]string{"community", "commercial"}, edition) && slices.Contains([]string{"windows", "linux"}, platform)
+	return slices.Contains([]string{"community", "commercial"}, edition) && slices.Contains([]string{"windows", "linux", "macos"}, platform)
+}
+
+func validUpdateFormat(platform, format string) bool {
+	switch platform {
+	case "macos":
+		return format == "pkg"
+	case "windows":
+		return format == "msi" || format == "binary"
+	case "linux":
+		return format == "binary"
+	}
+	return false
 }
 
 func (a *App) readUpdateManifest(edition, platform string) (signedEnvelope, UpdateManifest, error) {
@@ -92,7 +96,7 @@ func (a *App) readUpdateManifest(edition, platform string) (signedEnvelope, Upda
 	if !a.updatesAvailable() {
 		return env, m, os.ErrNotExist
 	}
-	if !validUpdateTarget(edition, platform) {
+	if !validUpdateTarget(edition, platform) || (a.config.publisherV2 != nil && edition != Edition) {
 		return env, m, os.ErrNotExist
 	}
 	root, e := installerRoot()
@@ -108,12 +112,27 @@ func (a *App) readUpdateManifest(edition, platform string) (signedEnvelope, Upda
 	if !info.Mode().IsRegular() || info.Size() > 65536 {
 		return env, m, errors.New("invalid release manifest file")
 	}
-	raw, e := root.ReadFile(name)
-	if e != nil {
-		return env, m, e
-	}
-	if json.Unmarshal(raw, &env) != nil {
-		return env, m, errors.New("invalid release envelope")
+	var raw []byte
+	if platform == "macos" {
+		files, err := openMacOSSourceFiles(name)
+		if err != nil {
+			return env, m, err
+		}
+		defer files.close()
+		if err := macOSSourceJSON(files.manifest(), []string{"payload", "signature"}, &env); err != nil {
+			return env, m, err
+		}
+		if err := files.check(); err != nil {
+			return env, m, err
+		}
+	} else {
+		raw, e = root.ReadFile(name)
+		if e != nil {
+			return env, m, e
+		}
+		if json.Unmarshal(raw, &env) != nil {
+			return env, m, errors.New("invalid release envelope")
+		}
 	}
 	payload, e := base64.StdEncoding.DecodeString(env.Payload)
 	if e != nil {
@@ -123,24 +142,33 @@ func (a *App) readUpdateManifest(edition, platform string) (signedEnvelope, Upda
 	if e != nil || !ed25519.Verify(a.config.UpdatePublicKey, payload, signature) {
 		return env, m, errors.New("release signature verification failed")
 	}
-	d := json.NewDecoder(bytes.NewReader(payload))
-	d.DisallowUnknownFields()
-	if e = d.Decode(&m); e != nil {
-		return env, m, e
-	}
-	if d.Decode(new(any)) != io.EOF {
-		return env, m, errors.New("trailing release manifest data")
+	if platform == "macos" {
+		if e := decodeMacOSCampaign(payload, &m); e != nil {
+			return env, m, e
+		}
+	} else {
+		d := json.NewDecoder(bytes.NewReader(payload))
+		d.DisallowUnknownFields()
+		if e = d.Decode(&m); e != nil {
+			return env, m, e
+		}
+		if d.Decode(new(any)) != io.EOF {
+			return env, m, errors.New("trailing release manifest data")
+		}
 	}
 	if m.Format == "" {
 		m.Format = "binary"
 	}
-	if !slices.Contains([]string{"binary", "msi"}, m.Format) || (m.Format == "msi" && m.Platform != "windows") || m.Edition != edition || m.Platform != platform || m.Protocol != 2 || !versionPattern.MatchString(m.Version) || !digestPattern.MatchString(m.SHA256) || m.Size < 1 || m.Size > 128*1024*1024 || !m.ExpiresAt.After(time.Now()) || m.Artifact != "/v2/update/artifact/"+m.SHA256 || len(m.RollbackFrom) > 50 {
+	if !validUpdateFormat(platform, m.Format) || m.Edition != edition || m.Platform != platform || m.Protocol != 2 || !versionPattern.MatchString(m.Version) || !digestPattern.MatchString(m.SHA256) || m.Size < 1 || m.Size > updaterelease.MaxSize || !m.ExpiresAt.After(time.Now()) || m.Artifact != "/v2/update/artifact/"+m.SHA256 || len(m.RollbackFrom) > 50 {
 		return env, m, errors.New("release manifest constraints failed")
 	}
 	for _, v := range m.RollbackFrom {
 		if !versionPattern.MatchString(v) {
 			return env, m, errors.New("invalid authorized rollback")
 		}
+	}
+	if !a.config.acceptsPublisher(root, "release", platform, env) {
+		return env, m, errPublisher
 	}
 	return env, m, nil
 }
@@ -198,11 +226,11 @@ func (a *App) applicableUpdate(r *http.Request, tx pgx.Tx, org, device string) (
 	if e != nil {
 		return env, m, false, apiError{503, "release_invalid", "The published release could not be verified."}
 	}
-	if slices.Contains(u.PausedVersions, m.Version) || (!versionNewer(m.Version, current) && !slices.Contains(m.RollbackFrom, current)) {
+	if slices.Contains(u.PausedVersions, m.Version) || (!versionNewer(m.Version, current) && (platform == "macos" || !slices.Contains(m.RollbackFrom, current))) {
 		return env, m, false, nil
 	}
 	// Never offer a release whose artifact this server cannot actually deliver.
-	if !a.releaseArtifactReady(m) {
+	if m.Platform != "macos" && !a.releaseArtifactReady(m) {
 		return env, m, false, nil
 	}
 	return env, m, true, nil
@@ -214,7 +242,7 @@ func (a *App) updateManifest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
-	env, _, offered, e := a.applicableUpdate(r, tx, org, device)
+	env, manifest, offered, e := a.applicableUpdate(r, tx, org, device)
 	// This read-only decision must not keep device/policy locks during client I/O.
 	rollbackError := tx.Rollback(r.Context())
 	if e != nil {
@@ -229,13 +257,19 @@ func (a *App) updateManifest(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 		return
 	}
-	reply(w, 200, env)
+	if manifest.Platform == "macos" {
+		if err := a.verifyMacOSUpdate(r.Context(), manifest, io.Discard); err != nil {
+			a.fail(w, err)
+			return
+		}
+	}
+	a.sendPublisher(w, r, "release", manifest.Platform, env)
 }
 
 // updateAnchor publishes the successor release trust anchor, when the operator has
-// prepared one. The document is signed offline with the *current* release key — the
-// server never holds it — so a compromised server cannot rotate the anchor. Devices
-// verify it against the anchor pinned at enrolment before storing the successor.
+// prepared one. An agent verifies the announcement with its pinned legacy key.
+// After switchover the predecessor can only announce the configured active key,
+// and that announcement must also have the independent publisher signatures.
 func (a *App) updateAnchor(w http.ResponseWriter, r *http.Request) {
 	tx, _, _, e := a.deviceTx(r)
 	if e != nil {
@@ -253,7 +287,7 @@ func (a *App) updateAnchor(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 		return
 	}
-	reply(w, 200, envelope)
+	a.sendPublisher(w, r, "anchor", "endpoint", envelope)
 }
 
 func (a *App) readUpdateAnchor() (envelope signedEnvelope, offered bool) {
@@ -264,8 +298,17 @@ func (a *App) readUpdateAnchor() (envelope signedEnvelope, offered bool) {
 	if err != nil {
 		return envelope, false
 	}
-	raw, err := root.ReadFile("anchor.json")
-	root.Close()
+	defer root.Close()
+	info, err := root.Lstat("anchor.json")
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 8192 {
+		return envelope, false
+	}
+	file, err := root.Open("anchor.json")
+	if err != nil {
+		return envelope, false
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, 8193))
 	if err != nil || len(raw) > 8192 {
 		return envelope, false
 	}
@@ -274,10 +317,18 @@ func (a *App) readUpdateAnchor() (envelope signedEnvelope, offered bool) {
 	}
 	payload, e1 := base64.StdEncoding.DecodeString(envelope.Payload)
 	signature, e2 := base64.StdEncoding.DecodeString(envelope.Signature)
-	if e1 != nil || e2 != nil || !ed25519.Verify(a.config.UpdatePublicKey, payload, signature) {
+	if e1 != nil || e2 != nil || base64.StdEncoding.EncodeToString(payload) != envelope.Payload ||
+		base64.StdEncoding.EncodeToString(signature) != envelope.Signature {
 		return envelope, false
 	}
-	return envelope, true
+	if len(a.config.previousUpdateKey) > 0 {
+		if !a.config.acceptsTransition(payload, signature, time.Now()) {
+			return envelope, false
+		}
+	} else if !ed25519.Verify(a.config.UpdatePublicKey, payload, signature) {
+		return envelope, false
+	}
+	return envelope, a.config.acceptsPublisher(root, "anchor", "endpoint", envelope)
 }
 
 const deviceAuditActorPrefix = "device:"
@@ -316,6 +367,9 @@ func (a *App) updateArtifactRequest(w http.ResponseWriter, r *http.Request) erro
 		defer func() { <-artifactSlots }()
 	default:
 		return apiError{503, "download_busy", "Try the release download again shortly."}
+	}
+	if m.Platform == "macos" {
+		return a.serveMacOSUpdate(w, r, tx, org, device, m)
 	}
 	// The signed manifest authorizes the exact bytes. Linux resolves its separate
 	// executable; Windows retains the installer manifest locator. In both cases the

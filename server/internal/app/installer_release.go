@@ -116,7 +116,7 @@ func (a *App) artifactDigest(platform, path string, artifact *os.File, before os
 	return sum, nil
 }
 
-func readInstallerManifest(root *os.Root, platform string) (InstallerBundle, bool) {
+func readInstallerManifest(root *os.Root, platform string, publisher *publisherTrust) (InstallerBundle, bool) {
 	var bundle InstallerBundle
 	manifest := Edition + "-" + platform + ".json"
 	info, err := root.Lstat(manifest)
@@ -130,6 +130,9 @@ func readInstallerManifest(root *os.Root, platform string) (InstallerBundle, boo
 	raw, err := io.ReadAll(io.LimitReader(file, 65537))
 	file.Close()
 	if err != nil || len(raw) > 65536 {
+		return bundle, false
+	}
+	if publisher.installer(root, manifest, platform, raw) != nil {
 		return bundle, false
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -171,7 +174,7 @@ func verifiedInstallerArtifact(root *os.Root, directory, platform string, bundle
 	if err != nil || !os.SameFile(before, opened) {
 		return "", false
 	}
-	if cache != nil {
+	if cache != nil && cache.config.publisherV2 == nil {
 		sum, err := cache.artifactDigest(platform, path, artifact, before)
 		if err != nil || sum != bundle.SHA256 {
 			return "", false
@@ -218,7 +221,14 @@ func installerBundleDigest(platform string, cache *App) (InstallerBundle, string
 	}
 	defer root.Close()
 	var valid bool
-	bundle, valid = readInstallerManifest(root, platform)
+	var publisher *publisherTrust
+	if cache != nil {
+		if !cache.config.publisherReady() {
+			return unavailable()
+		}
+		publisher = cache.config.publisherV2
+	}
+	bundle, valid = readInstallerManifest(root, platform, publisher)
 	if !valid {
 		return unavailable()
 	}

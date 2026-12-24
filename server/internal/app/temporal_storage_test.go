@@ -229,20 +229,7 @@ func TestTemporalStorageProductionHorizon(t *testing.T) {
 		t.Fatal("full production partition bootstrap failed", err)
 	}
 	pool.Close()
-	var total int
-	for _, table := range []string{"discovery_events", "shadow_events", "shadow_content", "detector_health", "detector_candidate_observations", "events", "dlp_decisions"} {
-		var daily int
-		minimum := 1103
-		if table == "detector_health" || table == "detector_candidate_observations" {
-			minimum = 9
-		} else if table == "discovery_events" {
-			minimum = 11
-		}
-		if err = p.admin.QueryRow(ctx, `SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE i.inhparent=to_regclass($1) AND c.relname LIKE $2`, "public."+table, table+"_d%").Scan(&daily); err != nil || daily < minimum {
-			t.Fatal("production did not prepare the complete admission horizon", table, daily, err)
-		}
-		total += daily
-	}
+	total := assertProductionDailyHorizon(t, ctx, p.admin)
 	var monthly int
 	if err = p.admin.QueryRow(ctx, `SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE i.inhparent='public.audit'::regclass AND c.relname LIKE 'audit_m%'`).Scan(&monthly); err != nil || monthly < 41 {
 		t.Fatal("audit did not prepare its full monthly horizon", monthly, err)
@@ -252,4 +239,25 @@ func TestTemporalStorageProductionHorizon(t *testing.T) {
 	if os.Getenv("MILVAGO_PRODUCTION_READMODEL_HORIZON") == "1" {
 		qualifyReadmodelHorizon(t, p)
 	}
+}
+
+// Empty discovery and health histories only need the admission window.
+// A surplus in one family must never hide a missing day in another.
+func assertProductionDailyHorizon(t *testing.T, ctx context.Context, admin *pgxpool.Pool) int {
+	t.Helper()
+	var total int
+	for _, table := range []string{"discovery_events", "shadow_events", "shadow_content", "detector_health", "detector_candidate_observations", "events", "dlp_decisions"} {
+		var daily int
+		minimum := 1103
+		if table == "detector_health" || table == "detector_candidate_observations" {
+			minimum = 9
+		} else if table == "discovery_events" {
+			minimum = 11
+		}
+		if err := admin.QueryRow(ctx, `SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE i.inhparent=to_regclass($1) AND c.relispartition AND pg_get_expr(c.relpartbound,c.oid)<>'DEFAULT'`, "public."+table).Scan(&daily); err != nil || daily < minimum {
+			t.Fatal("production did not prepare the complete admission horizon", table, daily, err)
+		}
+		total += daily
+	}
+	return total
 }

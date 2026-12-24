@@ -17,7 +17,45 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
+
+type completionWriteProbe struct {
+	pgx.Tx
+	calls int
+}
+
+type completionAnchorProbe struct{}
+
+func (completionAnchorProbe) Scan(dest ...any) error {
+	at := time.Now().UTC()
+	*dest[0].(**time.Time) = &at
+	return nil
+}
+func (p *completionWriteProbe) QueryRow(_ context.Context, _ string, _ ...any) pgx.Row {
+	return completionAnchorProbe{}
+}
+func (p *completionWriteProbe) Exec(_ context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
+	p.calls++
+	return pgconn.NewCommandTag("UPDATE 0"), nil
+}
+
+func TestCompletionCollectionPermission(t *testing.T) {
+	request := httptest.NewRequest(http.MethodPost, "/v2/events/complete", nil)
+	metadata := []V2Completion{{ID: "11111111-1111-4111-8111-111111111111", ConversationID: "synthetic-conversation"}}
+	tx := &completionWriteProbe{}
+	_, err := applyEventCompletions(request, tx, "org", "device", CollectionConfig{}, metadata)
+	refusal, ok := err.(apiError)
+	if !ok || refusal.status != http.StatusConflict || refusal.code != "collection_disabled" || tx.calls != 0 {
+		t.Fatalf("paused collection attempted %d writes, returned %v", tx.calls, err)
+	}
+	applied, err := applyEventCompletions(request, tx, "org", "device", CollectionConfig{Enabled: true}, metadata)
+	if err != nil || len(applied) != 0 || tx.calls != 1 {
+		t.Fatalf("resumed collection attempted %d writes, applied %v, returned %v", tx.calls, applied, err)
+	}
+}
 
 func TestShadowValidation(t *testing.T) {
 	c := defaultShadowConfig()

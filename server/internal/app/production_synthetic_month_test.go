@@ -71,7 +71,7 @@ func TestProductionSyntheticMonthLiveReadmodels(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fragments = strings.NewReplacer("host=''", "true", "=host", "=''", "b.retention_days=days", "b.retention_days=data_days", "b.retention_days<>days", "b.retention_days<>data_days").Replace(strings.TrimSuffix(strings.TrimSpace(fragments), ";"))
+			fragments = strings.NewReplacer("host=''", "true", "=host", "=''", ".retention_days=days", ".retention_days=data_days", ".retention_days<>days", ".retention_days<>data_days").Replace(strings.TrimSuffix(strings.TrimSpace(fragments), ";"))
 			replacement = "FROM (" + fragments + ") f(device_id,provider,bucket_start,window_end,grain,visits,blocked,first_seen,last_seen)\n WHERE f.provider<>ALL(excluded)"
 		}
 		definition = definition[:start] + replacement + definition[start+end+len(endMarker):]
@@ -214,7 +214,7 @@ func logProductionPresenceStatePlan(t *testing.T, ctx context.Context, f *observ
 		if extractErr != nil {
 			t.Fatal(extractErr)
 		}
-		hybrid = strings.NewReplacer("host=''", "true", "=host", "=''", "b.retention_days=days", "b.retention_days=31", "b.retention_days<>days", "b.retention_days<>31",
+		hybrid = strings.NewReplacer("host=''", "true", "=host", "=''", ".retention_days=days", ".retention_days=31", ".retention_days<>days", ".retention_days<>31",
 			"tenant", "$1::uuid", "lower_bound", "$2::timestamptz", "upper_bound", "$3::timestamptz").Replace(hybrid)
 		var detail []byte
 		if err = tx.QueryRow(ctx, `EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) `+hybrid, f.org, anchor.Truncate(24*time.Hour), anchor).Scan(&detail); err != nil || len(detail) > 1048576 {

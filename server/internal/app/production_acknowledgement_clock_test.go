@@ -297,8 +297,10 @@ func TestProductionAcknowledgedClockPollsBeforeFourSeconds(t *testing.T) {
 	t.Run("registration-after-poll-start", func(t *testing.T) {
 		clock := &productionProjectionVisibility{}
 		clock.report.AcknowledgementClock = true
-		pollStarted := time.Now()
-		clock.acknowledgeResult(productionMixedResult{status: 200}, "d4900000-0000-4000-8000-000000000001", "d4900000-0000-4000-8000-000000000002", time.Now(), true)
+		// Model strictly ordered instants even on clocks with coarse resolution.
+		registered := time.Now()
+		pollStarted := registered.Add(-time.Nanosecond)
+		clock.acknowledgeResult(productionMixedResult{status: 200}, "d4900000-0000-4000-8000-000000000001", "d4900000-0000-4000-8000-000000000002", registered, true)
 		batch := clock.takeAcknowledged(pollStarted)
 		if len(batch) != 0 || clock.snapshot().AcknowledgementErrors != 0 {
 			t.Fatal("concurrent registration was mistaken for a backwards clock")

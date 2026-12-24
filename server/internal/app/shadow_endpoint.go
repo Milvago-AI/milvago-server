@@ -84,6 +84,12 @@ func (a *App) shadowCipher(org string, version int) (cipher.AEAD, error) {
 	return c, nil
 }
 func (a *App) sealShadow(org, purpose string, plain []byte) (string, error) {
+	if a.config.vault != nil {
+		return a.config.vault.seal(org, purpose, plain)
+	}
+	if len(a.config.vaultRoot) != 0 {
+		return "", errContentVault
+	}
 	version := a.config.ContentVersion
 	c, e := a.shadowCipher(org, version)
 	if e != nil {
@@ -99,6 +105,13 @@ func (a *App) sealShadow(org, purpose string, plain []byte) (string, error) {
 	return contentEnvelope + strconv.Itoa(version) + "." + base64.StdEncoding.EncodeToString(c.Seal(n, n, plain, contentAAD(org, purpose, version))), nil
 }
 func (a *App) openShadow(org, purpose, encoded string) ([]byte, error) {
+	if strings.HasPrefix(encoded, vaultPrefix) {
+		v, err := a.readVault(org, encoded)
+		if err != nil {
+			return nil, err
+		}
+		return v.open(org, purpose, encoded)
+	}
 	// The separator decides, not the first byte. Base64 never contains '.', so its
 	// absence means the value predates versioning -- whereas testing for a leading
 	// "v" first misreads one legacy ciphertext in sixty-four, the ones whose base64
@@ -210,6 +223,12 @@ var eventSources = []string{"browser", "native"}
 var nativeEventTools = []string{"claude-code", "codex", "claude-desktop", "claude-desktop-agent"}
 
 func validateV2(v *V2Event, now time.Time) error {
+	// Reporting a browser does not attest a request enforcement transport.
+	if v.Source == "browser" && !slices.Contains(browserRequestTools, v.Tool) &&
+		(v.DLP != nil || (v.Kind != "navigation" && v.Action != "observed") ||
+			(v.DecisionReason != "" && v.DecisionReason != "service_blocked" && v.DecisionReason != "service_redirected")) {
+		return bad("Browser request prevention is unavailable.")
+	}
 	if !validDLPTrace(v.DLP) {
 		return bad("Invalid DLP metadata.")
 	}
@@ -356,6 +375,9 @@ func (a *App) v2PolicyRequest(w http.ResponseWriter, r *http.Request) error {
 	return a.versionedPolicyRequest(w, r, 2)
 }
 func (a *App) versionedPolicyRequest(w http.ResponseWriter, r *http.Request, version int) error {
+	return a.servePolicy(w, r, version, nil)
+}
+func (a *App) servePolicy(w http.ResponseWriter, r *http.Request, version int, ready *preparedPublication) error {
 	// Policy delivery reads configuration and catalogue metadata, without a
 	// temporal fact lookup. Reuse its plans while retaining live credential,
 	// policy and receipt-hook checks in the request's own transaction.
@@ -372,8 +394,9 @@ func (a *App) versionedPolicyRequest(w http.ResponseWriter, r *http.Request, ver
 	var (
 		caps          []string
 		engineVersion string
+		platform      string
 	)
-	if e = tx.QueryRow(r.Context(), `SELECT capabilities,version FROM devices WHERE id=$1`, id).Scan(&caps, &engineVersion); e != nil {
+	if e = tx.QueryRow(r.Context(), `SELECT capabilities,version,platform FROM devices WHERE id=$1`, id).Scan(&caps, &engineVersion, &platform); e != nil {
 		return e
 	}
 	if version < 3 {
@@ -404,7 +427,11 @@ func (a *App) versionedPolicyRequest(w http.ResponseWriter, r *http.Request, ver
 		delete(config, "blocked_platforms")
 	}
 	if version < 4 {
-		settings.Revision, e = a.projectLegacyDLP(r, tx, org, id, config, settings)
+		base := settings.Revision
+		settings.Revision, e = a.projectLegacyDLP(r, tx, org, id, config, settings, version)
+		if e == nil && settings.Revision == base {
+			settings.Revision, e = plainPolicyRevision(r.Context(), tx, id, base)
+		}
 		if e != nil {
 			return e
 		}
@@ -414,24 +441,51 @@ func (a *App) versionedPolicyRequest(w http.ResponseWriter, r *http.Request, ver
 		if err != nil {
 			return err
 		}
-		settings.Revision, e = a.enrichDLPPolicy(r, tx, org, id, config, caps, settings.Revision, dlp)
+		settings.Revision, e = a.enrichDLPPolicy(r, tx, org, id, config, caps, settings.Revision, dlp, version)
 		if e != nil {
 			return e
 		}
 	}
+	fields := map[string]any{"version": version, "revision": settings.Revision, "config": config, "capabilities": caps}
 	now := time.Now().UTC()
-	raw, e := json.Marshal(map[string]any{"version": version, "revision": settings.Revision, "issued_at": now, "expires_at": now.Add(15 * time.Minute), "config": config, "capabilities": caps})
-	if e != nil {
-		return e
+	if version == 4 && platform == "macos" {
+		now, e = installerDocumentTime(r.Context(), tx, org, id, "policy_v4", fields, now)
+		if e != nil {
+			return e
+		}
 	}
-	signature := ed25519.Sign(a.policyKey(org), raw)
+	var response any
+	if version == 5 {
+		if ready == nil {
+			return a.publishPolicy(w, r, tx, org, id, settings.Revision, fields)
+		}
+		response, e = ready.deliver(r, tx, org, id, settings.Revision, fields)
+		if e != nil {
+			return e
+		}
+	} else {
+		fields["issued_at"], fields["expires_at"] = now, now.Add(15*time.Minute)
+		raw, e := json.Marshal(fields)
+		if e != nil {
+			return e
+		}
+		signature := ed25519.Sign(a.policyKey(org), raw)
+		response = map[string]string{"payload": base64.StdEncoding.EncodeToString(raw), "signature": base64.StdEncoding.EncodeToString(signature)}
+	}
 	if e = a.touchDevicePresence(r.Context(), tx, org, id); e != nil {
 		return e
 	}
 	if e = tx.Commit(r.Context()); e != nil {
 		return e
 	}
-	reply(w, 200, map[string]string{"payload": base64.StdEncoding.EncodeToString(raw), "signature": base64.StdEncoding.EncodeToString(signature)})
+	if publication, ok := response.(policyReply); ok {
+		if len(publication.Document) == 0 {
+			a.crypto.proofOnly.Add(1)
+		} else {
+			a.crypto.configSent.Add(1)
+		}
+	}
+	reply(w, 200, response)
 	return nil
 }
 func (a *App) v2Ingest(w http.ResponseWriter, r *http.Request) {
@@ -534,13 +588,33 @@ func (a *App) v2CompleteRequest(w http.ResponseWriter, r *http.Request) error {
 	if e = pinConversationGlobalSourceScope(r.Context(), tx, org); e != nil {
 		return e
 	}
+	cfg, e := a.effectiveShadow(r.Context(), tx, org, device)
+	if e != nil {
+		return e
+	}
+	applied, e := applyEventCompletions(r, tx, org, device, cfg.Config.Collection, body.Completions)
+	if e != nil {
+		return e
+	}
+	if e = tx.Commit(r.Context()); e != nil {
+		return e
+	}
+	reply(w, 200, map[string]any{"applied_ids": applied})
+	return nil
+}
+func applyEventCompletions(r *http.Request, tx pgx.Tx, org, device string, collection CollectionConfig, completions []V2Completion) ([]string, error) {
+	// A valid device may still have an older policy. It must retain the batch
+	// until collection resumes, without treating a pause as revoked credentials.
+	if !collection.Enabled {
+		return nil, apiError{http.StatusConflict, "collection_disabled", "Collection is paused for this installation."}
+	}
 	// Observing which model answered is inventory in every edition; the decision is
 	// not, and a completion carries none. Community keeps the model, like ingestion.
 	applied := []string{}
-	for _, c := range body.Completions {
+	for _, c := range completions {
 		at, err := retainedEventCompletionAnchor(r.Context(), tx, org, device, c)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if at == nil {
 			continue
@@ -555,23 +629,20 @@ func (a *App) v2CompleteRequest(w http.ResponseWriter, r *http.Request) error {
 			WHERE organization_id=$1 AND device_id=$2 AND id=$3 AND occurred_at=$9`,
 			org, device, c.ID, c.Model, c.Effort, c.ConversationID, c.BodyBytes, c.Session, *at)
 		if e != nil {
-			return e
+			return nil, e
 		}
 		// An unknown identity is not an error: the event may have been purged by
 		// retention between the send and the completion. It simply applies to nothing.
 		if tag.RowsAffected() > 0 {
 			if e = completeDLPObservation(r, tx, org, device, c.ID, *at); e != nil {
-				return e
+				return nil, e
 			}
 			applied = append(applied, c.ID)
 		}
 	}
-	if e = tx.Commit(r.Context()); e != nil {
-		return e
-	}
-	reply(w, 200, map[string]any{"applied_ids": applied})
-	return nil
+	return applied, nil
 }
+
 func validateIngestEvents(events []V2Event, deviceKind string, now time.Time) ([]string, error) {
 	rejected := []string{}
 	seen := map[string]bool{}
@@ -619,10 +690,11 @@ func eventSensitivity(v V2Event, cfg ShadowSettings) string {
 type ingestBatchState struct {
 	deliveryIntents         map[string]string
 	deliveryFormats         map[string]int
+	vault                   *contentVault
 	org, device, deviceKind string
 	cfg                     ShadowSettings
 	dlpRetention            int
-	v4Revision              int64
+	retention               retentionRevisions
 	dlpPolicies             map[string]DLPPolicy
 	retainedAfter           time.Time
 	identityRetainedAfter   time.Time
@@ -643,8 +715,7 @@ func (a *App) queueIngestEvent(r *http.Request, tx pgx.Tx, state *ingestBatchSta
 	if !state.cfg.Config.Collection.Enabled && (v.DLP == nil || !historical.Journal || v.Prompt != nil || v.Response != nil || len(v.Files) > 0) {
 		return apiError{403, "collection_disabled", "Only authorized DLP metadata can be reported while collection is disabled."}
 	}
-	currentRevision := state.cfg.Revision
-	currentPolicy := v.PolicyRevision == currentRevision || v.PolicyRevision == state.v4Revision
+	currentPolicy := state.retention.allows(v.PolicyRevision)
 	hasContent := v.Prompt != nil || v.Response != nil
 	if hasContent && (!state.cfg.Config.Collection.Enabled || !state.cfg.Config.Collection.StoreContent || !currentPolicy) {
 		return apiError{409, "content_policy_changed", "Refresh the policy and remove unauthorized queued content before retrying."}
@@ -684,7 +755,18 @@ func (a *App) sealAndQueueIngestEvent(r *http.Request, tx pgx.Tx, state *ingestB
 		}
 		userKey = osAccountKey(state.aliasKey, v.User)
 	}
-	sealedUser, e := a.sealIdentity(state.org, "event-user:"+state.device+":"+v.ID, v.User)
+	writer := a
+	if len(a.config.vaultRoot) != 0 && (v.User != "" || v.Prompt != nil || v.Response != nil) {
+		if state.vault == nil {
+			vault, err := a.tenantVault(r.Context(), tx, state.org)
+			if err != nil {
+				return err
+			}
+			state.vault = vault
+		}
+		writer = &App{config: Config{vault: state.vault}}
+	}
+	sealedUser, e := writer.sealIdentity(state.org, "event-user:"+state.device+":"+v.ID, v.User)
 	if e != nil {
 		return e
 	}
@@ -692,7 +774,7 @@ func (a *App) sealAndQueueIngestEvent(r *http.Request, tx pgx.Tx, state *ingestB
 	var content []byte
 	if v.Prompt != nil || v.Response != nil {
 		plain, _ := json.Marshal(map[string]*string{"prompt": v.Prompt, "response": v.Response})
-		encrypted, e := a.sealShadow(state.org, "event:"+state.device+":"+v.ID, plain)
+		encrypted, e := writer.sealShadow(state.org, "event:"+state.device+":"+v.ID, plain)
 		if e != nil {
 			return e
 		}
@@ -819,11 +901,12 @@ func (a *App) v2IngestRequest(w http.ResponseWriter, r *http.Request) error {
 	}
 	retentionDays := metadata.RetentionDays
 	retainedAfter := now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
-	v4Revision := metadata.DLPRevision
+	retention := metadata.retention(cfg.Revision)
+
 	state := ingestBatchState{
 		org: org, device: device, deviceKind: deviceKind, cfg: cfg,
 		dlpRetention: retentionDays,
-		v4Revision:   v4Revision, dlpPolicies: map[string]DLPPolicy{},
+		retention:    retention, dlpPolicies: map[string]DLPPolicy{},
 		retainedAfter: retainedAfter, identityRetainedAfter: now.Add(-time.Duration(privacy.Config.IdentityDays) * 24 * time.Hour), accepted: make([]string, 0, len(body.Events)),
 	}
 	if e = a.writeIngestBatch(r, tx, &state, body.Events); e != nil {

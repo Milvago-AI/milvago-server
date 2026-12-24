@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -225,6 +226,9 @@ func publishProductionReadmodelProtocolTx(ctx context.Context, tx pgx.Tx, runtim
 	if !sources {
 		return errors.New("production source family requires its delivered consumer")
 	}
+	if err := refreshPresenceSnapshotPublisher(ctx, tx, runtimeRole, projectorRole); err != nil {
+		return fmt.Errorf("publish presence snapshot: %w", err)
+	}
 	if err := initializeBoundedReadMigration(ctx, tx, readmodelPresenceFragmentsSQL); err != nil {
 		return fmt.Errorf("publish presence fragments: %w", err)
 	}
@@ -334,4 +338,36 @@ func waitProductionReadmodelRetry(ctx context.Context) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// The installed global protocol skips legacy initialization. Replace only
+// the private publisher before the identity floor verifies its exact body.
+// Replaying all snapshot DDL here would also reset grants and touch storage.
+func refreshPresenceSnapshotPublisher(ctx context.Context, tx pgx.Tx, runtimeRole, projectorRole string) error {
+	const start = "CREATE OR REPLACE FUNCTION public.rebuild_presence_platform_snapshot("
+	const end = "END $publish$;"
+	if strings.Count(readmodelSnapshotSQL, start) != 1 || strings.Count(readmodelSnapshotSQL, end) != 1 {
+		return errors.New("ambiguous presence publisher definition")
+	}
+	_, ddl, _ := strings.Cut(readmodelSnapshotSQL, start)
+	body, _, ok := strings.Cut(ddl, end)
+	if !ok {
+		return errors.New("incomplete presence publisher definition")
+	}
+	// CREATE OR REPLACE preserves the owner and ACL. Reject a missing or
+	// exposed definer instead of creating one with default execution rights.
+	var private bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(
+ SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_roles worker ON worker.rolname=$2 WHERE p.oid=to_regprocedure('public.rebuild_presence_platform_snapshot(uuid,integer)')
+ AND p.proowner=current_user::regrole AND p.prosecdef AND p.prokind='f'
+ AND NOT has_function_privilege($1::name,p.oid,'EXECUTE')
+ AND has_function_privilege(worker.oid,p.oid,'EXECUTE')
+ AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+  WHERE a.grantee<>p.proowner AND (a.grantee<>worker.oid OR a.is_grantable)))`, runtimeRole, projectorRole).Scan(&private); err != nil {
+		return err
+	}
+	if !private {
+		return errors.New("presence snapshot publisher authority is invalid")
+	}
+	return initializeBoundedReadMigration(ctx, tx, start+body+end)
 }

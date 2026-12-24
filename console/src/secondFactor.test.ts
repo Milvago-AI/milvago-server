@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { ApiError } from './api';
-import { WINDOWS_PACKAGE_NAME, WINDOWS_PACKAGE_PATH } from './download';
+import { packageDownloads } from './download';
 import { browser, resumeSecondFactor, sameOriginTarget, verifySecondFactor } from './secondFactor';
 
 const KEY = 'milvago.second-factor-retry';
@@ -58,23 +58,54 @@ it('replays only for the same person in the same organization', async () => {
   vi.unstubAllGlobals();
 });
 
-it('downloads the protected Windows ZIP after verification and never replays it for another account', async () => {
+it.each(['windows-package', 'macos-package'] as const)('resumes %s only for the original account', async kind => {
   const navigate = vi.spyOn(browser, 'navigate').mockImplementation(() => {});
   const createObjectURL = vi.fn().mockReturnValue('blob:windows-package');
   Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
   Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
   const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-    expect(this.download).toBe(WINDOWS_PACKAGE_NAME);
+    expect(this.download).toBe(packageDownloads[kind].name);
   });
   const fetchMock = vi.fn(async () => new Response('PK-package', { status: 200, headers: { 'Content-Type': 'application/zip' } }));
   vi.stubGlobal('fetch', fetchMock);
-  expect(verifySecondFactor(WINDOWS_PACKAGE_PATH, 'POST', undefined, refused, 'fr', scope, 'windows-package')).toBe(true);
+  expect(verifySecondFactor(packageDownloads[kind].path, 'POST', undefined, refused, 'fr', scope, kind)).toBe(true);
   expect(navigate).toHaveBeenCalledWith('/auth/login?mfa=1&lang=fr');
   expect(await resumeSecondFactor('csrf', { ...scope, user: '33333333-3333-4333-8333-333333333333' })).toBe('none');
   expect(fetchMock).not.toHaveBeenCalled();
-  verifySecondFactor(WINDOWS_PACKAGE_PATH, 'POST', undefined, refused, 'fr', scope, 'windows-package');
+  verifySecondFactor(packageDownloads[kind].path, 'POST', undefined, refused, 'fr', scope, kind);
   expect(await resumeSecondFactor('csrf', scope)).toBe('downloaded');
-  expect(fetchMock).toHaveBeenCalledWith(WINDOWS_PACKAGE_PATH, expect.objectContaining({ method: 'POST', headers: expect.objectContaining({ Accept: 'application/zip', 'X-CSRF-Token': 'csrf' }) }));
+  expect(fetchMock).toHaveBeenCalledWith(packageDownloads[kind].path, expect.objectContaining({ method: 'POST', headers: expect.objectContaining({ Accept: 'application/zip', 'X-CSRF-Token': 'csrf' }) }));
   expect(click).toHaveBeenCalledOnce();
   expect(await resumeSecondFactor('csrf', scope)).toBe('none');
+});
+
+it('refuses a held macOS download for a different route, method or body', async () => {
+  const fetchMock = vi.fn();
+  vi.stubGlobal('fetch', fetchMock);
+  const held = { ...scope, download: 'macos-package', path: packageDownloads['macos-package'].path, method: 'POST', at: Date.now() };
+  for (const override of [{ path: packageDownloads['windows-package'].path }, { method: 'GET' }, { body: {} }, { download: 'constructor' }, { download: ['macos-package'] }, { at: Date.now() + 60000 }]) {
+    sessionStorage.setItem(KEY, JSON.stringify({ ...held, ...override }));
+    expect(await resumeSecondFactor('csrf', scope)).toBe('none');
+  }
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it('refuses a login page returned instead of a macOS ZIP after verification', async () => {
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('<html></html>', { headers: { 'Content-Type': 'text/html' } })));
+  sessionStorage.setItem(KEY, JSON.stringify({ ...scope, download: 'macos-package', path: packageDownloads['macos-package'].path, method: 'POST', at: Date.now() }));
+  expect(await resumeSecondFactor('csrf', scope)).toBe('refused');
+  expect(click).not.toHaveBeenCalled();
+});
+
+it('requires explicit resubmission for certificate recovery after MFA', async () => {
+  vi.spyOn(browser, 'navigate').mockImplementation(() => {});
+  const path = '/api/devices/test/certificate/recover';
+  expect(verifySecondFactor(path, 'POST', {csr:'public'}, refused, 'fr', scope)).toBe(true);
+  expect(window.sessionStorage.getItem(KEY)).toBeNull();
+  window.sessionStorage.setItem(KEY, JSON.stringify({path, method:'POST', at:Date.now(), ...scope}));
+  const send = vi.fn();
+  vi.stubGlobal('fetch', send);
+  expect(await resumeSecondFactor('csrf', scope, vi.fn())).toBe('none');
+  expect(send).not.toHaveBeenCalled();
 });

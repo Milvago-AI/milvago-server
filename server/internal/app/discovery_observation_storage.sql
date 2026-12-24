@@ -116,7 +116,7 @@ BEGIN
  IF octet_length(p_scope) NOT BETWEEN 1 AND 160 OR p_sequence<=0 OR p_pages NOT BETWEEN 1 AND 256
   OR p_page<0 OR p_page>=p_pages OR NOT isfinite(p_at) OR octet_length(p_fingerprint)<>32
   OR NOT isfinite(p_private_until) OR p_private_until<=p_at
-  OR octet_length(p_private)>196608 OR p_private!~'^v[1-9][0-9]*[.][A-Za-z0-9+/]+={0,2}$'
+  OR octet_length(p_private)>196608 OR p_private!~'^(v|mv3[.])[1-9][0-9]*[.][A-Za-z0-9+/]+={0,2}$'
   OR jsonb_typeof(p_metadata) IS DISTINCT FROM 'object' OR octet_length(p_metadata::text)>1048576
   OR p_metadata->>'scope' IS DISTINCT FROM p_scope OR p_metadata->>'sequence' IS DISTINCT FROM p_sequence::text
   OR p_metadata->>'page' IS DISTINCT FROM p_page::text OR p_metadata->>'pages' IS DISTINCT FROM p_pages::text THEN
@@ -315,3 +315,20 @@ LANGUAGE sql STABLE SECURITY DEFINER PARALLEL UNSAFE SET search_path=pg_catalog,
   WHERE i.inhparent='public.discovery_observations'::regclass AND c.relname='discovery_observations_d'||to_char(statement_timestamp() AT TIME ZONE 'UTC','YYYYMMDD'));
 $ready$;
 REVOKE ALL ON FUNCTION public.discovery_observation_storage_ready() FROM PUBLIC;
+
+-- Only the migration owner rewrites private envelopes. The runtime can
+-- check completion for its tenant without access to any observation.
+CREATE OR REPLACE FUNCTION public.discovery_vault_pending(p_org uuid)
+RETURNS boolean LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER PARALLEL UNSAFE
+SET search_path=pg_catalog,pg_temp SET plan_cache_mode=force_custom_plan SET jit=off AS $pending$
+DECLARE active_version bigint;
+BEGIN
+ IF p_org IS DISTINCT FROM nullif(current_setting('milvago.organization_id',true),'')::uuid THEN
+  RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='discovery vault scope mismatch';
+ END IF;
+ SELECT content_key_version INTO STRICT active_version FROM public.organizations WHERE id=p_org;
+ RETURN EXISTS (SELECT 1 FROM public.discovery_observations
+   WHERE organization_id=p_org AND private_ciphertext<>'' AND private_until>statement_timestamp()
+   AND NOT starts_with(private_ciphertext,'mv3.'||active_version::text||'.'));
+END $pending$;
+REVOKE ALL ON FUNCTION public.discovery_vault_pending(uuid) FROM PUBLIC;

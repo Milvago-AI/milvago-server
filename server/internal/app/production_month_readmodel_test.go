@@ -58,7 +58,7 @@ func TestProductionGlobalSnapshotPreparationCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fragmentSQL = strings.NewReplacer("=tenant", "=$1::uuid", "host=''", "$2::text=''", "=host", "=$2::text", "lower_bound", "$3::timestamptz", "upper_bound", "$4::timestamptz", "b.retention_days=days", "b.retention_days=$5::integer", "b.retention_days<>days", "b.retention_days<>$5::integer").Replace(fragmentSQL)
+	fragmentSQL = strings.NewReplacer("=tenant", "=$1::uuid", "host=''", "$2::text=''", "=host", "=$2::text", "lower_bound", "$3::timestamptz", "upper_bound", "$4::timestamptz", ".retention_days=days", ".retention_days=$5::integer", ".retention_days<>days", ".retention_days<>$5::integer").Replace(fragmentSQL)
 	logPlan := func(stage string) {
 		t.Helper()
 		planTx, err := f.admin.Begin(ctx)
@@ -134,9 +134,18 @@ func TestProductionGlobalSnapshotPreparationCost(t *testing.T) {
 			rollbackReadmodelWork(tx)
 			t.Fatal(err)
 		}
-		var before, after int64
-		sourceScans := `SELECT coalesce(sum(seq_scan+idx_scan),0)::bigint FROM pg_stat_xact_user_tables WHERE relname LIKE 'shadow_events%'`
-		if err = tx.QueryRow(ctx, sourceScans).Scan(&before); err != nil {
+		// Compare scans per partition and access method, including partitions
+		// reached by both boundary dates. No source data is seeded here.
+		// Subtract each baseline within its own transaction. The session can
+		// still have unflushed local counters from a previous measurement.
+		const sourceScans = `WITH deltas AS (
+ SELECT relid,seq_scan-coalesce(($1::jsonb->relid::text->>0)::bigint,0) AS seq,
+ idx_scan-coalesce(($1::jsonb->relid::text->>1)::bigint,0) AS idx
+ FROM pg_stat_xact_user_tables WHERE starts_with(relname,'shadow_events'))
+ SELECT coalesce(jsonb_object_agg(relid,jsonb_build_array(seq,idx)),'{}')::text
+ FROM deltas WHERE seq<>0 OR idx<>0`
+		var before, after string
+		if err = tx.QueryRow(ctx, sourceScans, "{}").Scan(&before); err != nil {
 			rollbackReadmodelWork(tx)
 			t.Fatal(err)
 		}
@@ -152,18 +161,53 @@ func TestProductionGlobalSnapshotPreparationCost(t *testing.T) {
 			}
 			continue
 		}
-		if err = tx.QueryRow(ctx, sourceScans).Scan(&after); err != nil || after != before {
+		if err = tx.QueryRow(ctx, sourceScans, before).Scan(&after); err != nil {
 			rollbackReadmodelWork(tx)
-			t.Fatal("clean month summaries still executed raw source probes", before, after, err)
+			t.Fatal(err)
 		}
 		var visits, devices, accounts int
-		if err = tx.QueryRow(ctx, `SELECT (payload->0->>'visits')::int,(payload->0->>'devices')::int,(payload->0->>'accounts')::int FROM readmodel_presence_snapshots WHERE organization_id=$1`, f.org).Scan(&visits, &devices, &accounts); err != nil || visits != 1920000 || devices != 8000 || accounts != 8000 {
+		var anchor time.Time
+		if err = tx.QueryRow(ctx, `SELECT as_of,(payload->0->>'visits')::int,(payload->0->>'devices')::int,(payload->0->>'accounts')::int FROM readmodel_presence_snapshots WHERE organization_id=$1`, f.org).Scan(&anchor, &visits, &devices, &accounts); err != nil || visits != 1920000 || devices != 8000 || accounts != 8000 {
 			rollbackReadmodelWork(tx)
 			t.Fatal("aggregate preparation changed exact distinct totals", visits, devices, accounts, err)
 		}
 		if err = tx.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
+		// Thirty complete days have summaries. Only the two partial UTC days
+		// lack headers and must check for late facts. Measure their indexed
+		// existence checks independently in a fresh transaction.
+		probe, err := f.admin.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = boundStorageTransaction(ctx, probe); err != nil {
+			rollbackReadmodelWork(probe)
+			t.Fatal(err)
+		}
+		if err = probe.QueryRow(ctx, sourceScans, "{}").Scan(&before); err != nil {
+			rollbackReadmodelWork(probe)
+			t.Fatal(err)
+		}
+		day := anchor.UTC().Truncate(24 * time.Hour)
+		for _, edge := range [][2]time.Time{{anchor.Add(-31 * 24 * time.Hour), day.Add(-30 * 24 * time.Hour)}, {day, anchor}} {
+			if !edge[0].Before(edge[1]) {
+				continue
+			}
+			var present bool
+			if err = probe.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM public.shadow_events
+ WHERE organization_id=$1 AND detector='presence' AND occurred_at>=$2 AND occurred_at<$3)`, f.org, edge[0], edge[1]).Scan(&present); err != nil || present {
+				rollbackReadmodelWork(probe)
+				t.Fatal("expected an empty boundary", present, err)
+			}
+		}
+		var expected string
+		err = probe.QueryRow(ctx, sourceScans, before).Scan(&expected)
+		rollbackReadmodelWork(probe)
+		if err != nil || expected == "{}" || after != expected {
+			t.Fatal("source reads differ from empty UTC boundary probes", after, expected, err)
+		}
+		t.Logf("snapshot_boundary_scans=%s", after)
 		if mode == "off" && elapsed >= 2*time.Second {
 			t.Fatal("serial preparation cannot maintain four-second publication overlap", elapsed)
 		}

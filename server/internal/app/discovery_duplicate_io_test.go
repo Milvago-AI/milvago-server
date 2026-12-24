@@ -45,6 +45,15 @@ func (*discoveryDuplicateCommitFailure) TraceQueryEnd(context.Context, *pgx.Conn
 }
 
 func TestDiscoveryDuplicateAcknowledgementEndsTransactionBeforeIO(t *testing.T) {
+	exerciseDiscoveryDuplicate(t, false)
+}
+
+func TestDiscoveryCompletedRunAcknowledgement(t *testing.T) {
+	exerciseDiscoveryDuplicate(t, true)
+}
+
+func exerciseDiscoveryDuplicate(t *testing.T, onDemand bool) {
+	t.Helper()
 	f := newObservabilityFixture(t)
 	f.a.log = slog.New(slog.NewTextHandler(discoveryDuplicateFailureLog{t}, nil))
 	ctx := context.Background()
@@ -55,6 +64,14 @@ func TestDiscoveryDuplicateAcknowledgementEndsTransactionBeforeIO(t *testing.T) 
 	}
 	if _, err := f.admin.Exec(ctx, `INSERT INTO discovery_settings(organization_id,revision,configuration) VALUES($1,700,'{"host":true,"interval_seconds":300}')`, f.org); err != nil {
 		t.Fatal(err)
+	}
+	var runID *string
+	if onDemand {
+		var id string
+		if err := f.admin.QueryRow(ctx, `INSERT INTO discovery_runs(organization_id,device_id,status) VALUES($1,$2,'pending') RETURNING id::text`, f.org, device).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		runID = &id
 	}
 	policyRequest := httptest.NewRequest("GET", "/v1/discovery/policy", nil)
 	policyRequest.Header.Set("Authorization", "Bearer "+credential)
@@ -78,7 +95,7 @@ func TestDiscoveryDuplicateAcknowledgementEndsTransactionBeforeIO(t *testing.T) 
 	now := time.Now().Unix()
 	report := map[string]any{
 		"version": 1, "catalog_revision": discoveryFixtureCatalogRevision, "settings_revision": authorization.Revision,
-		"run_id": nil, "scope": "endpoint", "sequence": 100, "page": 0, "pages": 1, "observed_at": now, "complete": false,
+		"run_id": runID, "scope": "endpoint", "sequence": 100, "page": 0, "pages": 1, "observed_at": now, "complete": false,
 		"entities": []any{map[string]string{"id": "process/1/start-1", "kind": "process"}}, "relations": []any{}, "coverage": []any{},
 		"result": map[string]any{"identifications": []any{map[string]any{
 			"application_id": "openclaw", "signature_id": "openclaw.process", "signature_revision": 1, "entity_id": "process/1/start-1", "state": "executed",
@@ -99,6 +116,12 @@ func TestDiscoveryDuplicateAcknowledgementEndsTransactionBeforeIO(t *testing.T) 
 	first := httptest.NewRecorder()
 	f.a.Handler().ServeHTTP(first, request())
 	requireHTTP(t, first, 200)
+	if onDemand {
+		var status string
+		if err := f.admin.QueryRow(ctx, `SELECT status FROM discovery_runs WHERE organization_id=$1 AND device_id=$2 AND id=$3`, f.org, device, *runID).Scan(&status); err != nil || status != "completed" {
+			t.Fatal("missing completed run", err)
+		}
+	}
 	var initialQuotaWindow time.Time
 	var initialCharge int
 	if err = f.admin.QueryRow(ctx, `SELECT window_start,hits FROM device_rate_counters WHERE organization_id=$1 AND device_id=$2 AND route='/v1/discovery/reports'`, f.org, device).Scan(&initialQuotaWindow, &initialCharge); err != nil || initialCharge != 1 {
@@ -126,6 +149,8 @@ func TestDiscoveryDuplicateAcknowledgementEndsTransactionBeforeIO(t *testing.T) 
 	if err := f.admin.QueryRow(ctx, `SELECT finalized AND sequence=100 AND page_hashes ? '0' FROM discovery_scans WHERE organization_id=$1 AND device_id=$2 AND scope='endpoint'`, f.org, device).Scan(&finalized); err != nil || !finalized {
 		t.Fatal("initial page acknowledgement was not durable", finalized, err)
 	}
+	// Simulate losing the response after commit. Replay the original bytes
+	// without depending on the contents of the first acknowledgement.
 	writer := &discoveryDeniedBlockingWriter{ResponseRecorder: httptest.NewRecorder(), entered: make(chan struct{}), proceed: make(chan struct{})}
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(writer.proceed) }) }
@@ -202,6 +227,60 @@ func TestDiscoveryDuplicateAcknowledgementEndsTransactionBeforeIO(t *testing.T) 
 	}
 	if charged != wantCharge || quotaWindow.Before(initialQuotaWindow) {
 		t.Fatal("replay changed independently committed admission charges", charged, err)
+	}
+	if onDemand {
+		original := raw
+		deny := func() {
+			t.Helper()
+			response := httptest.NewRecorder()
+			f.a.Handler().ServeHTTP(response, request())
+			requireHTTP(t, response, 409)
+			var reply struct {
+				Code string `json:"error"`
+			}
+			if json.Unmarshal(response.Body.Bytes(), &reply) != nil || reply.Code != "run_not_active" {
+				t.Fatal("unexpected run rejection", reply.Code)
+			}
+			for table, after := range snapshot() {
+				if after != before[table] {
+					t.Fatal("rejected replay modified stored data", table)
+				}
+			}
+		}
+		raw = append(bytes.Clone(original), ' ')
+		deny()
+		raw = bytes.Replace(original, []byte(`"sequence":100`), []byte(`"sequence":101`), 1)
+		deny()
+		raw = bytes.Replace(original, []byte(`"page":0`), []byte(`"page":1`), 1)
+		deny()
+		raw = original
+		for _, sql := range []string{
+			`UPDATE discovery_runs SET status='cancelled' WHERE organization_id=$1 AND device_id=$2 AND id=$3`,
+			`UPDATE discovery_runs SET status='completed', expires_at=now()-interval '1 second' WHERE organization_id=$1 AND device_id=$2 AND id=$3`,
+		} {
+			if _, err = f.admin.Exec(ctx, sql, f.org, device, *runID); err != nil {
+				t.Fatal(err)
+			}
+			deny()
+		}
+		if _, err = f.admin.Exec(ctx, `UPDATE discovery_runs SET expires_at=now()+interval '10 minutes' WHERE organization_id=$1 AND device_id=$2 AND id=$3`, f.org, device, *runID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if onDemand {
+		// A stored receipt cannot substitute for current consent.
+		if _, err = f.admin.Exec(ctx, `UPDATE discovery_settings SET revision=revision+1 WHERE organization_id=$1`, f.org); err != nil {
+			t.Fatal(err)
+		}
+		denied := httptest.NewRecorder()
+		f.a.Handler().ServeHTTP(denied, request())
+		requireHTTP(t, denied, 409)
+		if !strings.Contains(denied.Body.String(), "revision_conflict") {
+			t.Fatal("receipt bypassed current authorization")
+		}
+		if _, err = f.admin.Exec(ctx, `UPDATE discovery_settings SET revision=700 WHERE organization_id=$1`, f.org); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// A receipt can be locally visible after an uncertain synchronous commit.
 	// A successful replay must not bypass its own commit. Inject failure at the

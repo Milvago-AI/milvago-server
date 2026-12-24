@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -107,6 +108,14 @@ func writeValidInstallerPayload(t *testing.T, directory, edition string) {
 	if err := os.WriteFile(filepath.Join(directory, "extension-id.txt"), []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	id := "browser-community@milvago.app"
+	if edition == "commercial" {
+		id = "browser-enterprise@milvago.app"
+	}
+	if err := os.WriteFile(filepath.Join(directory, "extension-firefox-id.txt"), []byte(id+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
 }
 func TestInstallerPayloadValidation(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -120,6 +129,38 @@ func TestInstallerPayloadValidation(t *testing.T) {
 			writeValidInstallerPayload(t, directory, edition)
 			if err := validateInstallerPayload(directory, edition); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+	for _, edition := range []string{"community", "commercial"} {
+		t.Run("firefox-"+edition, func(t *testing.T) {
+			dir := t.TempDir()
+			writeValidInstallerPayload(t, dir, edition)
+			file := filepath.Join(dir, "extension-firefox-id.txt")
+			id, _ := installerFirefoxID(edition)
+			other := "browser-community@milvago.app"
+			if edition == "community" {
+				other = "browser-enterprise@milvago.app"
+			}
+			for _, bad := range []string{"", other, id + "\x00", id + strings.Repeat(" ", 129), "browser-other@milvago.app", id + "\n" + id} {
+				if err := os.WriteFile(file, []byte(bad), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if validateInstallerPayload(dir, edition) == nil {
+					t.Fatal("invalid Firefox identity accepted")
+				}
+			}
+			if err := os.Remove(file); err != nil {
+				t.Fatal(err)
+			}
+			if validateInstallerPayload(dir, edition) == nil {
+				t.Fatal("missing Firefox identity accepted")
+			}
+			if err := os.Symlink("extension-id.txt", file); err != nil {
+				t.Fatal(err)
+			}
+			if validateInstallerPayload(dir, edition) == nil {
+				t.Fatal("linked Firefox identity accepted")
 			}
 		})
 	}
@@ -163,6 +204,34 @@ func TestInstallerPayloadValidation(t *testing.T) {
 	}
 }
 
+func TestRPMDeviceCredentialScope(t *testing.T) {
+	for _, edition := range []string{"community", "commercial"} {
+		plan, err := newInstallerRPMPlan(edition, "0.5.0", []byte("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, file := range plan.files {
+			if file.Name != "/usr/lib/systemd/system/milvago-"+edition+".service" {
+				if bytes.Contains(file.Body, []byte("LoadCredentialEncrypted=")) {
+					t.Fatal("unrelated RPM component receives device credential", file.Name)
+				}
+				continue
+			}
+			unit := string(file.Body)
+			if found || strings.Count(unit, "LoadCredentialEncrypted=") != 1 ||
+				!strings.Contains(unit, "\nLoadCredentialEncrypted=milvago-"+edition+"-device-key\n") ||
+				!strings.Contains(unit, "\nUser=milvago-agent\n") || !strings.Contains(unit, "\nGroup=milvago-agent\n") {
+				t.Fatal("missing or ambiguous device credential", edition)
+			}
+			found = true
+		}
+		if !found {
+			t.Fatal("missing agent service", edition)
+		}
+	}
+}
+
 func TestInstallerRPMPlan(t *testing.T) {
 	commercial, err := newInstallerRPMPlan("commercial", "0.5.0", []byte("{}"))
 	if err != nil {
@@ -174,6 +243,19 @@ func TestInstallerRPMPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertCommunityRPMPlan(t, community, commercial)
+	if _, err := newInstallerRPMPlan("unknown", "1.0.0", nil); err == nil {
+		t.Fatal("unknown edition accepted")
+	}
+	for ed, plan := range map[string]installerRPMPlan{"community": community, "commercial": commercial} {
+		id, _ := installerFirefoxID(ed)
+		if !strings.Contains(installerRPMText(plan), "shadow-utils") || strings.Count(plan.post, id+" <<'PY' || exit 1\n"+rpmNativeRegistration+"PY\n") != 1 {
+			t.Fatal("missing mandatory browser registration", ed)
+		}
+		erase := id + " --remove <<'PY' || echo 'Milvago: browser registration cleanup incomplete.' >&2\n" + rpmNativeRegistration + "PY\n"
+		if strings.Count(plan.preun, erase) != 1 || strings.Contains(plan.preun, "rm -f ") || !strings.HasPrefix(plan.preun, "if [ \"$1\" = 0 ]; then\n") {
+			t.Fatal("unsafe browser cleanup or cleanup during upgrade", ed)
+		}
+	}
 }
 
 func installerRPMText(p installerRPMPlan) string {
@@ -198,6 +280,8 @@ func assertCommercialRPMContents(t *testing.T, commercial installerRPMPlan) {
 		"/usr/lib/systemd/system/milvago-commercial.service", "/usr/lib/systemd/system/milvago-collector.service",
 		"User=root\nGroup=milvago-agent", "User=milvago-agent\nGroup=milvago-agent", "provision-json",
 		"/etc/claude-code", "/etc/codex", "WantedBy=multi-user.target", "ProtectHome=read-only",
+		"d /var/lib/milvago-browser-policy 0700 root root -", "ReadWritePaths=/var/lib/milvago-browser-policy ",
+		"browser-policy-provision-discovery || exit 1", "browser-policy-restore || echo",
 		"python3-setools", "selinux-policy-devel", "/etc/milvago-model-filter/config.json", "/etc/milvago-model-filter/provision.json",
 		"configure_machinefilter || filter_failed=1", "register-model-filter.sh --remove", "bindings",
 		// The agent account keeps no capability, and reads its configuration from root's /etc.
@@ -222,6 +306,33 @@ func assertCommercialRPMContents(t *testing.T, commercial installerRPMPlan) {
 }
 
 func assertCommercialRPMScripts(t *testing.T, commercial installerRPMPlan) {
+	t.Helper()
+	ordered := commercial.post
+	for _, step := range []string{
+		"install-discovery.py ", "provision-json ", `if [ "${MILVAGO_DISCOVERY_MANAGED:-0}" = 1 ]; then`,
+		"systemctl stop milvago-collector.service || exit 1", "systemctl start milvago-discovery-enroll.service",
+		"milvago-collector browser-policy-provision-discovery || exit 1", "systemctl restart milvago-collector.service",
+	} {
+		var found bool
+		_, ordered, found = strings.Cut(ordered, step)
+		if !found {
+			t.Fatalf("missing or out-of-order browser provisioning step %q", step)
+		}
+	}
+	if strings.Contains(commercial.post, "browser-policy-provision /var/lib/milvago-commercial") {
+		t.Fatal("collector must never import authority from the writable bridge cache")
+	}
+	spec := installerRPMText(commercial)
+	_, writable, ok := strings.Cut(spec, "ReadWritePaths=/var/lib/milvago-browser-policy ")
+	writable, _, _ = strings.Cut(writable, "\n")
+	if !ok || writable != "/etc/opt/chrome/policies/managed /etc/opt/edge/policies/managed /etc/chromium/policies/managed /etc/brave/policies/managed /etc/opt/vivaldi/policies/managed /etc/firefox/policies" {
+		t.Fatal("collector browser write access must be limited to managed policy directories")
+	}
+	for _, folder := range strings.Fields(writable) {
+		if !strings.Contains(spec, "d "+folder+" - - - -\n") {
+			t.Fatal("missing managed directory", folder)
+		}
+	}
 	if !strings.Contains(commercial.pre, "Enforcing") {
 		t.Fatal("SELinux prerequisite must run before file installation")
 	}
@@ -238,10 +349,99 @@ func assertCommercialRPMScripts(t *testing.T, commercial installerRPMPlan) {
 	if !strings.Contains(commercial.post, "filter_failed=1") || !strings.Contains(commercial.pre, "--user-group") {
 		t.Fatal("filter registration must not skip the bridge and collector steps; the service group must be created")
 	}
+	// Registration leaves these exact permissions. rpm -V must detect any change.
+	const dir = "/etc/milvago-model-filter"
+	permissions := map[string]uint{dir: 040750, dir + "/config.json": 0640, dir + "/provision.json": 0640}
 	for _, f := range commercial.files {
-		if strings.HasPrefix(f.Name, "/etc/milvago-model-filter/") && (f.Mode != 0600 || f.Type != rpmpack.ConfigFile|rpmpack.NoReplaceFile) {
-			t.Fatalf("model filter configuration must be private and preserved: %s", f.Name)
+		mode, ok := permissions[f.Name]
+		if !ok {
+			continue
 		}
+		if f.Mode != mode || f.Owner != "root" || f.Group != "milvago-filter" {
+			t.Fatalf("unexpected filter owner or mode for %s: %s:%s %o", f.Name, f.Owner, f.Group, f.Mode)
+		}
+		if f.Name != dir && f.Type != rpmpack.ConfigFile|rpmpack.NoReplaceFile {
+			t.Fatalf("model filter configuration must be preserved: %s", f.Name)
+		}
+		delete(permissions, f.Name)
+	}
+	if len(permissions) != 0 {
+		t.Fatalf("missing filter files: %v", permissions)
+	}
+	if !strings.Contains(commercial.pre, "--user-group --no-create-home --shell /sbin/nologin milvago-filter") ||
+		!strings.Contains(commercial.pre, rpmFilterAccount) {
+		t.Fatal("filter account and group must be verified before unpacking")
+	}
+}
+
+func TestRPMServiceGroupIsolation(t *testing.T) {
+	for _, edition := range []string{"community", "commercial"} {
+		plan, err := newInstallerRPMPlan(edition, "0.5.0", []byte("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(plan.pre, rpmAgentAccount) != 1 ||
+			(strings.Contains(plan.pre, rpmFilterAccount) != (edition == "commercial")) {
+			t.Fatal("wrong service account validation before unpack", edition)
+		}
+		for _, service := range []string{"milvago-agent", "milvago-filter"} {
+			if edition == "community" && service == "milvago-filter" {
+				continue
+			}
+			t.Run(edition+"/"+service, func(t *testing.T) {
+				assertPrivateServiceGroup(t, plan.pre, service)
+			})
+		}
+	}
+}
+
+func assertPrivateServiceGroup(t *testing.T, pre, service string) {
+	t.Helper()
+	_, script, ok := strings.Cut(pre, "python3 -I -B - "+service+" <<'PY' || exit 1\n")
+	guard, _, end := strings.Cut(script, "\nPY\n")
+	if !ok || !end {
+		t.Fatal("service account validation missing before unpack")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux account database")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("requires Python 3")
+	}
+	// Run only the packaged read-only guard, with simulated account records.
+	const records = `import grp, pwd, sys
+from types import SimpleNamespace as Record
+case = sys.argv[2]
+name = sys.argv[1]
+uid = 0 if case == "root" else 980
+gid = 0 if case == "root-group" else 981
+u = Record(pw_name=name, pw_uid=uid, pw_gid=gid, pw_shell="/sbin/nologin")
+g = Record(gr_name=name, gr_gid=gid, gr_mem=[])
+users, groups = [u], [g]
+if case == "wrong-primary": u.pw_gid = 100
+if case == "interactive": u.pw_shell = "/bin/bash"
+if case == "shared": g.gr_mem = ["other"]
+if case == "alias": users.append(Record(pw_name="other", pw_uid=uid, pw_gid=20))
+if case == "other-primary": users.append(Record(pw_name="other", pw_uid=1000, pw_gid=gid))
+if case == "group-alias": groups.append(Record(gr_name="other", gr_gid=gid, gr_mem=[]))
+pwd.getpwnam = pwd.getpwuid = lambda _: u
+grp.getgrnam = grp.getgrgid = lambda _: g
+pwd.getpwall = lambda: users
+grp.getgrall = lambda: groups
+`
+	for _, name := range []string{"private", "root", "root-group", "wrong-primary", "interactive", "shared", "alias", "other-primary", "group-alias"} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command("python3", "-I", "-B", "-", service, name)
+			cmd.Stdin = strings.NewReader(records + guard)
+			out, err := cmd.CombinedOutput()
+			if name == "private" {
+				if err != nil {
+					t.Fatalf("private group rejected: %v %s", err, out)
+				}
+			} else if err == nil || !bytes.Contains(out, []byte("Milvago requires a private "+service+" account and group")) {
+				t.Fatalf("expected private group refusal, got %v %s", err, out)
+			}
+		})
 	}
 }
 
@@ -270,7 +470,7 @@ func assertCommunityRPMPlan(t *testing.T, community, commercial installerRPMPlan
 			t.Fatalf("%s RPM does not declare the glibc its binaries need", p.meta.Name)
 		}
 	}
-	for _, forbidden := range []string{"milvago-collector", "model-filter", "selinux", "milvago-commercial"} {
+	for _, forbidden := range []string{"milvago-collector", "model-filter", "selinux", "milvago-commercial", "milvago-browser-policy", "browser-policy-provision-discovery"} {
 		if strings.Contains(spec, forbidden) {
 			t.Fatalf("Enterprise component in Community RPM: %q", forbidden)
 		}
@@ -411,8 +611,47 @@ func assertInstallerRPMContents(t *testing.T, directory, result string) {
 	if hasCollector != (Edition == "commercial") {
 		t.Fatalf("wrong native collector edition: %s", files)
 	}
+	extract := extractRPMFixture(t, directory, result)
+	name := "/usr/lib/systemd/system/milvago-" + Edition + ".service"
+	unit, err := os.ReadFile(filepath.Join(extract, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := newInstallerRPMPlan(Edition, "0.4.0", []byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre, err := exec.Command("rpm", "-qp", "--qf", "%{PREIN}", result).Output()
+	if err != nil || strings.TrimSpace(string(pre)) != strings.TrimSpace(plan.pre) {
+		t.Fatalf("packaged account validation differs from the RPM plan: %v", err)
+	}
+	var expected []byte
+	for _, file := range plan.files {
+		if file.Name == name {
+			expected = file.Body
+		}
+	}
+	if len(expected) == 0 || !bytes.Equal(unit, expected) || !bytes.Contains(unit, []byte("\nLoadCredentialEncrypted=milvago-"+Edition+"-device-key\n")) {
+		t.Fatal("packaged service or device credential differs from the RPM plan")
+	}
+	t.Logf("RPM agent service %s SHA256 %x", Edition, sha256.Sum256(unit))
+	tmpName := "/usr/lib/tmpfiles.d/milvago-" + Edition + ".conf"
+	tmp, err := os.ReadFile(filepath.Join(extract, tmpName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expectedTmp []byte
+	for _, file := range plan.files {
+		if file.Name == tmpName {
+			expectedTmp = file.Body
+		}
+	}
+	if len(expectedTmp) == 0 || !bytes.Equal(tmp, expectedTmp) {
+		t.Fatal("packaged tmpfiles configuration differs from the RPM plan")
+	}
+	t.Logf("RPM agent tmpfiles %s SHA256 %x", Edition, sha256.Sum256(tmp))
 	if Edition == "commercial" {
-		assertCommercialRPMBuildContents(t, directory, result, files)
+		assertCommercialRPMBuildContents(t, extract, files)
 	}
 	hasFilter := bytes.Contains(files, []byte("/opt/milvago-commercial/milvago-model-filter"))
 	hasConfig := bytes.Contains(files, []byte("/etc/milvago-model-filter/config.json"))
@@ -423,20 +662,36 @@ func assertInstallerRPMContents(t *testing.T, directory, result string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	id, err := installerFirefoxID(Edition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(scripts, []byte(id+" <<'PY' || exit 1\n"+rpmNativeRegistration+"PY\n")) != 1 {
+		t.Fatal("packaged browser registration differs from the checked scriptlet")
+	}
+	erase := id + " --remove <<'PY' || echo 'Milvago: browser registration cleanup incomplete.' >&2\n" + rpmNativeRegistration + "PY\n"
+	if bytes.Count(scripts, []byte(erase)) != 1 {
+		t.Fatal("packaged browser cleanup differs from the checked scriptlet")
+	}
+	for name, identity := range map[string]string{"extension-id.txt": strings.Repeat("a", 32), "extension-firefox-id.txt": id} {
+		file := filepath.Join(extract, "opt", "milvago-"+Edition, name)
+		info, err := os.Lstat(file)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 {
+			t.Fatal("unsafe browser identity in RPM", name)
+		}
+		body, err := os.ReadFile(file)
+		if err != nil || string(body) != identity+"\n" {
+			t.Fatal("wrong packaged browser identity", name)
+		}
+	}
+	t.Logf("RPM browser registration %s SHA256 %x", Edition, sha256.Sum256([]byte(rpmNativeRegistration)))
 	if bytes.Contains(scripts, []byte("configure_machinefilter")) != (Edition == "commercial") {
 		t.Fatal("wrong edition RPM registration scripts")
 	}
 }
 
-func assertCommercialRPMBuildContents(t *testing.T, directory, result string, files []byte) {
-	for _, path := range []string{"/usr/lib/systemd/system/milvago-commercial.service", "/usr/lib/systemd/system/milvago-collector.service", "/usr/lib/tmpfiles.d/milvago-commercial.conf"} {
-		if !bytes.Contains(files, []byte(path)) {
-			t.Fatalf("RPM lacks system service %s", path)
-		}
-	}
-	if bytes.Contains(files, []byte("/usr/lib/systemd/user/")) {
-		t.Fatal("Enterprise RPM still packages a per-user service")
-	}
+func extractRPMFixture(t *testing.T, directory, result string) string {
+	t.Helper()
 	extract := filepath.Join(directory, "extracted")
 	if err := os.Mkdir(extract, 0700); err != nil {
 		t.Fatal(err)
@@ -451,6 +706,18 @@ func assertCommercialRPMBuildContents(t *testing.T, directory, result string, fi
 	unpack.Stdin = bytes.NewReader(payload)
 	if err := unpack.Run(); err != nil {
 		t.Fatal(err)
+	}
+	return extract
+}
+
+func assertCommercialRPMBuildContents(t *testing.T, extract string, files []byte) {
+	for _, path := range []string{"/usr/lib/systemd/system/milvago-commercial.service", "/usr/lib/systemd/system/milvago-collector.service", "/usr/lib/tmpfiles.d/milvago-commercial.conf"} {
+		if !bytes.Contains(files, []byte(path)) {
+			t.Fatalf("RPM lacks system service %s", path)
+		}
+	}
+	if bytes.Contains(files, []byte("/usr/lib/systemd/user/")) {
+		t.Fatal("Enterprise RPM still packages a per-user service")
 	}
 	unit, err := os.ReadFile(filepath.Join(extract, "usr/lib/systemd/system/milvago-collector.service"))
 	if err != nil {

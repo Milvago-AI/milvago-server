@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"milvago/server/internal/proxyqualification"
 )
 
 // detectionEngineVersion is the catalog capability level, independent of the server release.
@@ -163,9 +164,10 @@ type DetectionHeuristics struct {
 	MIMETypes []string `json:"mime_types"`
 }
 type DetectionContent struct {
-	Providers   []DetectionProvider `json:"providers"`
-	NativeTools []DetectionNative   `json:"native_tools"`
-	Heuristics  DetectionHeuristics `json:"heuristics"`
+	ProxyApplications json.RawMessage     `json:"proxy_applications,omitempty"`
+	Providers         []DetectionProvider `json:"providers"`
+	NativeTools       []DetectionNative   `json:"native_tools"`
+	Heuristics        DetectionHeuristics `json:"heuristics"`
 	// `omitempty` so a catalogue that names no platform keeps the exact bytes older
 	// agents already accept: the section reaches a device only once the device knows it.
 	KnownPlatforms []DetectionKnownPlatform `json:"known_platforms,omitempty"`
@@ -225,7 +227,7 @@ func validateDetection(c DetectionContent) error {
 	if e := validateDetectionHeuristics(c); e != nil {
 		return e
 	}
-	return nil
+	return validateDetectionProxy(c)
 }
 
 func validateDetectionProviders(c DetectionContent) error {
@@ -484,6 +486,7 @@ var detectionDecoded struct {
 // carries is cloned, at every depth it has.
 func cloneDetection(c DetectionContent) DetectionContent {
 	out := c
+	out.ProxyApplications = bytes.Clone(c.ProxyApplications)
 	out.Heuristics.Keys = slices.Clone(c.Heuristics.Keys)
 	out.Heuristics.MIMETypes = slices.Clone(c.Heuristics.MIMETypes)
 	out.Providers = slices.Clone(c.Providers)
@@ -593,6 +596,7 @@ func restrictEditionProviders(c *DetectionContent) {
 // Normalising here rather than on the agent is deliberate: it repairs the devices
 // already in the field without shipping them anything.
 func normalizeDetectionLists(c *DetectionContent) {
+	normalizeDetectionProxy(c)
 	list := func(s []string) []string {
 		if s == nil {
 			return []string{}
@@ -779,7 +783,7 @@ func (a *App) deviceDetectionCatalog(w http.ResponseWriter, r *http.Request) {
 	// Catalogue delivery touches no temporal facts; its transaction can reuse
 	// plans without caching the credential decision or the returned catalogue.
 	r = r.WithContext(context.WithValue(r.Context(), partitionFreeDeviceSetupKey{}, true))
-	tx, org, _, e := a.deviceTx(r)
+	tx, org, id, e := a.deviceTx(r)
 	if e != nil {
 		a.fail(w, e)
 		return
@@ -790,12 +794,37 @@ func (a *App) deviceDetectionCatalog(w http.ResponseWriter, r *http.Request) {
 		a.failTransaction(w, r, tx, e)
 		return
 	}
+	bridge, e := proxyqualification.MinimumBridge(raw, detectionEngineVersion)
+	if e != nil {
+		a.failTransaction(w, r, tx, e)
+		return
+	}
 	digest := sha256.Sum256(raw)
-	now := time.Now().UTC()
-	header, _ := json.Marshal(map[string]any{"kind": "detection_catalog", "schema": 1, "revision": rev, "issued_at": now, "expires_at": now.Add(24 * time.Hour), "min_engine": map[string]string{"extension": detectionEngineVersion, "bridge": detectionEngineVersion}, "content_hash": hex.EncodeToString(digest[:]), "content": base64.StdEncoding.EncodeToString(raw)})
+	fields := map[string]any{"kind": "detection_catalog", "schema": 1, "revision": rev, "min_engine": map[string]string{"extension": detectionEngineVersion, "bridge": bridge}, "content_hash": hex.EncodeToString(digest[:]), "content": base64.StdEncoding.EncodeToString(raw)}
+	_, hybrid := requestDeviceDigest(r)
+	now := time.Now().UTC().Truncate(12 * time.Hour)
+	if !hybrid {
+		now, e = installerDocumentTime(r.Context(), tx, org, id, "catalog_v1", fields, time.Now().UTC())
+		if e != nil {
+			a.failTransaction(w, r, tx, e)
+			return
+		}
+	}
+	fields["issued_at"], fields["expires_at"] = now, now.Add(24*time.Hour)
+	header, e := json.Marshal(fields)
+	if e != nil {
+		a.failTransaction(w, r, tx, e)
+		return
+	}
 	signature := ed25519.Sign(a.policyKey(org), header)
 	if e = tx.Commit(r.Context()); e != nil {
 		a.fail(w, e)
+		return
+	}
+	if hybrid {
+		if err := a.deliverCatalog(w, r, org, id, rev, raw, header, signature); err != nil {
+			a.fail(w, err)
+		}
 		return
 	}
 	reply(w, 200, map[string]string{"payload": base64.StdEncoding.EncodeToString(header), "signature": base64.StdEncoding.EncodeToString(signature)})
@@ -1266,7 +1295,7 @@ func (a *App) updateCandidate(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 	return nil
 }
 func (a *App) registerDetectionRoutes() {
-	a.mux.HandleFunc("GET /v3/detection-catalog", a.deviceDetectionCatalog)
+	a.mux.HandleFunc("GET /v3/detection-catalog", a.deviceFirst(a.deviceDetectionCatalog))
 	a.console("GET /api/detection/catalog", permPolicyManage, a.getDetectionCatalog)
 	a.sessionOnly("PUT /api/detection/catalog", permPolicyManage, a.publishDetectionCatalog)
 	a.sessionOnly("POST /api/detection/catalog/import", permPolicyManage, a.importDetectionCatalog)

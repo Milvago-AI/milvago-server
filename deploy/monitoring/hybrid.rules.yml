@@ -1,0 +1,38 @@
+# Load on the Prometheus server scraping the private Milvago metrics endpoint.
+# Only mark API targets expected to serve the hybrid channel with milvago_hybrid="true".
+groups:
+  - name: milvago-hybrid
+    interval: 1m
+    rules:
+      - alert: MilvagoSigningBacklog
+        expr: milvago_signing_waiting >= 24 or milvago_signing_reserved_bytes >= 1966080
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: Check signing capacity and stagger new installations.
+      - alert: MilvagoSigningRefusals
+        expr: increase(milvago_signing_refused_total[5m]) >= 5
+        labels: {severity: warning}
+        annotations:
+          summary: Check signing delays, client cancellations and HTTP 503 responses.
+      - alert: MilvagoVaultBatchErrors
+        expr: increase(milvago_vault_batch_errors_total[5m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Check vault migration progress and database timeouts before retiring keys.
+      - alert: MilvagoChannelRenewalDue
+        expr: (milvago_channel_renew_before_seconds - time() <= 14 * 86400) and (milvago_channel_renew_before_seconds - time() > 86400)
+        labels: {severity: warning}
+        annotations:
+          summary: Schedule hybrid channel certificate renewal within the remaining window.
+      - alert: MilvagoChannelRenewalUrgent
+        expr: milvago_channel_renew_before_seconds - time() <= 86400
+        labels: {severity: critical}
+        annotations:
+          summary: Check hybrid channel certificates and renew immediately.
+      - alert: MilvagoHybridChannelMissing
+        expr: up{milvago_hybrid="true"} == 0 or (up{milvago_hybrid="true"} == 1 unless milvago_channel_renew_before_seconds)
+        for: 3m
+        labels: {severity: critical}
+        annotations:
+          summary: Check the private metrics endpoint and hybrid channel configuration.

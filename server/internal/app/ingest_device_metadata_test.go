@@ -75,3 +75,24 @@ func TestIngestionDeviceMetadataPinsRetentionAndKeepsTenantAndRevisionScope(t *t
 		t.Fatal("ingestion read a different tenant's device metadata", err)
 	}
 }
+
+func TestIngestionRevisionsRequireCurrentConsent(t *testing.T) {
+	var m ingestDeviceMetadata
+	if !m.retention(10).allows(10) {
+		t.Fatal("missing initial plain revision")
+	}
+	m.hasDelivery = true
+	m.DLPRevision = 45
+	if m.retention(10).allows(45) || m.retention(10).allows(10) {
+		t.Fatal("accepted delivery with unknown consent")
+	}
+	m.policyBase, m.plainBase, m.plainRevision = 10, 10, 17
+	for _, version := range []int16{1, 2, 3, 4, 5, 6} {
+		m.policyVersion = version
+		cur := m.retention(10)
+		stale := m.retention(11)
+		if !cur.allows(17) || cur.allows(45) != (version >= 2 && version <= 5) || cur.allows(0) || stale.allows(45) || stale.allows(17) {
+			t.Fatalf("invalid consent at version %d", version)
+		}
+	}
+}

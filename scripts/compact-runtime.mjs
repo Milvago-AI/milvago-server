@@ -4,6 +4,31 @@ import { runIdentityStorageJob } from './identity-storage-job.mjs';
 import { preparePostgresOperations } from './postgres-operations.mjs';
 import { resolve } from 'node:path';
 
+// Require a durable choice. A transient shell setting must not switch a
+// deployment into migration mode, or drop the channel on the next restart.
+export function hybridDeploymentEnabled(text, environment = process.env) {
+  const fields = ['MILVAGO_AGENT_CHANNEL_MODE', 'MILVAGO_HYBRID_DIRECTORY'];
+  const settings = new Map();
+  for (const line of text.split(/\r?\n/)) {
+    const name = fields.find(field => new RegExp('^\\s*(?:export\\s+)?' + field + '\\b').test(line));
+    if (!name) continue;
+    if (!line.startsWith(name + '=') || settings.has(name)) throw new Error('Invalid hybrid deployment setting: ' + name);
+    settings.set(name, line.slice(name.length + 1));
+  }
+  for (const field of fields) {
+    if (environment[field] !== undefined && environment[field] !== settings.get(field)) {
+      throw new Error('Hybrid deployment must match the persisted setting: ' + field);
+    }
+  }
+  if (!settings.size) return false;
+  const path = settings.get(fields[1]);
+  if (!['strict','migration'].includes(settings.get(fields[0])) || !path ||
+      !/^\/[A-Za-z0-9._/-]+$/.test(path) || path !== resolve(path) || path === '/') {
+    throw new Error('Set a persistent channel mode and absolute private hybrid directory.');
+  }
+  return true;
+}
+
 function runner(composeArgs, run) {
   if (!Array.isArray(composeArgs) || composeArgs.length < 1 || composeArgs.length > 32
       || composeArgs.some(value => typeof value !== 'string' || value.length === 0 || value.length > 4096 || /[\0\r\n]/.test(value))

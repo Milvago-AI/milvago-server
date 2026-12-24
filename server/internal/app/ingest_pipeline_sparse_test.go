@@ -51,8 +51,9 @@ func TestIngestPipelineMetadataLocksOnlyWrittenFamilies(t *testing.T) {
 				t.Fatal(err)
 			}
 			now := time.Now()
+			retention := metadata.retention(settings.Revision)
 			state := ingestBatchState{org: f.org, device: x.device, deviceKind: metadata.Kind, cfg: settings,
-				dlpRetention: metadata.RetentionDays, v4Revision: metadata.DLPRevision, dlpPolicies: map[string]DLPPolicy{},
+				dlpRetention: metadata.RetentionDays, retention: retention, dlpPolicies: map[string]DLPPolicy{},
 				retainedAfter: now.AddDate(0, 0, -metadata.RetentionDays), identityRetainedAfter: now.AddDate(0, 0, -privacy.Config.IdentityDays)}
 			mode := "scoped_generic"
 			if variant == "reference" {

@@ -145,3 +145,77 @@ func TestReadmodelWorkerSnapshotLargeLiveBacklog(t *testing.T) {
 	// Another source family's queue must not block initial presence readiness.
 	publish(90, true)
 }
+
+func TestReadmodelWorkerSnapshotInitialQueueProbeOnly(t *testing.T) {
+	p, _, _ := newPresenceSnapshotFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tx, err := p.admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rollbackReadmodelWork(tx)
+	// A one-day policy has no closed-day history to check. Only the initial
+	// publication gate needs to read the queue on a fresh cache hit.
+	for _, q := range []string{
+		`UPDATE public.settings SET retention_days=1 WHERE organization_id=$1`,
+		`DELETE FROM public.readmodel_work WHERE organization_id=$1`,
+		`INSERT INTO public.readmodel_work(organization_id,device_id,device_scoped,family,bucket_start)
+   SELECT $1, ('db710000-0000-4000-8000-'||lpad(n::text,12,'0'))::uuid,true,'shadow',
+    date_trunc('hour',statement_timestamp(),'UTC') - interval '48 hours'
+   FROM generate_series(1,5000) input(n)`,
+	} {
+		if _, err = tx.Exec(ctx, q, p.org); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reads := func() int64 {
+		t.Helper()
+		var count int64
+		if e := tx.QueryRow(ctx, `SELECT coalesce(sum(seq_tup_read+idx_tup_fetch),0)::bigint
+   FROM pg_catalog.pg_stat_xact_user_tables WHERE schemaname='milvago_storage' AND starts_with(relname,'readmodel_work_h')`).Scan(&count); e != nil {
+			t.Fatal(e)
+		}
+		return count
+	}
+	refresh := func(want bool) {
+		t.Helper()
+		var got bool
+		if e := tx.QueryRow(ctx, `SELECT public.rebuild_presence_platform_snapshot($1,90)`, p.org).Scan(&got); e != nil || got != want {
+			t.Fatal("unexpected snapshot publication", got, want, e)
+		}
+	}
+	before := reads()
+	refresh(true)
+	first := reads()
+	if first-before < 5000 {
+		t.Fatal("missing initial queue probe", first-before)
+	}
+	refresh(false)
+	if delta := reads() - first; delta != 0 {
+		t.Fatal("fresh snapshot repeated the initial queue probe", delta)
+	}
+}
+
+func TestReadmodelWorkerSnapshotRenewalOverlap(t *testing.T) {
+	p, _, _ := newPresenceSnapshotFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	publishFixtureSnapshot(t, p)
+	// A slow publication can finish just before the old two-second
+	// midpoint. Waiting another coordinator tick can then exhaust the TTL.
+	if _, err := p.admin.Exec(ctx, `UPDATE public.readmodel_presence_snapshots
+ SET as_of=statement_timestamp()-interval '1600 milliseconds',
+ valid_until=statement_timestamp()+interval '2400 milliseconds' WHERE organization_id=$1`, p.org); err != nil {
+		t.Fatal(err)
+	}
+	var renewed bool
+	if err := p.admin.QueryRow(ctx, `SELECT public.rebuild_presence_platform_snapshot($1,90)`, p.org).Scan(&renewed); err != nil || !renewed {
+		t.Fatal("publisher skipped renewal with only 2400 milliseconds of coverage left", err)
+	}
+	var bounded bool
+	if err := p.admin.QueryRow(ctx, `SELECT valid_until>statement_timestamp() AND valid_until<=as_of+interval '4 seconds'
+  AND published_once AND source_snapshot IS NOT NULL FROM public.readmodel_presence_snapshots WHERE organization_id=$1`, p.org).Scan(&bounded); err != nil || !bounded {
+		t.Fatal("early renewal exceeded the original snapshot lifetime", err)
+	}
+}

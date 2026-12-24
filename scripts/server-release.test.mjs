@@ -25,9 +25,18 @@ test('production and development use separate packages', () => {
   assert.equal(releaseImage('main','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server:1.0.0');
   assert.equal(releaseImage('dev','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-dev:sha-'+sha);
   assert.equal(releaseBackupImage('main','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-backup:1.0.0');
-  assert.equal(releaseBackupImage('dev','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-backup-dev:sha-'+sha);
+  assert.equal(releaseBackupImage('dev','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-dev-backup:sha-'+sha);
   assert.equal(releaseIdentityImage('main','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-identity:1.0.0');
-  assert.equal(releaseIdentityImage('dev','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-identity-dev:sha-'+sha);
+  assert.equal(releaseIdentityImage('dev','1.0.0',sha),'ghcr.io/milvago-ai/milvago-server-dev-identity:sha-'+sha);
+  for (const resolve of [releaseImage, releaseBackupImage, releaseIdentityImage]) {
+    for (const revision of [sha + '\nBAD=value', [sha], 'f'.repeat(39), null]) {
+      assert.throws(() => resolve('dev', '1.0.0', revision));
+    }
+    for (const branch of ['main\n', 'dev/feature', ['dev'], 'constructor']) {
+      assert.throws(() => resolve(branch, '1.0.0', sha));
+    }
+    assert.throws(() => resolve('dev', '1.0.0\npackage=injected', sha));
+  }
   assert.throws(()=>releaseImage('feature','1.0.0',sha));
   assert.throws(()=>releaseImage('main','1.0.0','main'));
 });
@@ -164,20 +173,21 @@ globalThis.fetch = async (url, options) => {
   assert.equal(options.redirect, 'error');
   assert.ok(options.signal instanceof AbortSignal);
   assert.ok(url.startsWith('https://ghcr.io/'));
+  assert.doesNotMatch(url, /milvago-server-(?:backup|identity)-dev/);
   if (url.includes('/token?')) {
     assert.ok(options.headers.Authorization.startsWith('Basic '));
-    if (url.includes('milvago-server-backup-dev') && process.env.MODE === 'bad-token') return new Response('synthetic-registry-credential-never-echo');
-    if (url.includes('milvago-server-backup-dev') && process.env.MODE === 'huge-token') return Response.json({token:'x'.repeat(16385)});
+    if (url.includes('milvago-server-dev-backup') && process.env.MODE === 'bad-token') return new Response('synthetic-registry-credential-never-echo');
+    if (url.includes('milvago-server-dev-backup') && process.env.MODE === 'huge-token') return Response.json({token:'x'.repeat(16385)});
     return Response.json({token:'synthetic-registry-bearer-never-echo'});
   }
   assert.ok(url.includes('/manifests/sha-' + 'a'.repeat(40)));
   assert.equal(options.headers.Authorization,'Bearer synthetic-registry-bearer-never-echo');
-  if (url.includes('/milvago-server-backup-dev/')) {
+  if (url.includes('/milvago-server-dev-backup/')) {
     if (process.env.MODE === 'bad-digest') return new Response('', {status:200,headers:{'docker-content-digest':'latest'}});
     if (process.env.MODE === 'denied') return new Response('', {status:403});
     return new Response('', {status:404});
   }
-  if (url.includes('/milvago-server-identity-dev/')) {
+  if (url.includes('/milvago-server-dev-identity/')) {
     if (process.env.MODE === 'identity-denied') return new Response('', {status:403});
     return new Response('', {status:200,headers:{'docker-content-digest':'sha256:'+'e'.repeat(64)}});
   }
@@ -196,12 +206,14 @@ globalThis.fetch = async (url, options) => {
       assert.ok(!(result.stdout + result.stderr + values).includes(secret));
     }
     if (mode === 'success') {
-      assert.ok(values.includes('backup_package=milvago-server-backup-dev\n'));
+      assert.ok(values.includes('identity_package=milvago-server-dev-identity\n'));
+      assert.doesNotMatch(values, /milvago-server-(?:backup|identity)-dev/);
+      assert.ok(values.includes('backup_package=milvago-server-dev-backup\n'));
       assert.ok(values.includes('backup_existing=\n'));
-      assert.ok(values.includes('backup_image=ghcr.io/milvago-ai/milvago-server-backup-dev:sha-' + 'a'.repeat(40) + '\n'));
+      assert.ok(values.includes('backup_image=ghcr.io/milvago-ai/milvago-server-dev-backup:sha-' + 'a'.repeat(40) + '\n'));
       assert.ok(values.includes('existing=ghcr.io/milvago-ai/milvago-server-dev:sha-' + 'a'.repeat(40) + '@sha256:' + 'b'.repeat(64) + '\n'));
-      assert.ok(values.includes('identity_image=ghcr.io/milvago-ai/milvago-server-identity-dev:sha-' + 'a'.repeat(40) + '\n'));
-      assert.ok(values.includes('identity_existing=ghcr.io/milvago-ai/milvago-server-identity-dev:sha-' + 'a'.repeat(40) + '@sha256:' + 'e'.repeat(64) + '\n'));
+      assert.ok(values.includes('identity_image=ghcr.io/milvago-ai/milvago-server-dev-identity:sha-' + 'a'.repeat(40) + '\n'));
+      assert.ok(values.includes('identity_existing=ghcr.io/milvago-ai/milvago-server-dev-identity:sha-' + 'a'.repeat(40) + '@sha256:' + 'e'.repeat(64) + '\n'));
     } else assert.equal(values, '');
   }
 }));

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -487,7 +488,7 @@ func (a *App) identityKey(ctx context.Context, tx pgx.Tx, org string) ([]byte, e
 	if encoded == "" {
 		plain := []byte(randomToken())
 		var e error
-		encoded, e = a.sealShadow(org, purposeIdentityKey, plain)
+		encoded, e = a.sealTenant(ctx, tx, org, purposeIdentityKey, plain)
 		if e != nil {
 			return nil, e
 		}
@@ -850,7 +851,7 @@ func (a *App) rotateAliasKey(w http.ResponseWriter, r *http.Request, tx pgx.Tx, 
 		return e
 	}
 	plain := []byte(randomToken())
-	sealed, e := a.sealShadow(org, purposeIdentityKey, plain)
+	sealed, e := a.sealTenant(r.Context(), tx, org, purposeIdentityKey, plain)
 	if e != nil {
 		return e
 	}
@@ -942,7 +943,7 @@ func auditSubjectFilters(r *http.Request, tx pgx.Tx, view string, count int) err
 	return privacyAudit(r, tx, s, "subject.view", strings.Join(subjects, " "), map[string]any{"view": view, "rows": count, "subjects": len(subjects)})
 }
 func (a *App) storeDeviceName(ctx context.Context, tx pgx.Tx, org, id, name string) error {
-	sealed, e := a.sealIdentity(org, "device-name:"+id, name)
+	sealed, e := a.sealTenantIdentity(ctx, tx, org, "device-name:"+id, name)
 	if e != nil {
 		return e
 	}
@@ -970,15 +971,15 @@ func (a *App) associateIdentity(ctx context.Context, tx pgx.Tx, org, subject, em
 	if e != nil {
 		return "", e
 	}
-	encryptedName, e := a.sealIdentity(org, purposeIdentityNamePrefix+id, name)
+	encryptedName, e := a.sealTenantIdentity(ctx, tx, org, purposeIdentityNamePrefix+id, name)
 	if e != nil {
 		return "", e
 	}
-	encryptedEmail, e := a.sealIdentity(org, "identity-email:"+id, email)
+	encryptedEmail, e := a.sealTenantIdentity(ctx, tx, org, "identity-email:"+id, email)
 	if e != nil {
 		return "", e
 	}
-	encryptedSubject, e := a.sealIdentity(org, "identity-subject:"+id, subject)
+	encryptedSubject, e := a.sealTenantIdentity(ctx, tx, org, "identity-subject:"+id, subject)
 	if e != nil {
 		return "", e
 	}
@@ -1053,6 +1054,7 @@ func (a *App) presentPrivateDevice(r *http.Request, s *Session, row map[string]a
 	originalOSUser := row["os_user"].(string)
 	row["hostname"] = deviceAlias(id)
 	row["os_user"] = ""
+	row["os_user_hidden"] = !show
 	hostname, e := a.machineName(r, s.OrganizationID, id, row["hostname_ciphertext"].(string))
 	if e != nil {
 		return e
@@ -1208,10 +1210,45 @@ func (a *App) privateDevices(w http.ResponseWriter, r *http.Request, tx pgx.Tx, 
 	if e != nil {
 		return e
 	}
+	if deviceID != "" && len(items) == 1 && items[0]["status"] == "approved" && a.config.channel != nil && !s.pinned() && hasPermission(s.Permissions, permDevicesManage) {
+		var bound bool
+		if err := tx.QueryRow(r.Context(), "SELECT active_cert_sha384 IS NOT NULL FROM devices WHERE organization_id=$1 AND id=$2", s.OrganizationID, deviceID).Scan(&bound); err != nil {
+			return err
+		}
+		if bound {
+			items[0]["certificate_recovery"] = true
+		}
+	}
+	if deviceID != "" && len(items) == 1 && items[0]["platform"] == "macos" && requireIndividual(r) == nil {
+		versions, err := macOSBrowserVersions(r.Context(), tx, s.OrganizationID, deviceID)
+		if err != nil {
+			return err
+		}
+		items[0]["browser_versions"] = versions
+		if items[0]["status"] == "approved" {
+			_, m, offered, err := a.applicableUpdate(r, tx, s.OrganizationID, deviceID)
+			if err != nil {
+				var unavailable apiError
+				if !errors.As(err, &unavailable) || unavailable.code != "release_invalid" {
+					return err
+				}
+			}
+			if offered {
+				if err := tx.Commit(r.Context()); err != nil {
+					return err
+				}
+			}
+			if offered && a.verifyMacOSUpdate(r.Context(), m, io.Discard) == nil {
+				items[0]["offered_version"] = m.Version
+			}
+		}
+	}
 	reply(w, 200, map[string]any{"items": items, "total": total, "fleet": fleet, "pending": pending, "limit": limit, "offset": offset, "platforms": platforms})
 	return nil
 }
 func (a *App) registerPrivacyRoutes() {
+	a.sessionOnly("GET /api/privacy/vault", permSettingsManage, a.getVault)
+	a.sessionOnly("POST /api/privacy/vault/rotate", permSettingsManage, a.rotateVault)
 	a.console("GET /api/privacy", "", a.getPrivacy)
 	a.sessionOnly("PUT /api/privacy", permSettingsManage, a.putPrivacy)
 	a.sessionOnly("POST /api/subjects/{id}/reveal", permIdentityReveal, a.revealIdentity)

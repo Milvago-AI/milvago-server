@@ -261,7 +261,8 @@ func (a *App) organizationRealmRepresentation(rootRealm, exported map[string]any
 				"baseUrl": signInURL(origin, realm), "attributes": map[string]string{"pkce.code.challenge.method": "S256", "post.logout.redirect.uris": origin + "/*"},
 				"defaultClientScopes": []string{"basic", "profile", "email", "roles", "acr"}},
 			map[string]any{"clientId": a.config.AdminClientID, "enabled": true, "protocol": "openid-connect", "publicClient": false, "secret": a.config.AdminClientSecret,
-				"serviceAccountsEnabled": true, "standardFlowEnabled": false, "directAccessGrantsEnabled": false},
+				"serviceAccountsEnabled": true, "standardFlowEnabled": false, "directAccessGrantsEnabled": false,
+				"defaultClientScopes": []string{"basic", "roles", "kc-admin-api"}},
 		},
 		"users": []any{map[string]any{"username": "service-account-" + a.config.AdminClientID, "enabled": true, "serviceAccountClientId": a.config.AdminClientID, "clientRoles": realmRoles}},
 	} {

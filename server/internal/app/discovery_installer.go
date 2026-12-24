@@ -29,10 +29,19 @@ func discoveryInstallerPayload(payload string) (bool, error) {
 func discoveryRPMHook(edition string) string {
 	root := "/opt/milvago-" + edition
 	provision := root + "/provision.json"
+	state := "/var/lib/milvago-browser"
 	if edition == "commercial" {
 		provision = "/etc/milvago-commercial/provision.json"
+		state = "/var/lib/milvago-commercial"
 	}
-	return "if [ -x " + root + "/milvago-discovery-system ]; then\n python3 " + root + "/install-discovery.py " + provision + " " + edition + " || exit 1\n if [ -f /etc/milvago-discovery/installation.json ]; then export MILVAGO_DISCOVERY_MANAGED=1; fi\nfi\n"
+	// install-discovery starts enrollment asynchronously. The importer runs
+	// as milvago-agent and cannot create its state directory under /var/lib.
+	// Apply only the bridge rule before starting it. The regular post-install
+	// step still prepares the remaining service and browser directories.
+	return "if [ -x " + root + "/milvago-discovery-system ]; then\n" +
+		" systemd-tmpfiles --create --prefix=" + state + " /usr/lib/tmpfiles.d/milvago-" + edition + ".conf || exit 1\n" +
+		" python3 " + root + "/install-discovery.py " + provision + " " + edition + " || exit 1\n" +
+		" if [ -f /etc/milvago-discovery/installation.json ]; then export MILVAGO_DISCOVERY_MANAGED=1; fi\nfi\n"
 }
 
 func discoveryRPMFinalize(p installerRPMPlan, edition string) installerRPMPlan {

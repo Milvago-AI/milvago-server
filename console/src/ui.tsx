@@ -215,6 +215,8 @@ function errorTitle(error: unknown, t: Translate) {
 // device enrollment, the licence forms themselves), always through this one
 // component, so extending this map is enough to translate all of them at once.
 const knownErrorMessages: Partial<Record<string, TranslationKey>> = {
+  download_failed: "downloadUnavailable",
+  installer_unavailable: "verifiedReleaseUnavailable",
   invalid_search_regex: "eventQueryRegex",
   read_timeout: "dataReadTimeout",
   response_too_large: "dataResponseTooLarge",

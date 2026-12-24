@@ -827,7 +827,10 @@ func testAPIKeyHumanGrantCeiling(t *testing.T, s *apiKeyTestState) {
 	want(t, owner("POST", "/api/roles", map[string]any{"name": "high authority", "permissions": []string{"organizations.manage"}}), 201)
 	// Managing roles stays with the built-in owner role: a custom role cannot carry it.
 	want(t, owner("POST", "/api/roles", map[string]any{"name": "role manager", "permissions": []string{"roles.manage"}}), 400)
-	want(t, owner("POST", "/api/roles", map[string]any{"name": "role operator", "permissions": []string{"members.manage", "overview.read", "events.read", "devices.read", "reports.aggregate", "discovery.read"}}), 201)
+	// The two operators differ by precisely the permission carried by viewer.
+	limited := []string{"members.manage", "overview.read", "events.read", "devices.read", "reports.aggregate"}
+	want(t, owner("POST", "/api/roles", map[string]any{"name": "role operator", "permissions": limited}), 201)
+	want(t, owner("POST", "/api/roles", map[string]any{"name": "discovery operator", "permissions": append(limited, "discovery.read")}), 201)
 	var second string
 	if e := admin.QueryRow(ctx, "INSERT INTO users(subject,email,display_name) VALUES($1,$2,$3) RETURNING id", "synthetic-rbac", "synthetic-rbac@example.test", "Synthetic RBAC member").Scan(&second); e != nil {
 		t.Fatal(e)
@@ -835,21 +838,43 @@ func testAPIKeyHumanGrantCeiling(t *testing.T, s *apiKeyTestState) {
 	if tag, e := admin.Exec(ctx, "INSERT INTO memberships(organization_id,user_id,role) VALUES($1,$2,'viewer')", org, second); e != nil || tag.RowsAffected() != 1 {
 		t.Fatal(e)
 	}
-	if tag, e := admin.Exec(ctx, "UPDATE memberships SET role='role operator' WHERE organization_id=$1 AND user_id=$2", org, user); e != nil || tag.RowsAffected() != 1 {
-		t.Fatal(e)
+	setOperator := func(role string) {
+		t.Helper()
+		if tag, e := admin.Exec(ctx, "UPDATE memberships SET role=$3 WHERE organization_id=$1 AND user_id=$2", org, user, role); e != nil || tag.RowsAffected() != 1 {
+			t.Fatal("operator fixture did not change role", e)
+		}
 	}
-	want(t, owner("PUT", "/api/members/"+second+"/role", map[string]string{"role": "high authority"}), 403)
-	want(t, owner("POST", "/api/members/invitations", map[string]string{"email": "blocked-before-identity@example.test", "role": "high authority"}), 403)
-	want(t, owner("PUT", "/api/members/"+second+"/role", map[string]string{"role": "viewer"}), 200)
+	change := func(next string, status int, expected string) {
+		t.Helper()
+		want(t, owner("PUT", "/api/members/"+second+"/role", map[string]string{"role": next}), status)
+		var actual string
+		if err := admin.QueryRow(ctx, "SELECT role FROM memberships WHERE organization_id=$1 AND user_id=$2", org, second).Scan(&actual); err != nil || actual != expected {
+			t.Fatalf("member role after %s: got %q, want %q (%v)", next, actual, expected, err)
+		}
+	}
+	setOperator("role operator")
+	change("high authority", 403, "viewer")
+	want(t, owner("POST", "/api/members/invitations", map[string]any{"email": "blocked-before-identity@example.test", "role": "high authority"}), 403)
+	// Reject both revocation and delegation without discovery.read. Reuse
+	// the same session to exercise live authorization after each change.
+	change("reporter", 403, "viewer")
+	setOperator("discovery operator")
+	change("high authority", 403, "viewer")
+	change("reporter", 200, "reporter")
+	setOperator("role operator")
+	change("viewer", 403, "reporter")
+	change("role operator", 200, "role operator")
+	setOperator("discovery operator")
+	change("viewer", 200, "viewer")
+	setOperator("role operator")
 	for _, r := range []struct {
 		method, path string
 		body         any
 	}{{"POST", "/api/roles", map[string]any{"name": "blocked role", "permissions": []string{"events.read"}}}, {"PUT", "/api/roles/high%20authority", map[string]any{"permissions": []string{"events.read"}}}, {"DELETE", "/api/roles/high%20authority", nil}} {
 		want(t, owner(r.method, r.path, r.body), 403)
 	}
-	if tag, e := admin.Exec(ctx, "UPDATE memberships SET role='owner' WHERE organization_id=$1 AND user_id=$2", org, user); e != nil || tag.RowsAffected() != 1 {
-		t.Fatal(e)
-	}
+	setOperator("owner")
+	want(t, owner("DELETE", "/api/roles/discovery%20operator", nil), 200)
 	want(t, owner("DELETE", "/api/roles/role%20operator", nil), 200)
 	want(t, owner("DELETE", "/api/roles/high%20authority", nil), 200)
 }

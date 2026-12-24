@@ -18,7 +18,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '26.13.0'
+          node-version: '26.15.0'
       - name: Check release policy
         env:
           GH_TOKEN: ${{ github.token }}
@@ -125,6 +125,31 @@ jobs:
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.3
+      - name: Recheck private development destinations immediately before signing
+        if: github.ref_name == 'dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.release.outputs.image }}
+          BACKUP_IMAGE: ${{ steps.release.outputs.backup_image }}
+          IDENTITY_IMAGE: ${{ steps.release.outputs.identity_image }}
+        run: |
+          # Builds and scans may take minutes. Verify the actual destinations
+          # again before the first write, including signatures of reused images.
+          require_private_destination() {
+            local image="$1" package="$2" visibility
+            if [[ "$image" != "ghcr.io/milvago-ai/$package:sha-$GITHUB_SHA" ]]; then
+              echo "::error::Unexpected development image destination."
+              exit 1
+            fi
+            visibility=$(gh api "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$package" --jq .visibility) || exit 1
+            if [[ "$visibility" != private ]]; then
+              echo "::error::Development package $package must still be private before signing."
+              exit 1
+            fi
+          }
+          require_private_destination "$IMAGE" milvago-server-dev
+          require_private_destination "$BACKUP_IMAGE" milvago-server-dev-backup
+          require_private_destination "$IDENTITY_IMAGE" milvago-server-dev-identity
       - name: Publish and sign image
         id: signed
         env:

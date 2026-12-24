@@ -1,3 +1,4 @@
+import { CertificateRecovery } from './CertificateRecovery';
 import { UsageOverview } from './UsageOverview';
 import { useTheme } from './useTheme';
 import { DlpPage } from "./dlp/DlpPage";
@@ -21,7 +22,8 @@ import { DirectoryCard } from "./DirectoryCard";
 import { SsoCard } from "./SsoCard";
 import { DirectoryImportDialog } from "./DirectoryImportDialog";
 import "./shadow/shadow.css";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { guardTabReturn, listenForLogout, notifyLogout } from "./sessionLogout";
 import type { SubmitEvent, ReactNode } from "react";
 import { ApiError, request } from "./api";
 import { navigate } from "./navigation";
@@ -300,10 +302,19 @@ export function App() {
   const [switching, setSwitching] = useState(false);
   const [actionError, setActionError] = useState<unknown>();
   const t: Translate = (key, params) => translate(language, key, params);
+  // A response started before logout must not bring the previous identity back.
+  const sessionVersion = useRef(0);
+  const clearSession = useCallback(() => {
+    sessionVersion.current++;
+    setSession(undefined);
+    setLoading(false);
+  }, []);
   const refreshSession = useCallback(async () => {
+    const version = ++sessionVersion.current;
     setSessionError(undefined);
     try {
       const updated = await request<Session>("/api/session");
+      if (version !== sessionVersion.current) return;
       // The language stored on the account wins; without one, this browser's
       // explicit choice on the signed-out page; without that, the language the
       // browser itself asks for, and English when it asks for none we serve
@@ -327,10 +338,11 @@ export function App() {
         setLanguage(browserLanguage());
       setSession(updated);
     } catch (e) {
+      if (version !== sessionVersion.current) return;
       if (!(e instanceof ApiError && e.status === 401)) setSessionError(e);
       setSession(undefined);
     } finally {
-      setLoading(false);
+      if (version === sessionVersion.current) setLoading(false);
     }
   }, []);
   useEffect(() => {
@@ -349,13 +361,30 @@ export function App() {
       .catch(() => { /* Without an answer, the entry page stands. */ });
     return () => controller.abort();
   }, []);
+  const broadcast = useRef(false);
+  useLayoutEffect(() => {
+    const { connected, detach } = listenForLogout(clearSession);
+    broadcast.current = connected;
+    return detach;
+  }, [clearSession]);
+  useLayoutEffect(() => {
+    if (session && !broadcast.current) return guardTabReturn(session, clearSession);
+  }, [session, clearSession]);
   useEffect(() => {
     void refreshSession();
-    const unauthorized = () => setSession(undefined);
-    window.addEventListener("milvago:unauthorized", unauthorized);
-    return () =>
-      window.removeEventListener("milvago:unauthorized", unauthorized);
-  }, [refreshSession]);
+    const restored = (event: PageTransitionEvent) => {
+      // A frozen page may have missed the logout notification.
+      if (!event.persisted) return;
+      clearSession();
+      void refreshSession();
+    };
+    window.addEventListener("milvago:unauthorized", clearSession);
+    window.addEventListener("pageshow", restored);
+    return () => {
+      window.removeEventListener("milvago:unauthorized", clearSession);
+      window.removeEventListener("pageshow", restored);
+    };
+  }, [clearSession, refreshSession]);
   useEffect(() => {
     const changed = () => setPage(pageFromHash());
     window.addEventListener("hashchange", changed);
@@ -371,7 +400,7 @@ export function App() {
   useEffect(() => {
     if (resumed.current || !session?.csrf_token) return;
     resumed.current = true;
-    void resumeSecondFactor(session.csrf_token, { org: session.organization.id, user: session.user.id }).then(outcome => {
+    void resumeSecondFactor(session.csrf_token, { org: session.organization.id, user: session.user.id }, setActionError).then(outcome => {
       if (outcome === 'resumed') window.location.reload();
     });
   }, [session]);
@@ -638,8 +667,9 @@ export function App() {
         "/auth/logout",
         { method: "POST", csrf: session.csrf_token },
       );
+      clearSession();
+      notifyLogout();
       navigate(result.logout_url);
-      setSession(undefined);
     } catch (e) {
       setActionError(e);
     } finally {
@@ -865,21 +895,28 @@ function DeviceGroupField({ device, changed }: Readonly<{ device: Device; change
 // who disables the extension is indistinguishable from a user who simply never
 // uses AI. A browser is called active only if its extension talked to the agent
 // recently; anything older is dated rather than presented as present.
-const BROWSER_NAMES: Record<string, string> = { chrome: "Chrome", edge: "Edge", firefox: "Firefox", chromium: "Chromium", brave: "Brave" };
-function BrowserPresence({ browsers }: Readonly<{ browsers?: Record<string, string> }>) {
+const BROWSER_NAMES: Record<string, string> = { chrome: "Chrome", edge: "Edge", firefox: "Firefox", chromium: "Chromium", brave: "Brave", safari: "Safari", vivaldi: "Vivaldi", arc: "Arc" };
+function BrowserPresence({ browsers, versions }: Readonly<{ browsers?: Device["browsers"]; versions?: Device["browser_versions"] }>) {
   const t = useText();
-  const entries = Object.entries(browsers ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const tools = new Set(Object.keys(browsers ?? {}));
+  if (versions) {
+    for (const tool of ["safari", "chrome", "edge", "brave", "vivaldi", "arc", "firefox", ...Object.keys(versions)]) tools.add(tool);
+  }
+  const entries = [...tools].sort();
   if (entries.length === 0) {
     return <span className="muted">{t("noExtensionReported")}</span>;
   }
   const fresh = Date.now() - 15 * 60 * 1000;
-  return <>{entries.map(([tool, seen]) => {
-    const active = Date.parse(seen) >= fresh;
+  return <>{entries.map(tool => {
+    const report = versions?.[tool];
+    const seen = browsers?.[tool];
+    const active = seen && Date.parse(seen) >= fresh;
     return <span key={tool} className="cell-detail">
       {BROWSER_NAMES[tool] ?? tool}{" "}
-      {active
-        ? <Badge tone="success">{t("active")}</Badge>
-        : <Badge tone="warning">{t("silentSince")} <DateValue value={seen} /></Badge>}
+      {report && <span>{t("extensionVersionObserved")} {report.version} · <DateValue value={report.observed_at} /> </span>}
+      {active ? <Badge tone="success">{t("active")}</Badge>
+        : seen ? <Badge tone="warning">{t("silentSince")} <DateValue value={seen} /></Badge>
+        : <span className="muted">{t("notReported")}</span>}
     </span>;
   })}</>;
 }
@@ -1131,6 +1168,8 @@ function DevicesPage() {
                     }))}
                   />
                 )}
+                {current === "details" && device.certificate_recovery && canManageDevices(session) &&
+                  <CertificateRecovery key={device.id} org={session.organization.id} device={device.id} />}
                 {current === "details" && (
                 <Card title={areaNames.details}>
                   <dl className="dl">
@@ -1145,6 +1184,7 @@ function DevicesPage() {
                     <dt>{t("update")}</dt>
                     <dd>
                       <DeviceUpdateStatus status={device.update_status} />
+                      {device.offered_version && <span className="cell-detail">{t("offeredAgentVersion")} {device.offered_version}</span>}
                       {device.update_reported_at && (
                         <span className="cell-detail">
                           <DateValue value={device.update_reported_at} />
@@ -1155,7 +1195,7 @@ function DevicesPage() {
                     <dd>
                       {device.os_user || (
                         <span className="muted">
-                          {t("notReported")}
+                          {t(device.os_user_hidden ? "hiddenByPrivacyPolicy" : "notReported")}
                         </span>
                       )}
                     </dd>
@@ -1187,7 +1227,7 @@ function DevicesPage() {
                     {session.edition === "commercial" && <><dt>{t("nativeCollectors")}</dt><dd>{device.collector_health?.length ? device.collector_health.map(item=><section key={item.tool}><strong>{item.tool}</strong> / {item.state}<span className="cell-detail">{item.version || t("unknown")} / <DateValue value={item.last_ok_at || null}/></span><span className="cell-detail">{t("collectorSkipped")}: {item.skipped_trees} / {t("collectorTampered")}: {item.managed_config_tampered}</span></section>) : t("notReported")}</dd></>}
                     <dt>{t("browserExtensions")}</dt>
                     <dd>
-                      <BrowserPresence browsers={device.browsers} />
+                      <BrowserPresence browsers={device.browsers} versions={device.browser_versions} />
                     </dd>
                     <dt>{t("status")}</dt>
                     <dd>
@@ -1359,7 +1399,7 @@ function DevicesPage() {
                             </td>
                             <td>
                               {device.os_user || (
-                                <span className="muted">—</span>
+                                <span className="muted">{device.os_user_hidden ? t("hiddenByPrivacyPolicy") : "—"}</span>
                               )}
                             </td>
                             <td>

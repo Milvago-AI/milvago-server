@@ -13,20 +13,27 @@ export function releaseVersion(value) {
   return version;
 }
 
+// Keep the checked package and the registry destination together. The former
+// backup-dev and identity-dev packages are public and cannot receive dev builds.
+function releaseTarget(branch, version, revision, suffix = '') {
+  const validated = releaseVersion(version);
+  if (typeof revision !== 'string' || !/^[a-f0-9]{40}$/.test(revision)) throw new Error('Expected a full source commit.');
+  if (branch !== 'main' && branch !== 'dev') throw new Error('Images can only be published from dev or main.');
+  const name = (branch === 'main' ? 'milvago-server' : 'milvago-server-dev') + suffix;
+  const tag = branch === 'main' ? validated : 'sha-' + revision;
+  return { name, image: `ghcr.io/milvago-ai/${name}:${tag}` };
+}
+
 export function releaseImage(branch, version, revision) {
-  releaseVersion(version);
-  if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error('Expected a full source commit.');
-  if (branch === 'main') return `ghcr.io/milvago-ai/milvago-server:${version}`;
-  if (branch === 'dev') return `ghcr.io/milvago-ai/milvago-server-dev:sha-${revision}`;
-  throw new Error('Images can only be published from dev or main.');
+  return releaseTarget(branch, version, revision).image;
 }
 
 export function releaseBackupImage(branch, version, revision) {
-  return releaseImage(branch, version, revision).replace('/milvago-server', '/milvago-server-backup');
+  return releaseTarget(branch, version, revision, '-backup').image;
 }
 
 export function releaseIdentityImage(branch, version, revision) {
-  return releaseImage(branch, version, revision).replace('/milvago-server', '/milvago-server-identity');
+  return releaseTarget(branch, version, revision, '-identity').image;
 }
 
 export function identityReleaseMetadata(version, revision, imageDigest) {
@@ -150,12 +157,9 @@ async function registryToken(response) {
 async function metadata() {
   const version = releaseVersion(readFileSync('VERSION','utf8'));
   const branch = process.env.GITHUB_REF_NAME;
-  const image = releaseImage(branch,version,process.env.GITHUB_SHA);
-  const pkg = branch === 'main' ? 'milvago-server' : 'milvago-server-dev';
-  const backupImage = releaseBackupImage(branch,version,process.env.GITHUB_SHA);
-  const backupPackage = branch === 'main' ? 'milvago-server-backup' : 'milvago-server-backup-dev';
-  const identityImage = releaseIdentityImage(branch,version,process.env.GITHUB_SHA);
-  const identityPackage = branch === 'main' ? 'milvago-server-identity' : 'milvago-server-identity-dev';
+  const { image, name: pkg } = releaseTarget(branch, version, process.env.GITHUB_SHA);
+  const { image: backupImage, name: backupPackage } = releaseTarget(branch, version, process.env.GITHUB_SHA, '-backup');
+  const { image: identityImage, name: identityPackage } = releaseTarget(branch, version, process.env.GITHUB_SHA, '-identity');
   const values = {version,image,package:pkg,production:String(branch==='main'),backup_image:backupImage,backup_package:backupPackage,
     identity_image:identityImage,identity_package:identityPackage};
   for (const item of [{image,package:pkg,key:'existing'},{image:backupImage,package:backupPackage,key:'backup_existing'},

@@ -9,34 +9,47 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// This changes only a diagnostic transaction's final INSERT plan setting.
-// The delivered writeIngestBatch and its temporal read protections are intact.
+// The shipped path packs the queued facts into a single JSON batch.
+// Compare it with the original individual statements only in this fixture.
+// Keep the real transaction, delivery context and final presence update.
 type productionPipelinePlanTx struct {
 	pgx.Tx
-	mode string
+	mode  string
+	t     *testing.T
+	facts *pgx.Batch
 }
 
 func (t *productionPipelinePlanTx) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
-	var rewritten pgx.Batch
-	for _, query := range batch.QueuedQueries {
-		sql := query.SQL
-		if sql == ingestPipelineCallSQL && t.mode != "scoped_generic" {
-			sql = productionPipelineReferenceSQL
+	if t.facts == nil {
+		// Forward policy and identity reads unchanged before the write phase.
+		return t.Tx.SendBatch(ctx, batch)
+	}
+	if t.facts.Len() != 100 || batch.Len() != 2 ||
+		batch.QueuedQueries[0].SQL != ingestBatchWriterCallSQL ||
+		batch.QueuedQueries[1].SQL != ingestPipelinePresenceCallSQL {
+		t.t.Fatal("unexpected production ingestion batch")
+	}
+	if t.mode == "scoped_generic" {
+		return t.Tx.SendBatch(ctx, batch)
+	}
+	if t.mode == "force_generic_plan" {
+		if _, err := t.Tx.Exec(ctx, `SET LOCAL plan_cache_mode=force_generic_plan`); err != nil {
+			t.t.Fatal(err)
 		}
-		rewritten.Queue(sql, query.Arguments...)
 	}
-	return t.Tx.SendBatch(ctx, &rewritten)
-}
-
-func (t *productionPipelinePlanTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	if sql == `SET LOCAL plan_cache_mode=force_custom_plan` && t.mode == "force_generic_plan" {
-		sql = `SET LOCAL plan_cache_mode=force_generic_plan`
+	var reference pgx.Batch
+	for _, query := range t.facts.QueuedQueries {
+		if query.SQL != ingestPipelineCallSQL || len(query.Arguments) != len(ingestBatchFields)+2 {
+			t.t.Fatal("unexpected individual ingestion fact")
+		}
+		reference.Queue(productionPipelineReferenceSQL, query.Arguments...)
 	}
-	return t.Tx.Exec(ctx, sql, args...)
+	presence := batch.QueuedQueries[1]
+	reference.Queue(presence.SQL, presence.Arguments...)
+	return t.Tx.SendBatch(ctx, &reference)
 }
 
 func TestProductionPipelinePlanModes(t *testing.T) {
@@ -67,13 +80,7 @@ func TestProductionPipelinePlanModes(t *testing.T) {
 	if err = initializeRuntimeReadmodels(ctx, f.admin, f.a.config.RuntimeRole, "milvago_projector"); err != nil {
 		t.Fatal(err)
 	}
-	var partitions int
-	if err = f.admin.QueryRow(ctx, `SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid
- WHERE i.inhparent IN ('public.discovery_events'::regclass,'public.shadow_events'::regclass,'public.shadow_content'::regclass,
- 'public.detector_health'::regclass,'public.detector_candidate_observations'::regclass,'public.events'::regclass,'public.dlp_decisions'::regclass)
- AND c.relname LIKE '%_d%'`).Scan(&partitions); err != nil || partitions < 7700 {
-		t.Fatal("pipeline comparison lacks its production metadata horizon", partitions, err)
-	}
+	partitions := assertProductionDailyHorizon(t, ctx, f.admin)
 	t.Logf("pipeline_plan_comparison daily_partitions=%d setup=%s; isolated component diagnostic, not fleet capacity evidence", partitions, time.Since(started))
 	cfg := f.a.db.Config().Copy()
 	cfg.MaxConns, cfg.MinConns = 1, 0
@@ -114,7 +121,7 @@ func TestProductionPipelinePlanModes(t *testing.T) {
 			if status, err := lockDeviceCredential(work, native, x.device, hash(x.credential)); err != nil || status != "approved" {
 				t.Fatal("diagnostic lost the live credential lock", status, err)
 			}
-			tx := &productionPipelinePlanTx{Tx: native, mode: mode}
+			tx := &productionPipelinePlanTx{Tx: native, mode: mode, t: t}
 			work = withIngestCatalogSnapshot(work, tx)
 			r := httptest.NewRequest("POST", "/v2/events", nil).WithContext(work)
 			settings, err := f.a.effectiveShadow(work, tx, f.org, x.device)
@@ -130,8 +137,9 @@ func TestProductionPipelinePlanModes(t *testing.T) {
 				t.Fatal(err)
 			}
 			now := time.Now()
+			retention := metadata.retention(settings.Revision)
 			state := ingestBatchState{org: f.org, device: x.device, deviceKind: metadata.Kind, cfg: settings,
-				dlpRetention: metadata.RetentionDays, v4Revision: metadata.DLPRevision, dlpPolicies: map[string]DLPPolicy{},
+				dlpRetention: metadata.RetentionDays, retention: retention, dlpPolicies: map[string]DLPPolicy{},
 				retainedAfter: now.AddDate(0, 0, -metadata.RetentionDays), identityRetainedAfter: now.AddDate(0, 0, -privacy.Config.IdentityDays)}
 			events := append([]V2Event(nil), x.events...)
 			ids := make([]string, len(events))
@@ -147,6 +155,7 @@ func TestProductionPipelinePlanModes(t *testing.T) {
 					events[n].Provider, events[n].Kind, events[n].Detector = host, "navigation", "presence"
 				}
 			}
+			tx.facts = &state.writes
 			began := time.Now()
 			if err = f.a.writeIngestBatch(r, tx, &state, events); err != nil {
 				t.Fatal("diagnostic pipeline failed", mode, err)
@@ -160,6 +169,12 @@ func TestProductionPipelinePlanModes(t *testing.T) {
 			if err = tx.QueryRow(work, `SHOW plan_cache_mode`).Scan(&actualMode); err != nil || actualMode != expectedMode {
 				t.Fatal("diagnostic failed to select its real plan mode", actualMode, mode, err)
 			}
+			statement := productionPipelineReferenceSQL
+			minimumCustom := 100
+			if mode == "scoped_generic" {
+				statement = ingestBatchWriterCallSQL
+				minimumCustom = 1
+			}
 			var relations, generic, custom int
 			if err = tx.QueryRow(work, `SELECT count(DISTINCT l.relation)::integer FROM pg_locks l
  JOIN pg_class c ON c.oid=l.relation JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -168,7 +183,7 @@ func TestProductionPipelinePlanModes(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err = tx.QueryRow(work, `SELECT coalesce(sum(generic_plans),0)::integer,coalesce(sum(custom_plans),0)::integer
- FROM pg_prepared_statements WHERE statement LIKE 'WITH inserted AS (%'`).Scan(&generic, &custom); err != nil {
+ FROM pg_prepared_statements WHERE statement=$1`, statement).Scan(&generic, &custom); err != nil {
 				t.Fatal(err)
 			}
 			t.Logf("pipeline_plan pass=%d mode=%s facts=100 elapsed=%s source_relations_locked=%d prepared_generic=%d prepared_custom=%d", pass, mode, elapsed, relations, generic, custom)
@@ -187,7 +202,7 @@ func TestProductionPipelinePlanModes(t *testing.T) {
 				}
 				return // The deliberately unsafe control is rolled back, never committed.
 			}
-			if relations > 32 || (mode == "force_custom_plan" && custom < 100) {
+			if relations > 32 || custom < minimumCustom {
 				t.Fatal("pipeline opened historical relations or did not use its selected plans", mode, relations, generic, custom)
 			}
 			if len(state.accepted) != 100 {
@@ -195,7 +210,7 @@ func TestProductionPipelinePlanModes(t *testing.T) {
 			}
 			var parameterTypes []string
 			if pass == 0 {
-				if err = tx.QueryRow(work, `SELECT parameter_types::text[] FROM pg_prepared_statements WHERE statement LIKE 'WITH inserted AS (%'`).Scan(&parameterTypes); err != nil || len(parameterTypes) != len(state.writes.QueuedQueries[0].Arguments) {
+				if err = tx.QueryRow(work, `SELECT parameter_types::text[] FROM pg_prepared_statements WHERE statement=$1`, statement).Scan(&parameterTypes); err != nil || len(parameterTypes) != len(state.writes.QueuedQueries[0].Arguments) {
 					t.Fatal("could not inspect exact diagnostic parameter types", err)
 				}
 				t.Logf("pipeline_parameter_types=%q", parameterTypes)

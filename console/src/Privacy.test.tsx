@@ -382,3 +382,17 @@ it('exports the displayed cells as a spreadsheet-safe CSV',async()=>{
  // The group name opens on "=", so the spreadsheet must read it as text, not a formula.
  expect(text).toContain("2026-09-07;'=Sales;chrome;chatgpt.com;Unknown;12;11;6");
 });
+
+import { VaultPanel } from './VaultPanel';
+it('binds a content rotation to the displayed organization and version', async () => {
+ const data={enabled:true,version:4,organization_id:session.organization.id,migrated:10,complete:true};
+ const fetcher=vi.spyOn(globalThis,'fetch').mockResolvedValueOnce(response(data)).mockResolvedValueOnce(response({version:5})).mockResolvedValueOnce(response({...data,version:5,complete:false,stalled:true}));
+ render(wrap(<VaultPanel organization={session.organization.id}/>));
+ const button=await screen.findByRole('button',{name:'Rotate content key'});
+ expect(button).toBeDisabled();
+ fireEvent.change(screen.getByRole('textbox'),{target:{value:'Routine rotation'}});
+ fireEvent.click(button);
+ await screen.findByText(/No progress for ten minutes/);
+ expect(screen.queryByRole('textbox')).toBeNull();
+ expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body))).toEqual({organization_id:session.organization.id,version:4,reason:'Routine rotation'});
+});

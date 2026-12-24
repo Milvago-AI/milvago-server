@@ -23,7 +23,7 @@ if [[ -n "${MILVAGO_VERSION:-}" && "$MILVAGO_VERSION" != "$MILVAGO_RELEASE_VERSI
 fi
 COSIGN_IMAGE='ghcr.io/sigstore/cosign/cosign:v3.1.3@sha256:9e5c2f2edc34351160407ca3416c61855bdf9403c3c5936e0f0be7fc261611b8'
 CADDY_IMAGE='caddy:2.11.4-alpine@sha256:6aeddd44c3078b0f9a35206472a11420648a79c184603ef95957d0a20044cb2b'
-NODE_IMAGE='node:26.13.0-trixie-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39'
+NODE_IMAGE='node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818'
 APT_KEY_SHA256='1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570'
 RPM_KEY_SHA256='e6c650e0700b1bf4868b693b30761b926844befc8a0acb7ac0dd9b1faf1b7423'
 
@@ -1276,6 +1276,8 @@ run_docker run --rm --network "container:$identity_id" --user "$(id -u):$(id -g)
   const password = line?.slice("IDENTITY_ADMIN_PASSWORD=".length);
   if (!password) throw new Error("IDENTITY_ADMIN_PASSWORD is missing from .env");
   const base = "http://127.0.0.1:8080";
+  // Keep the bootstrap form, bearer token and realm updates on the local endpoint.
+  const identityRequest = (url, options) => fetch(url, { ...options, redirect: "error" });
   const form = new URLSearchParams({
     grant_type: "password",
     client_id: "admin-cli",
@@ -1286,7 +1288,7 @@ run_docker run --rm --network "container:$identity_id" --user "$(id -u):$(id -g)
   let lastStatus = "unreachable";
   for (let attempt = 0; attempt < 60; attempt++) {
     try {
-      tokenResponse = await fetch(base + "/realms/master/protocol/openid-connect/token", {
+      tokenResponse = await identityRequest(base + "/realms/master/protocol/openid-connect/token", {
         method: "POST",
         body: form,
       });
@@ -1306,7 +1308,7 @@ run_docker run --rm --network "container:$identity_id" --user "$(id -u):$(id -g)
     "). Check the identity container logs.");
   const accessToken = (await tokenResponse.json()).access_token;
   const headers = { Authorization: "Bearer " + accessToken, Accept: "application/json" };
-  const clientsResponse = await fetch(base + "/admin/realms/milvago/clients?clientId=milvago-console", { headers });
+  const clientsResponse = await identityRequest(base + "/admin/realms/milvago/clients?clientId=milvago-console", { headers });
   if (!clientsResponse.ok) throw new Error("Keycloak client lookup returned HTTP " + clientsResponse.status);
   const clients = await clientsResponse.json();
   const client = clients.find((entry) => entry.clientId === "milvago-console");
@@ -1317,14 +1319,14 @@ run_docker run --rm --network "container:$identity_id" --user "$(id -u):$(id -g)
   // Keycloak links its own pages here: once an invited account is ready, sign in.
   client.baseUrl = appURL + "/auth/login";
   client.attributes = { ...client.attributes, "post.logout.redirect.uris": appURL + "/*" };
-  const update = await fetch(base + "/admin/realms/milvago/clients/" + encodeURIComponent(client.id), {
+  const update = await identityRequest(base + "/admin/realms/milvago/clients/" + encodeURIComponent(client.id), {
     method: "PUT",
     headers: { ...headers, "Content-Type": "application/json" },
     body: JSON.stringify(client),
   });
   if (!update.ok) throw new Error("Keycloak client update returned HTTP " + update.status);
   const call = async (path, method = "GET", body) => {
-    const response = await fetch(base + "/admin/realms/milvago" + path, {
+    const response = await identityRequest(base + "/admin/realms/milvago" + path, {
       method, headers: { ...headers, "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -1336,10 +1338,34 @@ run_docker run --rm --network "container:$identity_id" --user "$(id -u):$(id -g)
   if (!basic) throw new Error("The Keycloak basic client scope is missing");
   await call("/clients/" + encodeURIComponent(client.id) + "/default-client-scopes/" + encodeURIComponent(basic.id), "PUT");
   // Setup updates client redirects; SSO settings also need identity-provider access.
-  const [management] = await call("/clients?clientId=milvago-management");
+  const [management, duplicate] = await call("/clients?clientId=milvago-management");
   const [realmManagement] = await call("/clients?clientId=realm-management");
-  if (!management?.id || !realmManagement?.id) throw new Error("Keycloak management clients are missing");
-  const serviceAccount = await call("/clients/" + encodeURIComponent(management.id) + "/service-account-user");
+  const validID = (id) => typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+  if (duplicate || !validID(management?.id) || !validID(realmManagement?.id) ||
+      management.clientId !== "milvago-management" || realmManagement.clientId !== "realm-management" ||
+      management.id === client.id || management.id === realmManagement.id ||
+      management.protocol !== "openid-connect" || management.publicClient !== false ||
+      management.serviceAccountsEnabled !== true || management.standardFlowEnabled !== false ||
+      management.directAccessGrantsEnabled !== false || management.implicitFlowEnabled !== false) {
+    throw new Error("Keycloak management clients are missing or unsafe");
+  }
+  const serviceAccount = await call("/clients/" + management.id + "/service-account-user");
+  if (!validID(serviceAccount?.id) || serviceAccount.username !== "service-account-milvago-management" ||
+      (serviceAccount.serviceAccountClientId !== undefined && serviceAccount.serviceAccountClientId !== management.clientId)) {
+    throw new Error("Keycloak management service account mismatch");
+  }
+  // Existing realms are preserved by Keycloak import. Repair only the
+  // binding of the management service to the built-in Admin REST scope.
+  const scopes = (await call("/client-scopes")).filter((scope) => scope.name === "kc-admin-api");
+  if (scopes.length !== 1 || !validID(scopes[0].id) || scopes[0].protocol !== "openid-connect") {
+    throw new Error("The Keycloak Admin REST scope is missing or ambiguous");
+  }
+  const defaultsPath = "/clients/" + management.id + "/default-client-scopes";
+  const bound = (items) => items.some((entry) => entry.id === scopes[0].id && entry.name === "kc-admin-api");
+  if (!bound(await call(defaultsPath))) {
+    await call(defaultsPath + "/" + scopes[0].id, "PUT");
+    if (!bound(await call(defaultsPath))) throw new Error("Keycloak management scope was not applied");
+  }
   const requiredRoles = ["manage-clients", "view-clients", "manage-identity-providers", "view-identity-providers"];
   const managementRoles = (await call("/clients/" + encodeURIComponent(realmManagement.id) + "/roles"))
     .filter((role) => requiredRoles.includes(role.name));
@@ -1347,7 +1373,7 @@ run_docker run --rm --network "container:$identity_id" --user "$(id -u):$(id -g)
     throw new Error("Keycloak management roles are missing");
   }
   await call("/users/" + encodeURIComponent(serviceAccount.id) + "/role-mappings/clients/" + encodeURIComponent(realmManagement.id), "POST", managementRoles);
-  const realmResponse = await fetch(base + "/admin/realms/milvago", { headers });
+  const realmResponse = await identityRequest(base + "/admin/realms/milvago", { headers });
   if (!realmResponse.ok) throw new Error("Keycloak realm lookup returned HTTP " + realmResponse.status);
   const realm = await realmResponse.json();
   // Remove only the factory mail catcher; preserve operator-configured SMTP.
@@ -1360,7 +1386,7 @@ run_docker run --rm --network "container:$identity_id" --user "$(id -u):$(id -g)
   realm.attributes = { ...realm.attributes, frontendUrl: appURL };
   // The invitation e-mail is worded by the Milvago e-mail theme.
   realm.emailTheme = "milvago";
-  const realmUpdate = await fetch(base + "/admin/realms/milvago", {
+  const realmUpdate = await identityRequest(base + "/admin/realms/milvago", {
     method: "PUT",
     headers: { ...headers, "Content-Type": "application/json" },
     body: JSON.stringify(realm),
@@ -1376,14 +1402,14 @@ run_docker run --rm --network "container:$identity_id" --user "$(id -u):$(id -g)
   const resetPath = base + "/admin/realms/milvago/authentication/flows/" +
     encodeURIComponent(realm.resetCredentialsFlow || "reset credentials") + "/executions";
   const readReset = async () => {
-    const response = await fetch(resetPath, { headers });
+    const response = await identityRequest(resetPath, { headers });
     if (!response.ok) throw new Error("Keycloak password reset flow lookup returned HTTP " + response.status);
     return response.json();
   };
   const otpReset = (await readReset()).find((entry) => entry.displayName === "Reset - Conditional OTP");
   if (!otpReset?.id) throw new Error("Keycloak password reset OTP step is missing");
   if (otpReset.requirement !== "DISABLED") {
-    const change = await fetch(resetPath, {
+    const change = await identityRequest(resetPath, {
       method: "PUT",
       headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify({ id: otpReset.id, requirement: "DISABLED" }),

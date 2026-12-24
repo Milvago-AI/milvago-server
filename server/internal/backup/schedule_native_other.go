@@ -21,3 +21,8 @@ func (nativeScheduleExecutor) VerifyInitial(context.Context, initialBackupSnapsh
 }
 
 func (nativeScheduleExecutor) CheckArchives(context.Context) error { return ErrMaterial }
+
+// The native scheduler and its filesystem checks are available only on Linux.
+func runScheduledNative(context.Context, int, string, ...string) ([]byte, error) {
+	return nil, ErrMaterial
+}

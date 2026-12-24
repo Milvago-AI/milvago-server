@@ -155,6 +155,9 @@ func openDatabase(ctx context.Context, c Config, partitionDays int) (result *pgx
 			return nil, fmt.Errorf("readmodel storage: %w", e)
 		}
 	}
+	if e = migrateDiscoveryVault(ctx, m, c); e != nil {
+		return nil, fmt.Errorf("discovery vault migration: %w", e)
+	}
 	if e = initializeHistoricalBootstrap(ctx, m, c); e != nil {
 		return nil, fmt.Errorf("historical storage: %w", e)
 	}
@@ -429,7 +432,7 @@ func applyInstallerDatabaseSchema(ctx context.Context, tx pgx.Tx, c Config) erro
 		    END IF;
 		  END LOOP;
 		END $mig$;
-		ALTER TABLE installer_profiles ADD CONSTRAINT installer_profiles_platform_check CHECK(platform IS NULL OR platform IN ('windows','linux'))`); e != nil {
+		ALTER TABLE installer_profiles ADD CONSTRAINT installer_profiles_platform_check CHECK(platform IS NULL OR platform IN ('windows','linux') OR (platform='macos' AND max_uses=1 AND uses BETWEEN 0 AND 1 AND expires_at <= created_at + interval '15 minutes'))`); e != nil {
 		return e
 	}
 	// An installation belongs to the organization and to the identity the agent
@@ -475,6 +478,9 @@ func applyInstallerDatabaseSchema(ctx context.Context, tx pgx.Tx, c Config) erro
 func applyFinalDatabaseGrants(ctx context.Context, tx pgx.Tx, c Config) error {
 	var e error
 	role := pgx.Identifier{c.RuntimeRole}.Sanitize()
+	if e = initializeVault(ctx, tx, c, role); e != nil {
+		return e
+	}
 	if e = initializeSQLAccessIndexes(ctx, tx); e != nil {
 		return e
 	}
@@ -686,6 +692,10 @@ func OpenRuntimeDatabase(ctx context.Context, c Config) (*pgxpool.Pool, error) {
 			return nil, errors.New("Community requires exactly one organization")
 		}
 	}
+	if e = verifyVaultStartup(ctx, p, c); e != nil {
+		p.Close()
+		return nil, e
+	}
 	return p, nil
 }
 
@@ -841,6 +851,9 @@ func (a *App) maintainMinute(ctx context.Context) error {
 	}
 	a.maintainPublisher(ctx)
 	a.expirePendingInvitations(ctx)
+	if err := a.advanceVaultFleet(ctx); err != nil {
+		return err
+	}
 	return ctx.Err()
 }
 

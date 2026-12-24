@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { serializeInstallationSourceManifest } from './install-source.mjs';
 
-export const installationBootstrapNodeImage = 'node:26.13.0-trixie-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39';
+export const installationBootstrapNodeImage = 'node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818';
 const emptyHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
 function policy(value) {

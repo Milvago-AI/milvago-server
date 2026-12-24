@@ -63,7 +63,7 @@ services:
       timeout: 3s
       retries: 30
   mail:
-    image: axllent/mailpit:v1.34.1@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d
+    image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
     security_opt: [no-new-privileges:true]
     ports:
       - "127.0.0.1:${MILVAGO_MAIL_PORT:-4081}:8025"
@@ -91,7 +91,7 @@ services:
     profiles: [identity-install]
 
   identity:
-    image: quay.io/keycloak/keycloak:26.8.2-4@sha256:b12c63c23040beff917078db3d32acfefae21383dc96362cd4b47dd7a9e3ec43
+    image: quay.io/keycloak/keycloak:26.8.3-0@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
     command: [start, --import-realm]
     security_opt: [no-new-privileges:true]
     environment:
@@ -127,7 +127,14 @@ services:
       dockerfile: deploy/Dockerfile
     ports:
       - "127.0.0.1:${MILVAGO_APP_PORT:-4020}:4020"
+    volumes:
+      - ./.local/installers:/installers:ro,z
     environment:
+      MILVAGO_INSTALLER_DIRECTORY: /installers
+      MILVAGO_UPDATE_PUBLIC_KEY: ${MILVAGO_UPDATE_PUBLIC_KEY:-}
+      MILVAGO_PREVIOUS_UPDATE_PUBLIC_KEY: ${MILVAGO_PREVIOUS_UPDATE_PUBLIC_KEY:-}
+      MILVAGO_PUBLISHER_V2: ${MILVAGO_PUBLISHER_V2:-}
+      MILVAGO_AGENT_CHANNEL_MODE: ${MILVAGO_AGENT_CHANNEL_MODE:-}
       MILVAGO_METRICS_TOKEN: ${MILVAGO_METRICS_TOKEN:-}
       # Shadow AI 24-hour counters are served by default; set to 0/false/off/no to close the route.
       MILVAGO_SHADOW_METRICS: ${MILVAGO_SHADOW_METRICS:-}

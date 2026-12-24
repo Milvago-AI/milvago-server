@@ -147,19 +147,64 @@ docker() {
 test('development publication requires three existing private packages before registry login', () => {
   const check = step('Reject a public development package before pushing');
   const probe = `gh() {
-    if [[ "$2" == */backup-dev ]]; then
+    if [[ "$2" == *"/$TEST_PACKAGE" ]]; then
       [[ "$VISIBILITY" != missing ]] || return 1
       printf '%s' "$VISIBILITY"
     else
       printf private
     fi
   }`;
-  for (const visibility of ['private', 'public', 'internal', 'missing', '']) {
-    const result = run(check, probe, { PACKAGE: 'app-dev', BACKUP_PACKAGE: 'backup-dev',
-      IDENTITY_PACKAGE: 'identity-dev', GITHUB_REPOSITORY_OWNER: 'fixture-owner', VISIBILITY: visibility });
-    assert.equal(result.status === 0, visibility === 'private');
+  const packages = { PACKAGE: 'milvago-server-dev', BACKUP_PACKAGE: 'milvago-server-dev-backup',
+    IDENTITY_PACKAGE: 'milvago-server-dev-identity' };
+  for (const name of Object.values(packages)) {
+    for (const visibility of ['private', 'public', 'internal', 'missing', '']) {
+      const result = run(check, probe, { ...packages, TEST_PACKAGE: name,
+        GITHUB_REPOSITORY_OWNER: 'fixture-owner', VISIBILITY: visibility });
+      assert.equal(result.status === 0, visibility === 'private', name + ' ' + visibility);
+    }
   }
 });
+
+test('dev signing rechecks the exact three image destinations after build and scan', () => {
+  const name = 'Recheck private development destinations immediately before signing';
+  const check = step(name);
+  const marker = '      - name: ' + name;
+  const block = workflow.slice(workflow.indexOf(marker));
+  assert.ok(workflow.indexOf(marker) > workflow.indexOf('      - name: Scan image before publishing'));
+  assert.ok(block.startsWith(marker + "\n        if: github.ref_name == 'dev'\n"));
+  assert.equal(block.split('\n      - name: ')[1].split('\n')[0], 'Publish and sign image');
+  const probe = `gh() {
+    [[ "$1" == api && "$3" == --jq && "$4" == .visibility ]] || return 1
+    printf '%s\\n' "$2" >> "$COMMAND_LOG"
+    if [[ "$2" == *"/$TEST_PACKAGE" ]]; then
+      if [[ "$VISIBILITY" == missing ]]; then printf private; return 1; fi
+      printf '%s' "$VISIBILITY"
+    else
+      printf private
+    fi
+  }`;
+  const packages = { IMAGE: 'milvago-server-dev', BACKUP_IMAGE: 'milvago-server-dev-backup',
+    IDENTITY_IMAGE: 'milvago-server-dev-identity' };
+  const env = { GITHUB_REPOSITORY_OWNER: 'fixture-owner' };
+  for (const [key, pkg] of Object.entries(packages)) {
+    env[key] = 'ghcr.io/milvago-ai/' + pkg + ':sha-' + 'a'.repeat(40);
+  }
+  const ok = run(check, probe, { ...env, TEST_PACKAGE: 'unused', VISIBILITY: '' });
+  assert.equal(ok.status, 0);
+  assert.deepEqual(ok.calls.trim().split('\n'), Object.values(packages).map(pkg =>
+    'orgs/fixture-owner/packages/container/' + pkg));
+  for (const [key, pkg] of Object.entries(packages)) {
+    for (const visibility of ['public', 'internal', 'missing', '']) {
+      const result = run(check, probe, { ...env, TEST_PACKAGE: pkg, VISIBILITY: visibility });
+      assert.notEqual(result.status, 0, pkg + ' ' + visibility);
+    }
+    for (const wrong of ['', env[key].replace('ghcr.io/', 'other.invalid/'),
+      env[key].replace('sha-', 'other-'), key === 'IMAGE' ? env.BACKUP_IMAGE : env[key].replace('-dev', '').replace(':sha-', '-dev:sha-')]) {
+      assert.notEqual(run(check, probe, { ...env, [key]: wrong, TEST_PACKAGE: 'unused', VISIBILITY: '' }).status, 0);
+    }
+  }
+});
+
 
 test('development visibility is checked for the backup package as well as the application', () => {
   const prefix = `

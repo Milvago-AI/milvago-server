@@ -15,7 +15,7 @@ func (a *App) v4Policy(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *App) enrichDLPPolicy(r *http.Request, tx pgx.Tx, org, device string, config map[string]json.RawMessage, caps []string, legacyRevision int64, settings DLPSettings) (int64, error) {
+func (a *App) enrichDLPPolicy(r *http.Request, tx pgx.Tx, org, device string, config map[string]json.RawMessage, caps []string, legacyRevision int64, settings DLPSettings, version int) (int64, error) {
 	if err := a.validateDeliveredDLPPolicy(r.Context(), org, settings.Policy); err != nil {
 		return 0, err
 	}
@@ -50,7 +50,20 @@ func (a *App) enrichDLPPolicy(r *http.Request, tx pgx.Tx, org, device string, co
 		facts["group_id"] = "none"
 	}
 	config["dlp_context"] = dlpJSON(facts)
-	raw, _ := json.Marshal(config)
+	var content any = config
+	if version >= 4 {
+		// The agent binds these three signed fields to one revision. Heartbeats
+		// can change capabilities even when the DLP configuration is identical.
+		content = struct {
+			Version      int                        `json:"version"`
+			Config       map[string]json.RawMessage `json:"config"`
+			Capabilities []string                   `json:"capabilities"`
+		}{version, config, caps}
+	}
+	raw, err := json.Marshal(content)
+	if err != nil {
+		return 0, err
+	}
 	canonical, err := canonicalDLPJSON(raw)
 	if err != nil {
 		return 0, err
@@ -61,15 +74,15 @@ func (a *App) enrichDLPPolicy(r *http.Request, tx pgx.Tx, org, device string, co
 	// The credential transaction holds the device row until the policy commits.
 	err = tx.QueryRow(r.Context(), `WITH unchanged AS MATERIALIZED (
 	 SELECT revision FROM public.dlp_device_policy_versions
-	 WHERE organization_id=$1 AND device_id=$2 AND fingerprint=$3
+	 WHERE organization_id=$1 AND device_id=$2 AND fingerprint=$3 AND base_revision=$4 AND policy_version=$7
 	), saved AS (
-	 INSERT INTO public.dlp_device_policy_versions(organization_id,device_id,fingerprint,revision)
-	 SELECT $1,$2,$3,GREATEST(nextval('public.dlp_policy_revision'),$4::bigint+1)
+	 INSERT INTO public.dlp_device_policy_versions(organization_id,device_id,fingerprint,base_revision,policy_version,plain_base_revision,plain_revision,revision)
+	 SELECT $1,$2,$3,$4,$7,$4,$4,GREATEST(nextval('public.dlp_policy_revision'),$4::bigint+1)
 	 WHERE NOT EXISTS(SELECT 1 FROM unchanged)
-	 ON CONFLICT(organization_id,device_id) DO UPDATE SET fingerprint=excluded.fingerprint,
-	 revision=CASE WHEN dlp_device_policy_versions.fingerprint=excluded.fingerprint
+	 ON CONFLICT(organization_id,device_id) DO UPDATE SET fingerprint=excluded.fingerprint, base_revision=excluded.base_revision,policy_version=excluded.policy_version,
+	 revision=CASE WHEN dlp_device_policy_versions.fingerprint=excluded.fingerprint AND dlp_device_policy_versions.base_revision=excluded.base_revision AND dlp_device_policy_versions.policy_version=excluded.policy_version
 	 THEN dlp_device_policy_versions.revision
-	 ELSE GREATEST(nextval('public.dlp_policy_revision'),dlp_device_policy_versions.revision+1,$4::bigint+1) END
+	 ELSE GREATEST(nextval('public.dlp_policy_revision'),dlp_device_policy_versions.revision+1,dlp_device_policy_versions.plain_revision+1,$4::bigint+1) END
 	 RETURNING revision
 	), resolved AS (
 	 SELECT revision FROM unchanged UNION ALL SELECT revision FROM saved
@@ -79,7 +92,7 @@ func (a *App) enrichDLPPolicy(r *http.Request, tx pgx.Tx, org, device string, co
 	 INSERT INTO public.dlp_device_policy_history(organization_id,device_id,fingerprint,revision)
 	 SELECT $1,$2,$5,r.revision FROM resolved r CROSS JOIN snapshot ON CONFLICT DO NOTHING
 	) SELECT r.revision, EXISTS(SELECT 1 FROM snapshot) FROM resolved r`,
-		org, device, digest, legacyRevision, settings.Fingerprint, true).Scan(&revision, &archived)
+		org, device, digest, legacyRevision, settings.Fingerprint, true, version).Scan(&revision, &archived)
 	if err != nil {
 		return 0, err
 	}
@@ -121,7 +134,7 @@ func (a *App) dlpEnforcementRequest(w http.ResponseWriter, r *http.Request) erro
 		return bad("Invalid DLP enforcement report.")
 	}
 	if body.Channel == "browser" {
-		if !slices.Contains(browserTools, body.Tool) || !slices.Contains([]string{"browser-engine", "browser-request"}, body.Mechanism) {
+		if !slices.Contains(browserRequestTools, body.Tool) || !slices.Contains([]string{"browser-engine", "browser-request"}, body.Mechanism) {
 			return bad("Invalid browser DLP component.")
 		}
 	} else if !slices.Contains(nativeEventTools, body.Tool) || !slices.Contains([]string{"local-proxy", "cli-hook", "native-engine"}, body.Mechanism) {

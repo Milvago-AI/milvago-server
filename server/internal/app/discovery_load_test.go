@@ -300,7 +300,15 @@ func runDiscoveryLoadProfile(t *testing.T, fleet, objectsPerDevice int, dnsHints
 	}
 	// Warm lazy DB/WASM/cache resources before comparing bounded resource use.
 	for _, path := range readPaths {
-		requireHTTP(t, f.call("GET", path, nil, ""), 200)
+		started := time.Now()
+		response := f.call("GET", path, nil, "")
+		elapsed := time.Since(started)
+		// Record only the fixed fixture route, never the query or response body.
+		route, _, _ := strings.Cut(path, "?")
+		t.Logf("discovery warmup route=%s status=%d elapsed=%s", route, response.Code, elapsed)
+		if response.Code != 200 {
+			t.Fatalf("warmup failed for %s: HTTP %d, want 200", route, response.Code)
+		}
 	}
 	runtime.GC()
 	var memoryBefore runtime.MemStats

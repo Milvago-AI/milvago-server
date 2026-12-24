@@ -144,3 +144,36 @@ func TestDiscoveryInstallerRPMCarriesProtectedComponent(t *testing.T) {
 		}
 	}
 }
+
+func TestRPMDiscoveryStateBeforeEnrollment(t *testing.T) {
+	for _, tc := range []struct{ edition, state string }{
+		{"community", "/var/lib/milvago-browser"},
+		{"commercial", "/var/lib/milvago-commercial"},
+	} {
+		t.Run(tc.edition, func(t *testing.T) {
+			p, err := newInstallerRPMPlan(tc.edition, "0.5.0", []byte("{}"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hook := "/opt/milvago-" + tc.edition + "/install-discovery.py "
+			before, after, ok := strings.Cut(p.post, hook)
+			if !ok || strings.Contains(after, hook) {
+				t.Fatal("expected a single protected enrollment hook")
+			}
+			config := "/usr/lib/tmpfiles.d/milvago-" + tc.edition + ".conf"
+			prepare := "systemd-tmpfiles --create --prefix=" + tc.state + " " + config + " || exit 1\n"
+			if !strings.HasSuffix(before, prepare+" python3 ") || !strings.Contains(after, "systemd-tmpfiles --create "+config+" || exit 1") {
+				t.Fatal("missing protected state before enrollment or incomplete service setup")
+			}
+			found := false
+			for _, file := range p.files {
+				if file.Name == config && strings.Contains(string(file.Body), "d "+tc.state+" 0750 milvago-agent milvago-agent -\n") {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("missing service ownership rule")
+			}
+		})
+	}
+}

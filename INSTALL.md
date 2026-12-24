@@ -112,6 +112,86 @@ Public mode needs only TCP port 4020 through the host firewall. Local mode expos
 another computer. No secret value is printed. Database and Mailpit ports remain on loopback. The installer waits for `/readyz` through the published Caddy
 port before reporting success; if the gateway fails, it prints its recent logs.
 
+### Serve a macOS release from the local console
+
+In **Devices → Download agent**, **macOS ZIP** serves the current Community release
+together with the signed-in organization's provisioning file. Confirm the public
+HTTPS agent URL and use an individual session with installer management permission
+and a second factor verified in the last five minutes.
+
+1. Verify the final Apple package, its Developer ID Installer signature, notarization
+   and supported architectures in the release process. Obtain its signed Milvago
+   macOS source manifest from the release signer.
+2. Set `MILVAGO_UPDATE_PUBLIC_KEY` to the base64 Ed25519 public key for that
+   release signer. Place `milvago-community-<version>-macos.pkg` in
+   `.local/installers/`, mounted read-only as `/installers` in Compose. Install
+   the signed manifest as `community-macos-<version>-source.json`.
+3. Make a regular-file copy of the same signed envelope in that directory and
+   atomically rename the copy to `community-macos-current-source.json`. The
+   server process needs read access. The directory and files must have group and
+   other write permissions disabled. Use independent regular files for both
+   manifest names.
+
+An authorized console session can download the signed standalone PKG through
+`GET /api/installer/macos/standalone`. It contains no organization credentials.
+For the enrollment ZIP, the console sends `POST /api/installer/macos/package`. The server verifies the
+manifest signature, edition, expiry, exact package size and SHA-256 before
+preparing the ZIP. Allow sufficient temporary storage for concurrent archives.
+From the server source directory, build the offline manifest tool with
+`go build -o macos-installer-manifest ./cmd/macos-installer-manifest`. Use the
+SHA-256 recorded when verifying the final Apple package. Set `PKG` to the path of
+that file, `VERSION` to the enclosed agent version, and `EXPIRES` to the UTC
+deadline in RFC 3339 format.
+
+```sh
+./macos-installer-manifest prepare -edition community -version "$VERSION" \
+  -expires "$EXPIRES" -sha256 "$SHA256" < "$PKG" > manifest.message
+```
+
+Have the release signer sign the exact binary contents of `manifest.message`
+with Ed25519. Set `SIGNATURE` to the standard base64 encoding of the detached
+64-byte signature. Use the same package and metadata to generate the signed
+manifest in a staging directory before promotion.
+
+```sh
+./macos-installer-manifest seal -edition community -version "$VERSION" \
+  -expires "$EXPIRES" -sha256 "$SHA256" -public-key "$MILVAGO_UPDATE_PUBLIC_KEY" \
+  -signature "$SIGNATURE" < "$PKG" > "community-macos-$VERSION-source.json"
+```
+
+To offer that PKG to enrolled Macs through the device update policy, run both
+`prepare` and `seal` a second time with `-update-campaign` and the same package,
+edition, version, expiry and SHA-256. Have the offline signer sign the new
+message and pass its detached signature to this second `seal`. In the installer
+directory, atomically publish the resulting envelope as
+`community-macos-update.json`. Keep the verified current source manifest and
+its package available. Devices receive the offer only within their rollout
+percentage and while the version is enabled. The device detail page shows the
+offered version alongside the version last reported by the running agent.
+Place both offline-signed schema 2 runtime manifests in the same directory
+before promoting a campaign. Use `community-macos-<version>-runtime-aarch64-apple-darwin.json`
+and `community-macos-<version>-runtime-x86_64-apple-darwin.json`.
+An enrolled Mac requests its architecture at the same authenticated artifact
+URL with the `X-Milvago-Runtime-Target` header. A paused or ineligible campaign
+also withdraws access to its runtime manifest.
+
+On the offline signing workstation, follow the [manifest renewal procedure](scripts/renew-macos-manifests.md)
+to renew an approved campaign before expiry. Transfer each verified generation
+through the release process. Keep all private signing material off this server.
+
+On a local Docker Desktop test instance, publish the gateway only on 127.0.0.1.
+Set `MILVAGO_LOCAL_MACOS_ENROLLMENT=1` on the application and confirm the same
+HTTPS localhost origin in the application settings and APP_URL. When the
+organization has disabled login MFA, a password-authenticated instance owner
+can download a ZIP carrying a ten-minute ticket for one Mac on the selected
+release. Exact installation retries can recover the same device. The reusable
+organization key stays on the server. If the PKG already staged this version,
+resume provisioning from those files instead of running the PKG a second time.
+
+Keep the downloaded ZIP and its `milvago-provision.json` private. With no current
+verified release the console reports that the package is unavailable. Production
+installation and enrollment on Mac still require native qualification.
+
 HTTP on a LAN is intended for trusted test networks; use an HTTPS reverse proxy or gateway for
 broader access. The front proxy must preserve the Host header and send `X-Forwarded-Proto: https`.
 The installed profile runs Keycloak with `start` in production mode behind that proxy.
@@ -255,6 +335,35 @@ owner-readable `.env` file.
 
 A second run preserves these values rather than regenerating them, so restarting
 never invalidates sessions or sealed content.
+
+### Optional local hybrid pilot
+
+Run `node scripts/local-init.mjs` once before adding these settings to the generated
+`.env`. Use a separate private directory outside the checkout. The container
+account (UID 65532) must own it (0700) and its regular `channel.json` (0600).
+Back up this directory securely with the database before each deployment.
+
+- Persist `MILVAGO_AGENT_CHANNEL_MODE=strict` and `MILVAGO_HYBRID_DIRECTORY` as
+  unquoted values, one per line. Use a canonical absolute path without spaces.
+  Use `migration` only during an explicit transition for existing agents.
+- Supply `MILVAGO_UPDATE_PUBLIC_KEY` and `MILVAGO_PUBLISHER_V2` from the approved
+  release configuration. Keep the corresponding private keys offline.
+- The initial JSON needs `server_root_der`, `server_der` and `server_pkcs8`
+  (base64 DER of the public ML-DSA-87 root, server certificate and its private
+  key), `enrollment_listen` and `operational_listen` (e.g. `:4443` and `:4444`),
+  and two distinct HTTPS origins in `enrollment_url` and `operational_url`.
+  The certificate must cover both hosts. The local overlay binds ports
+  4443 and 4444 to loopback. Use `"organizations":[]` only for first issuance.
+
+The start command adds `compose.hybrid.yaml`. The migration job adds an
+independent device issuer and policy seed for each missing organization.
+The API reads the result read-only. Run the deployment again after adding an
+organization. Preserve the populated file on every restart. Replacing it with
+the initial template would issue different identities. Stop and restore the
+matching backup if the file is lost. After an interrupted run, check the
+profile and ensure no migration is running before clearing a stale
+`.provision.lock`. Schedule issuer rotation more than 30 days before the
+one-year expiry. No release is signed by this job.
 
 ## 2. Start the stack
 

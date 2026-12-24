@@ -392,20 +392,32 @@ fn application_truth(application:&Option<Application>,facts:&BTreeMap<String,Str
 }
 
 pub fn evaluate(input: &Input) -> Result<Output, String> {
-    evaluate_bounded(input,MAX_TEXT,256,Some(WorkBudget::new()))
+    evaluate_bounded(input,MAX_TEXT,256,Some(WorkBudget::new()),false)
 }
 
 /// Inspect one complete larger structured unit, never independent fragments.
 /// This entry point is deliberately absent from dispatch: JSON/WASM callers
 /// cannot select a different capacity through facts or request fields.
 pub fn evaluate_large_unit(input:&Input)->Result<Output,String> {
-    evaluate_bounded(input,MAX_LARGE_UNIT_TEXT,MAX_LARGE_UNIT_VALUES,Some(WorkBudget::new()))
+    evaluate_bounded(input,MAX_LARGE_UNIT_TEXT,MAX_LARGE_UNIT_VALUES,Some(WorkBudget::new()),false)
 }
 
-fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<WorkBudget>)->Result<Output,String> {
+/// A qualified native adapter may request the same interactive consequences as
+/// a browser for one complete unit. This entry point is absent from dispatch;
+/// its output is a decision description, never approval or a send capability.
+pub fn evaluate_native_review_unit(input:&Input)->Result<Output,String>{
+    if input.policy.domain!=Domain::Endpoint||!input.policy.inspection||!input.policy.native_inspection
+        ||input.facts.get("channel").map(String::as_str)!=Some("native"){
+        return Err("Native review requires an enabled native inspection context".into());
+    }
+    evaluate_bounded(input,MAX_LARGE_UNIT_TEXT,MAX_LARGE_UNIT_VALUES,Some(WorkBudget::new()),true)
+}
+
+fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<WorkBudget>,native_review:bool)->Result<Output,String> {
     validate(&input.policy)?;
     if input.texts.len() > 2 || input.texts.keys().any(|k| !TEXT_FIELDS.contains(&k.as_str())) || input.texts.values().map(Vec::len).sum::<usize>() > max_values || input.texts.values().flatten().map(String::len).sum::<usize>() > max_text || input.facts.len() > FIELDS.len() || input.facts.iter().any(|(k,v)| !FIELDS.contains(&k.as_str()) || !bounded(v,256)) { return Err("Inspection input exceeds its limits or has unknown fields".into()); }
     let mut output = Output { action: "observe".into(), texts: input.texts.clone(), decisions: vec![], reason: String::new(), transformed: false, confirmation:false };
+    let confirmation_available=input.facts.get("channel").is_some_and(|channel|channel=="browser"||native_review&&channel=="native");
     if !input.policy.inspection || (input.policy.domain == Domain::Endpoint && input.facts.get("channel").is_some_and(|value| value == "native") && !input.policy.native_inspection) { return Ok(output); }
     let mut env = Env { input, markers: &[], budget:8192, work, context_work:WorkBudget::new() };
     let mut all = Vec::new(); let mut review = false;let mut notices:Vec<String>=vec![];
@@ -420,7 +432,7 @@ fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<Wor
         if condition == Truth::False { continue; }
         let unknown = scope == Truth::Unknown || condition == Truth::Unknown;
         let active = rule.mode == Mode::Active;
-        let unavailable=unknown || matches!(rule.consequence,Effect::Warn) && input.facts.get("channel").is_none_or(|channel|channel!="browser");
+        let unavailable=unknown || matches!(rule.consequence,Effect::Warn) && !confirmation_available;
         let outcome = if unknown { "unavailable" } else if !active { "simulated" } else { "matched" };
         let index = output.decisions.len();
         output.decisions.push(Decision { rule_id:rule.id.clone(), rule_revision:rule.revision, rule_name:rule.name.clone(), mode:rule.mode.clone(), consequence:effect_name(&rule.consequence).into(), condition, scope, outcome:outcome.into(), occurrences:0 });
@@ -489,7 +501,7 @@ fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<Wor
                 return Ok(output);
             }
             if matches!(rule.consequence,Effect::Warn) {
-                if input.facts.get("channel").is_none_or(|channel|channel!="browser"){return Err("Confirmation is unavailable in this context".into());}
+                if !confirmation_available{return Err("Confirmation is unavailable in this context".into());}
                 output.confirmation=true;
                 if !notices.contains(&rule.message){notices.push(rule.message.clone());}
                 if !output.decisions.iter().any(|d|d.rule_id==rule.id){output.decisions.push(Decision{rule_id:rule.id.clone(),rule_revision:rule.revision,rule_name:rule.name.clone(),mode:Mode::Active,consequence:"warn".into(),condition:Truth::True,scope:Truth::True,outcome:"prepared".into(),occurrences:0});}
@@ -508,6 +520,46 @@ fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<Wor
     Ok(output)
 }
 
+
+/// Requirements inferred from partial facts, never a transmission permission.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct TransmissionRequirements{pub inspection:bool,pub control:bool}
+
+/// Query requirements without accepting or inspecting text. Unknown facts remain
+/// conservative, using the ordinary condition, scope and application semantics.
+/// Validation runs once for the complete batch.
+pub fn requirements_for_facts(policy:&Policy,queries:&[BTreeMap<String,String>])->Result<Vec<TransmissionRequirements>,String>{
+    validate(policy)?;
+    if queries.len()>128 || queries.iter().any(|facts|facts.len()>FIELDS.len()
+        || facts.iter().any(|(key,value)|!FIELDS.contains(&key.as_str())||!bounded(value,256))){
+        return Err("Control query exceeds its limits or has unknown fields".into());
+    }
+    let mut input=Input{policy:policy.clone(),texts:BTreeMap::new(),facts:BTreeMap::new(),upload:None};
+    let mut required=Vec::with_capacity(queries.len());
+    for facts in queries {
+        input.facts=facts.clone();
+        let mut need=TransmissionRequirements{inspection:false,control:false};
+        if !policy.inspection || input.facts.get("channel").is_some_and(|value|value=="native")&&!policy.native_inspection {
+            required.push(need);continue;
+        }
+        let mut env=Env{input:&input,markers:&[],budget:8192,work:Some(WorkBudget::new()),context_work:WorkBudget::new()};
+        for rule in &policy.rules {
+            if rule.mode==Mode::Disabled {continue;}
+            if env.expr(&rule.scope)?==Truth::False || application_truth(&rule.application,&input.facts)==Truth::False {continue;}
+            if env.expr(&rule.condition)?==Truth::False {continue;}
+            need.inspection=true;
+            need.control|=rule.mode==Mode::Active&&(!matches!(rule.consequence,Effect::Observe)||rule.review);
+            if need.control {break;}
+        }
+        required.push(need);
+    }
+    Ok(required)
+}
+
+pub fn control_requirements(policy:&Policy,queries:&[BTreeMap<String,String>])->Result<Vec<bool>,String>{
+    Ok(requirements_for_facts(policy,queries)?.into_iter().map(|need|need.control).collect())
+}
+
 pub(crate) fn scope_allows_channel(policy:&Policy,scope:&Expr,channel:&str)->Result<bool,String>{
  let input=Input{policy:policy.clone(),texts:BTreeMap::new(),facts:BTreeMap::from([("channel".into(),channel.into())]),upload:None};
  let mut env=Env{input:&input,markers:&[],budget:8192,work:None,context_work:WorkBudget::new()};Ok(env.expr(scope)?!=Truth::False)
@@ -516,4 +568,81 @@ pub(crate) fn mask_label_matches(policy:&Policy,detector:&str,label:&str)->Resul
  let input=Input{policy:policy.clone(),texts:BTreeMap::from([("prompt".into(),vec![format!("[{label}]")])]),facts:BTreeMap::new(),upload:None};
  let mut env=Env{input:&input,markers:&[],budget:8192,work:None,context_work:WorkBudget::new()};let target=policy.detectors.iter().find(|item|item.id==detector).ok_or("Detector unavailable")?;
  Ok(env.matches("prompt",target)?.is_some_and(|matches|!matches.is_empty()))
+}
+
+#[cfg(test)]
+mod control_query_tests{
+    use super::*;
+    use serde_json::json;
+    fn policy()->Policy{
+        serde_json::from_value(json!({"schema_version":1,"domain":"endpoint","inspection":true,"native_inspection":true,"journal":false,"detectors":[],
+            "rules":[{"id":"synthetic-rule","revision":1,"name":"Synthetic","mode":"active","priority":1,
+                "condition":{"op":"contains","field":"prompt","value":"synthetic-term","ignore_case":false,"whole_word":false},
+                "scope":{"op":"true"},"consequence":{"action":"block"},"review":false,"message":""}]})).unwrap()
+    }
+    fn facts(channel:&str,tool:&str,provider:&str)->BTreeMap<String,String>{
+        BTreeMap::from([("channel".into(),channel.into()),("tool".into(),tool.into()),("provider".into(),provider.into())])
+    }
+    #[test]fn control_query_known_tool_channel_and_provider_never_widen(){
+        let mut p=policy();p.rules[0].scope=serde_json::from_value(json!({"op":"all","children":[
+            {"op":"eq","field":"channel","value":"browser"},{"op":"eq","field":"tool","value":"safari"},{"op":"eq","field":"provider","value":"chatgpt"}]})).unwrap();
+        let q=[facts("browser","safari","chatgpt"),facts("native","safari","chatgpt"),facts("browser","chrome","chatgpt"),facts("browser","safari","claude")];
+        assert_eq!(control_requirements(&p,&q).unwrap(),vec![true,false,false,false]);
+    }
+    #[test]fn control_query_xor_negation_and_unknown_use_canonical_truth(){
+        let mut p=policy();p.rules[0].scope=serde_json::from_value(json!({"op":"one","children":[
+            {"op":"eq","field":"tool","value":"safari"},{"op":"eq","field":"provider","value":"chatgpt"}]})).unwrap();
+        assert_eq!(control_requirements(&p,&[facts("browser","safari","chatgpt"),facts("browser","safari","claude"),BTreeMap::new()]).unwrap(),vec![false,true,true]);
+        p.rules[0].scope=serde_json::from_value(json!({"op":"not","child":{"op":"eq","field":"tool","value":"chrome"}})).unwrap();
+        assert_eq!(control_requirements(&p,&[facts("browser","safari","chatgpt"),facts("browser","chrome","chatgpt")]).unwrap(),vec![true,false]);
+    }
+    #[test]fn control_query_application_uses_case_insensitive_signed_identity(){
+        let mut p=policy();p.rules[0].application=Some(Application::Device{id:"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into()});
+        let mut matching=facts("browser","safari","chatgpt");matching.insert("device_id".into(),"AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA".into());
+        let mut different=matching.clone();different.insert("device_id".into(),"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into());
+        assert_eq!(control_requirements(&p,&[matching,different,BTreeMap::new()]).unwrap(),vec![true,false,true]);
+    }
+    #[test]fn control_query_known_false_condition_does_not_require_custody(){
+        let mut p=policy();p.rules[0].condition=serde_json::from_value(json!({"op":"all","children":[
+            {"op":"eq","field":"tool","value":"chrome"},{"op":"contains","field":"prompt","value":"synthetic","ignore_case":false,"whole_word":false}]})).unwrap();
+        assert_eq!(control_requirements(&p,&[facts("browser","safari","chatgpt"),facts("browser","chrome","chatgpt")]).unwrap(),vec![false,true]);
+    }
+    #[test]fn control_query_disabled_simulated_observation_and_native_switch_are_distinct(){
+        let mut p=policy();let q=[facts("browser","safari","chatgpt"),facts("native","synthetic","chatgpt")];
+        p.native_inspection=false;assert_eq!(control_requirements(&p,&q).unwrap(),vec![true,false]);
+        p.inspection=false;assert_eq!(control_requirements(&p,&q).unwrap(),vec![false,false]);p.inspection=true;
+        for mode in [Mode::Disabled,Mode::Simulation]{p.rules[0].mode=mode;assert_eq!(control_requirements(&p,&q).unwrap(),vec![false,false]);}
+        p.rules[0].mode=Mode::Active;p.rules[0].consequence=Effect::Observe;assert_eq!(control_requirements(&p,&q).unwrap(),vec![false,false]);
+    }
+    #[test]fn control_query_rejects_invalid_policy_facts_and_oversized_batch(){
+        let mut p=policy();p.schema_version=2;assert!(control_requirements(&p,&[]).is_err());p.schema_version=1;
+        for q in [BTreeMap::from([("prompt".into(),"synthetic".into())]),BTreeMap::from([("model".into(),"x".repeat(257))]),BTreeMap::from([("tool".into(),"bad\nvalue".into())])]{assert!(control_requirements(&p,&[q]).is_err());}
+        assert!(control_requirements(&p,&vec![BTreeMap::new();129]).is_err());
+        assert!(control_requirements(&p,&[]).unwrap().is_empty());
+    }
+    #[test]fn control_query_maximum_batch_and_rules_remain_bounded(){
+        let mut p=policy();let template=p.rules[0].clone();p.rules=(0..128).map(|index|{let mut r=template.clone();r.id=format!("rule-{index}");r.condition=Expr::Eq{field:"tool".into(),value:"chrome".into()};r}).collect();
+        let q:Vec<_>=(0..128).map(|index|facts("browser","safari",&format!("provider-{index}"))).collect();
+        assert_eq!(control_requirements(&p,&q).unwrap(),vec![false;128]);
+    }
+    #[test]fn control_query_observation_and_simulation_need_inspection_without_control(){
+        let mut p=policy();let q=[facts("browser","safari","chatgpt")];
+        p.rules[0].consequence=Effect::Observe;
+        assert_eq!(requirements_for_facts(&p,&q).unwrap(),vec![TransmissionRequirements{inspection:true,control:false}]);
+        p.rules[0].consequence=Effect::Block;p.rules[0].mode=Mode::Simulation;
+        assert_eq!(requirements_for_facts(&p,&q).unwrap(),vec![TransmissionRequirements{inspection:true,control:false}]);
+        p.rules[0].mode=Mode::Disabled;
+        assert_eq!(requirements_for_facts(&p,&q).unwrap(),vec![TransmissionRequirements{inspection:false,control:false}]);
+    }
+    #[test]fn control_query_agrees_with_full_engine_without_user_text(){
+        for scope in [json!({"op":"true"}),json!({"op":"eq","field":"tool","value":"chrome"}),json!({"op":"in","field":"provider","values":["chatgpt"]}),json!({"op":"one","children":[{"op":"eq","field":"channel","value":"browser"},{"op":"eq","field":"provider","value":"chatgpt"}]})]{
+            let mut p=policy();p.rules[0].scope=serde_json::from_value(scope).unwrap();
+            let q=[facts("browser","safari","chatgpt"),facts("browser","chrome","claude"),BTreeMap::new()];
+            let expected:Vec<bool>=q.iter().map(|facts|{
+                let output=evaluate(&Input{policy:p.clone(),facts:facts.clone(),texts:BTreeMap::new(),upload:None}).unwrap();
+                output.decisions.iter().any(|d|d.mode==Mode::Active&&d.consequence!="observe")
+            }).collect();
+            assert_eq!(control_requirements(&p,&q).unwrap(),expected);
+        }
+    }
 }

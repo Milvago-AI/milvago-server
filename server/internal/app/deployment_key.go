@@ -38,7 +38,7 @@ const deploymentHorizon = 100 * 365 * 24 * time.Hour
 // created, and again on rotation.
 func (a *App) mintDeploymentKey(ctx context.Context, tx pgx.Tx, org string) error {
 	token := randomToken()
-	sealed, e := a.sealShadow(org, "deployment-key:"+org, []byte(token))
+	sealed, e := a.sealTenant(ctx, tx, org, "deployment-key:"+org, []byte(token))
 	if e != nil {
 		return e
 	}
@@ -182,6 +182,9 @@ func (a *App) ensureDeploymentKeys(ctx context.Context) error {
 	rows.Close()
 	if e = rows.Err(); e != nil {
 		return e
+	}
+	if err := provisionHybridChannel(a.config, orgs); err != nil {
+		return err
 	}
 	for _, org := range orgs {
 		tx, e := tenantTx(ctx, a.db, org)
