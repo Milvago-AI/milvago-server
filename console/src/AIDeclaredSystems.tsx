@@ -24,7 +24,7 @@ export function AIDeclaredSystems({changed}:Readonly<{changed?:()=>void}>){
 }
 
 function RegistryList({initial,reload,changed}:Readonly<{initial:Registry;reload:()=>void;changed?:()=>void}>){
- const t=useText();const {session}=useContext(Context);const frozen=readOnly(session)||!can(session,'policy.manage');
+ const t=useText();const {session}=useContext(Context);const frozen=readOnly(session)||!can(session,'governance.manage');
  const [search,setSearch]=useState('');const [selected,setSelected]=useState<System>();
  const systems=Array.isArray(initial.document.systems)?initial.document.systems:[];
  const filtered=systems.filter(system=>`${system.name} ${system.owner} ${system.purpose} ${system.application_ids.join(' ')}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
