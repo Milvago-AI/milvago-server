@@ -126,8 +126,15 @@ pub struct Decision {
     pub occurrences: usize,
 }
 
+/// Where a mask was applied: its place in the transformed text, and the original range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Masked { pub field: String, pub index: usize, pub start: usize, pub end: usize, pub source_start: usize, pub source_end: usize, pub label: String }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Output {
+    /// For an in-process caller only: never part of a serialized decision.
+    #[serde(skip)]
+    pub masked: Vec<Masked>,
     pub action: String,
     pub texts: BTreeMap<String, Vec<String>>,
     pub decisions: Vec<Decision>,

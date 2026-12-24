@@ -358,7 +358,7 @@ impl Env<'_> {
 }
 
 #[derive(Clone)]
-struct Patch { field: String, index: usize, start: usize, end: usize, replacement: String, sources: Vec<(usize,String)>, mask: bool, priority: u16, id: String }
+struct Patch { field: String, index: usize, start: usize, end: usize, replacement: String, label: String, sources: Vec<(usize,String)>, mask: bool, priority: u16, id: String }
 fn effect_name(effect: &Effect) -> &'static str { match effect { Effect::Observe => "observe", Effect::Warn => "warn", Effect::Block => "block", Effect::Mask { .. } => "mask", Effect::Replace { .. } => "replace" } }
 fn patches(env: &mut Env<'_>, rule: &Rule, decision: usize) -> Result<Vec<Patch>,String> {
     let (detector, label, replacement, mask) = match &rule.consequence {
@@ -376,7 +376,7 @@ fn patches(env: &mut Env<'_>, rule: &Rule, decision: usize) -> Result<Vec<Patch>
     Ok(found.into_iter().map(|(field,index,start,end)| {
         let value = &env.input.texts[&field][index][start..end];
         let replacement = if mask { if numbers.len() > 1 { format!("[{label}{}]", numbers[value]) } else { format!("[{label}]") } } else { replacement.to_string() };
-        Patch { field,index,start,end,replacement,sources:vec![(decision,detector.id.clone())],mask,priority:rule.priority,id:rule.id.clone() }
+        Patch { field,index,start,end,replacement,label:label.to_string(),sources:vec![(decision,detector.id.clone())],mask,priority:rule.priority,id:rule.id.clone() }
     }).collect())
 }
 
@@ -416,7 +416,7 @@ pub fn evaluate_native_review_unit(input:&Input)->Result<Output,String>{
 fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<WorkBudget>,native_review:bool)->Result<Output,String> {
     validate(&input.policy)?;
     if input.texts.len() > 2 || input.texts.keys().any(|k| !TEXT_FIELDS.contains(&k.as_str())) || input.texts.values().map(Vec::len).sum::<usize>() > max_values || input.texts.values().flatten().map(String::len).sum::<usize>() > max_text || input.facts.len() > FIELDS.len() || input.facts.iter().any(|(k,v)| !FIELDS.contains(&k.as_str()) || !bounded(v,256)) { return Err("Inspection input exceeds its limits or has unknown fields".into()); }
-    let mut output = Output { action: "observe".into(), texts: input.texts.clone(), decisions: vec![], reason: String::new(), transformed: false, confirmation:false };
+    let mut output = Output { masked: vec![], action: "observe".into(), texts: input.texts.clone(), decisions: vec![], reason: String::new(), transformed: false, confirmation:false };
     let confirmation_available=input.facts.get("channel").is_some_and(|channel|channel=="browser"||native_review&&channel=="native");
     if !input.policy.inspection || (input.policy.domain == Domain::Endpoint && input.facts.get("channel").is_some_and(|value| value == "native") && !input.policy.native_inspection) { return Ok(output); }
     let mut env = Env { input, markers: &[], budget:8192, work, context_work:WorkBudget::new() };
@@ -462,7 +462,7 @@ fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<Wor
                 change.start = change.start.min(old.start); change.end = change.end.max(old.end);
                 change.sources.extend(old.sources);
                 if (old.priority,&old.id) < (change.priority,&change.id) {
-                    change.replacement=old.replacement;change.priority=old.priority;change.id=old.id;
+                    change.replacement=old.replacement;change.label=old.label;change.priority=old.priority;change.id=old.id;
                 }
             }
             chosen.push(change);
@@ -475,6 +475,7 @@ fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<Wor
             let mut result = String::new(); let mut cursor = 0;
             for patch in chosen.iter().filter(|p| p.field == *field && p.index == index) {
                 result.push_str(&text[cursor..patch.start]); let start = result.len(); result.push_str(&patch.replacement); cursor = patch.end;
+                if patch.mask { output.masked.push(Masked { field:field.clone(),index,start,end:result.len(),source_start:patch.start,source_end:patch.end,label:patch.label.clone() }); }
                 for (decision,detector) in &patch.sources {
                     output.decisions[*decision].outcome = "prepared".into();
                     if patch.mask { markers.push(Marker { field:field.clone(),index,start,end:result.len(),detector:detector.clone() }); }
@@ -496,7 +497,7 @@ fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<Wor
             let condition=final_env.expr(&rule.condition)?;
             if target==Truth::False||scope==Truth::False||condition==Truth::False{continue;}
             if matches!(rule.consequence,Effect::Warn) && (target==Truth::Unknown||scope==Truth::Unknown||condition==Truth::Unknown){
-                output.action="block".into();output.reason="control_unavailable".into();output.texts=input.texts.clone();output.transformed=false;output.confirmation=false;
+                output.action="block".into();output.reason="control_unavailable".into();output.masked.clear();output.texts=input.texts.clone();output.transformed=false;output.confirmation=false;
                 output.decisions.push(Decision{rule_id:rule.id.clone(),rule_revision:rule.revision,rule_name:rule.name.clone(),mode:Mode::Active,consequence:"warn".into(),condition,scope:if target==Truth::Unknown{Truth::Unknown}else{scope},outcome:"unavailable".into(),occurrences:0});
                 return Ok(output);
             }
@@ -507,7 +508,7 @@ fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<Wor
                 if !output.decisions.iter().any(|d|d.rule_id==rule.id){output.decisions.push(Decision{rule_id:rule.id.clone(),rule_revision:rule.revision,rule_name:rule.name.clone(),mode:Mode::Active,consequence:"warn".into(),condition:Truth::True,scope:Truth::True,outcome:"prepared".into(),occurrences:0});}
             }
             if matches!(rule.consequence,Effect::Block) || !patches(&mut final_env,rule,0)?.is_empty() {
-                output.action = "block".into(); output.reason = "transformation_unsatisfied".into(); output.texts = input.texts.clone(); output.transformed = false;output.confirmation=false;
+                output.action = "block".into(); output.reason = "transformation_unsatisfied".into(); output.masked.clear(); output.texts = input.texts.clone(); output.transformed = false;output.confirmation=false;
                 if let Some(d) = output.decisions.iter_mut().find(|d| d.rule_id == rule.id) { d.outcome = "final_blocked".into(); }
                 else { output.decisions.push(Decision { rule_id:rule.id.clone(),rule_revision:rule.revision,rule_name:rule.name.clone(),mode:Mode::Active,consequence:effect_name(&rule.consequence).into(),condition:Truth::True,scope:Truth::True,outcome:"final_blocked".into(),occurrences:0 }); }
                 return Ok(output);
