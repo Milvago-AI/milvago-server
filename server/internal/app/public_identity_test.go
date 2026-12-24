@@ -25,23 +25,7 @@ func TestCookieSecurityFollowsPublicOrigin(t *testing.T) {
 				t.Fatal("test origin must be accepted by configuration validation")
 			}
 			for _, confirmed := range []bool{false, true} {
-				a := &App{config: Config{AppURL: tc.origin}}
-				if confirmed {
-					a.config.AppURL = "http://localhost:4020"
-					a.publicOIDC.Store(&identityRuntime{origin: tc.origin})
-				}
-				w := httptest.NewRecorder()
-				a.cookie(w, a.cookieName("session"), "opaque", 60)
-				a.setTrustedDeviceCookie(w, "opaque-trusted", time.Now().Add(time.Hour))
-				cookies := w.Result().Cookies()
-				if len(cookies) != 2 {
-					t.Fatalf("expected session and trusted-device cookies, got %v", cookies)
-				}
-				for _, cookie := range cookies {
-					if cookie.Secure != tc.secure || strings.HasPrefix(cookie.Name, "__Host-") != tc.secure || !cookie.HttpOnly {
-						t.Fatalf("cookie security for %s (confirmed=%v) = %v", tc.origin, confirmed, cookie)
-					}
-				}
+				requireCookieSecurity(t, tc.origin, tc.secure, confirmed)
 			}
 		})
 	}
@@ -138,5 +122,26 @@ func TestPublicSettingsUpdateReconfiguresLogin(t *testing.T) {
 	}
 	if state.origin != public || state.oauth.RedirectURL != redirect || !f.a.browserSecure() {
 		t.Fatalf("login origin did not change: %q", state.origin)
+	}
+}
+
+func requireCookieSecurity(t testing.TB, origin string, secure, confirmed bool) {
+	t.Helper()
+	a := &App{config: Config{AppURL: origin}}
+	if confirmed {
+		a.config.AppURL = "http://localhost:4020"
+		a.publicOIDC.Store(&identityRuntime{origin: origin})
+	}
+	w := httptest.NewRecorder()
+	a.cookie(w, a.cookieName("session"), "opaque", 60)
+	a.setTrustedDeviceCookie(w, "opaque-trusted", time.Now().Add(time.Hour))
+	cookies := w.Result().Cookies()
+	if len(cookies) != 2 {
+		t.Fatalf("expected session and trusted-device cookies, got %v", cookies)
+	}
+	for _, cookie := range cookies {
+		if cookie.Secure != secure || strings.HasPrefix(cookie.Name, "__Host-") != secure || !cookie.HttpOnly {
+			t.Fatalf("cookie security for %s (confirmed=%v) = %v", origin, confirmed, cookie)
+		}
 	}
 }

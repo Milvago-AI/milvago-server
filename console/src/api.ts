@@ -264,63 +264,80 @@ async function boundedResponseText(response: Response, limit: number, signal?: A
  * body, so that path does not silently skip the unauthorized handling that
  * `request()` gives every other call.
  */
+type RawRequestOptions = {
+  method?: string;
+  body?: unknown;
+  csrf?: string;
+  signal?: AbortSignal;
+  idempotencyKey?: string;
+  /** Overrides the default `application/json` Accept header, e.g. for a binary download. */
+  accept?: string;
+  /** Error code used when the server's error body carries none of its own. */
+  fallbackCode?: string;
+  /** Error message used when the server's error body carries none of its own. */
+  fallbackMessage?: (status: number) => string;
+};
+
+function rawHeaders(options: RawRequestOptions): Record<string, string> {
+  return {
+    Accept: options.accept ?? "application/json",
+    ...(options.body !== undefined
+      ? { "Content-Type": "application/json" }
+      : {}),
+    ...(options.csrf ? { "X-CSRF-Token": options.csrf } : {}),
+    ...(options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : {}),
+  };
+}
+
+async function rawErrorBody(response: Response, signal?: AbortSignal): Promise<string> {
+  try { return await boundedResponseText(response, errorReadLimit, signal); }
+  catch (error) {
+    if (signal?.aborted) throw error;
+    // Authentication is known from the headers even if a gateway's error
+    // body is unreadable. Preserve the status, as with malformed error JSON.
+    if (error instanceof ApiError && response.status !== 401) throw error;
+    return '';
+  }
+}
+
+function asyncResource(path: string): 'inventory' | 'conversations' | 'events' {
+  if (path.startsWith('/api/detection/') || path.startsWith('/api/discovery/inventory')) return 'inventory';
+  return path.split('?')[0] === '/api/shadow/conversations' ? 'conversations' : 'events';
+}
+
+async function rawError(path: string, response: Response, options: RawRequestOptions): Promise<ApiError> {
+  // A body that parses but is not an object (`null`, a string, a number from a
+  // proxy) must still yield an ApiError, not a TypeError on `error.error`.
+  if (response.status === 401)
+    window.dispatchEvent(new CustomEvent("milvago:unauthorized"));
+  const body = await rawErrorBody(response, options.signal);
+  let parsed: unknown = null;
+  try { parsed = JSON.parse(body); } catch { /* A gateway may return HTML. */ }
+  const error: { error?: unknown; message?: unknown } =
+    parsed !== null && typeof parsed === "object" ? parsed : {};
+  return new ApiError(
+    response.status,
+    typeof error.error === "string" ? error.error : options.fallbackCode ?? "request_failed",
+    typeof error.message === "string" ? error.message : options.fallbackMessage?.(response.status) ?? `HTTP ${response.status}`,
+    error.error === 'async_required' ? asyncResource(path) : undefined,
+  );
+}
+
 export async function requestRaw(
   path: string,
-  options: {
-    method?: string;
-    body?: unknown;
-    csrf?: string;
-    signal?: AbortSignal;
-    idempotencyKey?: string;
-    /** Overrides the default `application/json` Accept header, e.g. for a binary download. */
-    accept?: string;
-    /** Error code used when the server's error body carries none of its own. */
-    fallbackCode?: string;
-    /** Error message used when the server's error body carries none of its own. */
-    fallbackMessage?: (status: number) => string;
-  } = {},
+  options: RawRequestOptions = {},
 ): Promise<Response> {
   const response = await fetch(path, {
     method: options.method ?? "GET",
     credentials: "same-origin",
     cache: "no-store",
     signal: options.signal,
-    headers: {
-      Accept: options.accept ?? "application/json",
-      ...(options.body !== undefined
-        ? { "Content-Type": "application/json" }
-        : {}),
-      ...(options.csrf ? { "X-CSRF-Token": options.csrf } : {}),
-      ...(options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : {}),
-    },
+    headers: rawHeaders(options),
     ...(options.body !== undefined
       ? { body: JSON.stringify(options.body) }
       : {}),
   });
-  if (!response.ok) {
-    // A body that parses but is not an object (`null`, a string, a number from a
-    // proxy) must still yield an ApiError, not a TypeError on `error.error`.
-    if (response.status === 401)
-      window.dispatchEvent(new CustomEvent("milvago:unauthorized"));
-    let body = '';
-    try { body = await boundedResponseText(response, errorReadLimit, options.signal); }
-    catch (error) {
-      if (options.signal?.aborted) throw error;
-      // Authentication is known from the headers even if a gateway's error
-      // body is unreadable. Preserve the status, as with malformed error JSON.
-      if (error instanceof ApiError && response.status !== 401) throw error;
-    }
-    let parsed: unknown = null;
-    try { parsed = JSON.parse(body); } catch { /* A gateway may return HTML. */ }
-    const error: { error?: unknown; message?: unknown } =
-      parsed !== null && typeof parsed === "object" ? parsed : {};
-    throw new ApiError(
-      response.status,
-      typeof error.error === "string" ? error.error : options.fallbackCode ?? "request_failed",
-      typeof error.message === "string" ? error.message : options.fallbackMessage?.(response.status) ?? `HTTP ${response.status}`,
-      error.error === 'async_required' ? (path.startsWith('/api/detection/') || path.startsWith('/api/discovery/inventory') ? 'inventory' : path.split('?')[0] === '/api/shadow/conversations' ? 'conversations' : 'events') : undefined,
-    );
-  }
+  if (!response.ok) throw await rawError(path, response, options);
   return response;
 }
 export async function request<T>(

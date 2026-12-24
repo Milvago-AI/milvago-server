@@ -44,41 +44,56 @@ func TestDiscoveryApplicationAggregateKeyPages(t *testing.T) {
 		query               string
 		limit, start, count int
 	}{{"", 7, 0, 80}, {"app-07", 3, 70, 10}} {
-		after := ""
-		count := 0
-		for pageNumber := 0; pageNumber < 13; pageNumber++ {
-			raw, err := readDiscoveryApplications(ctx, tx, discoveryReadKey{organization: f.org, after: after, query: scenario.query, limit: scenario.limit}, discoveryAdditionalInventoryDevices(&Session{}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var page struct {
-				Items []struct {
-					ID                 string
-					Devices, Instances int
-				}
-				Next string `json:"next_cursor"`
-			}
-			if json.Unmarshal(raw, &page) != nil || len(page.Items) == 0 || len(page.Items) > scenario.limit {
-				t.Fatalf("invalid application page: %s", raw)
-			}
-			for _, item := range page.Items {
-				if item.ID != fmt.Sprintf("app-%03d", scenario.start+count) || item.Devices != 1 || item.Instances != 1 {
-					t.Fatalf("skipped, repeated, or expired application: %+v", item)
-				}
-				count++
-				after = item.ID
-			}
-			if page.Next == "" {
-				break
-			}
-			if page.Next != discoveryCursor(after) {
-				t.Fatal("cursor does not match last returned key")
-			}
-		}
+		count := walkDiscoveryApplicationPages(t, ctx, tx, discoveryReadKey{organization: f.org, query: scenario.query, limit: scenario.limit}, scenario.start)
 		if count != scenario.count {
 			t.Fatalf("incomplete bounded pages: %d, want %d", count, scenario.count)
 		}
 	}
+	foreign := seedForeignDiscoveryAggregate(t, f)
+	// The SQL organization argument is never sufficient to escape the transaction's tenant.
+	raw, err := readDiscoveryApplications(ctx, tx, discoveryReadKey{organization: foreign, limit: 50}, discoveryAdditionalInventoryDevices(&Session{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page struct{ Items []any }
+	if json.Unmarshal(raw, &page) != nil || len(page.Items) != 0 {
+		t.Fatal("aggregate crossed tenant scope")
+	}
+}
+
+// Follows the key cursor from the first page and returns how many applications it saw.
+func walkDiscoveryApplicationPages(t testing.TB, ctx context.Context, tx pgx.Tx, key discoveryReadKey, start int) int {
+	t.Helper()
+	after := ""
+	count := 0
+	for pageNumber := 0; pageNumber < 13; pageNumber++ {
+		key.after = after
+		raw, err := readDiscoveryApplications(ctx, tx, key, discoveryAdditionalInventoryDevices(&Session{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		page := decodeDiscoveryKeyPage(t, raw, key.limit)
+		for _, item := range page.Items {
+			if item.ID != fmt.Sprintf("app-%03d", start+count) || item.Devices != 1 || item.Instances != 1 {
+				t.Fatalf("skipped, repeated, or expired application: %+v", item)
+			}
+			count++
+			after = item.ID
+		}
+		if page.Next == "" {
+			break
+		}
+		if page.Next != discoveryCursor(after) {
+			t.Fatal("cursor does not match last returned key")
+		}
+	}
+	return count
+}
+
+// Commits an application that belongs to another organization and returns that organization.
+func seedForeignDiscoveryAggregate(t testing.TB, f *observabilityFixture) string {
+	t.Helper()
+	ctx := context.Background()
 	var foreign string
 	if err := f.admin.QueryRow(ctx, `INSERT INTO organizations(name,parent_id) VALUES('Synthetic aggregate tenant',$1) RETURNING id`, f.org).Scan(&foreign); err != nil {
 		t.Fatal(err)
@@ -104,15 +119,7 @@ func TestDiscoveryApplicationAggregateKeyPages(t *testing.T) {
 	if err := foreignTx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// The SQL organization argument is never sufficient to escape the transaction's tenant.
-	raw, err := readDiscoveryApplications(ctx, tx, discoveryReadKey{organization: foreign, limit: 50}, discoveryAdditionalInventoryDevices(&Session{}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var page struct{ Items []any }
-	if json.Unmarshal(raw, &page) != nil || len(page.Items) != 0 {
-		t.Fatal("aggregate crossed tenant scope")
-	}
+	return foreign
 }
 
 func (q *discoveryAggregateQueryCapture) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
@@ -122,6 +129,40 @@ func (q *discoveryAggregateQueryCapture) Query(ctx context.Context, sql string, 
 
 func TestDiscoveryApplicationAggregateDenseDevices(t *testing.T) {
 	f := newObservabilityFixture(t)
+	ctx := context.Background()
+	seedDenseDiscoveryAggregate(t, f)
+	tx, err := tenantTx(ctx, f.a.db, f.org)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	capture := &discoveryAggregateQueryCapture{Tx: tx}
+	key := discoveryReadKey{organization: f.org, limit: 50}
+	raw, err := readDiscoveryApplications(ctx, capture, key, discoveryAdditionalInventoryDevices(&Session{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page discoveryAggregatePage
+	if json.Unmarshal(raw, &page) != nil || len(page.Items) != 2 || page.Next != "" {
+		t.Fatalf("incorrect aggregate page: %s", raw)
+	}
+	requireDenseAggregateItems(t, page)
+	requireBoundedAggregatePlan(t, tx, capture)
+	verifyDiscoveryAggregateScenarios(t, tx, f.org)
+}
+
+type discoveryAggregatePage struct {
+	Items []struct {
+		ID                 string `json:"id"`
+		Devices, Instances int
+		States             []string
+	}
+	Next string `json:"next_cursor"`
+}
+
+// Two devices with 500 dense entities each, plus one guest, expired and unrelated facts.
+func seedDenseDiscoveryAggregate(t testing.TB, f *observabilityFixture) {
+	t.Helper()
 	ctx := context.Background()
 	devices := []string{}
 	for i := 0; i < 2; i++ {
@@ -158,28 +199,10 @@ func TestDiscoveryApplicationAggregateDenseDevices(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tx, err := tenantTx(ctx, f.a.db, f.org)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
-	capture := &discoveryAggregateQueryCapture{Tx: tx}
-	key := discoveryReadKey{organization: f.org, limit: 50}
-	raw, err := readDiscoveryApplications(ctx, capture, key, discoveryAdditionalInventoryDevices(&Session{}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var page struct {
-		Items []struct {
-			ID                 string `json:"id"`
-			Devices, Instances int
-			States             []string
-		}
-		Next string `json:"next_cursor"`
-	}
-	if json.Unmarshal(raw, &page) != nil || len(page.Items) != 2 || page.Next != "" {
-		t.Fatalf("incorrect aggregate page: %s", raw)
-	}
+}
+
+func requireDenseAggregateItems(t testing.TB, page discoveryAggregatePage) {
+	t.Helper()
 	item := page.Items[0]
 	if item.ID != "openclaw" || item.Devices != 2 || item.Instances != 1001 {
 		t.Fatalf("instance keys lost or duplicated: %+v", item)
@@ -194,14 +217,31 @@ func TestDiscoveryApplicationAggregateDenseDevices(t *testing.T) {
 	if page.Items[1].ID != "other-tool" || page.Items[1].Devices != 1 || page.Items[1].Instances != 1 {
 		t.Fatalf("separate application was merged: %+v", page.Items[1])
 	}
+}
+
+func requireBoundedAggregatePlan(t testing.TB, tx pgx.Tx, capture *discoveryAggregateQueryCapture) {
+	t.Helper()
 	var plan json.RawMessage
-	if err := tx.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+capture.sql, capture.args...).Scan(&plan); err != nil {
+	if err := tx.QueryRow(context.Background(), "EXPLAIN (ANALYZE, FORMAT JSON) "+capture.sql, capture.args...).Scan(&plan); err != nil {
 		t.Fatal(err)
 	}
 	var nodes any
 	if len(plan) > 128*1024 || json.Unmarshal(plan, &nodes) != nil {
 		t.Fatal("invalid bounded aggregate plan")
 	}
+	scanned, maxGroups := measureDiscoveryAggregatePlan(nodes)
+	// The page needs device aggregates, not an intermediate row per entity or
+	// another full fleet traversal merely to discover its application names.
+	if maxGroups > 4 {
+		t.Errorf("aggregate expanded dense entities into %.0f intermediate groups", maxGroups)
+	}
+	if scanned > 3000 {
+		t.Errorf("aggregate scanned %.0f identification rows for 2004 facts", scanned)
+	}
+}
+
+// Returns the identification rows scanned and the widest intermediate aggregate.
+func measureDiscoveryAggregatePlan(nodes any) (float64, float64) {
 	scanned, maxGroups := float64(0), float64(0)
 	var walk func(any)
 	walk = func(value any) {
@@ -225,14 +265,13 @@ func TestDiscoveryApplicationAggregateDenseDevices(t *testing.T) {
 		}
 	}
 	walk(nodes)
-	// The page needs device aggregates, not an intermediate row per entity or
-	// another full fleet traversal merely to discover its application names.
-	if maxGroups > 4 {
-		t.Errorf("aggregate expanded dense entities into %.0f intermediate groups", maxGroups)
-	}
-	if scanned > 3000 {
-		t.Errorf("aggregate scanned %.0f identification rows for 2004 facts", scanned)
-	}
+	return scanned, maxGroups
+}
+
+func verifyDiscoveryAggregateScenarios(t testing.TB, tx pgx.Tx, organization string) {
+	t.Helper()
+	ctx := context.Background()
+	var page discoveryAggregatePage
 	for _, scenario := range []struct {
 		after, query string
 		limit, items int
@@ -246,7 +285,7 @@ func TestDiscoveryApplicationAggregateDenseDevices(t *testing.T) {
 		{"", "retired", 50, 0, "", false},
 		{"", "' OR true --", 50, 0, "", false},
 	} {
-		raw, err := readDiscoveryApplications(ctx, tx, discoveryReadKey{organization: f.org, after: scenario.after, query: scenario.query, limit: scenario.limit}, discoveryAdditionalInventoryDevices(&Session{}))
+		raw, err := readDiscoveryApplications(ctx, tx, discoveryReadKey{organization: organization, after: scenario.after, query: scenario.query, limit: scenario.limit}, discoveryAdditionalInventoryDevices(&Session{}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -259,4 +298,21 @@ func TestDiscoveryApplicationAggregateDenseDevices(t *testing.T) {
 			t.Fatalf("wrong page: %+v: %s", scenario, raw)
 		}
 	}
+}
+
+type discoveryKeyPage struct {
+	Items []struct {
+		ID                 string
+		Devices, Instances int
+	}
+	Next string `json:"next_cursor"`
+}
+
+func decodeDiscoveryKeyPage(t testing.TB, raw []byte, limit int) discoveryKeyPage {
+	t.Helper()
+	var page discoveryKeyPage
+	if json.Unmarshal(raw, &page) != nil || len(page.Items) == 0 || len(page.Items) > limit {
+		t.Fatalf("invalid application page: %s", raw)
+	}
+	return page
 }

@@ -124,8 +124,8 @@ func dlpTargetDevicePredicate(kind, id string, policy DLPPolicy) (string, []any)
 }
 
 func closeUnqualifiedNativeDLP(config map[string]json.RawMessage) error {
-	var services []map[string]any
 	if raw := config["native_services"]; len(raw) > 0 {
+		var services []map[string]any
 		if json.Unmarshal(raw, &services) != nil {
 			return bad("Invalid native service policy.")
 		}
@@ -135,21 +135,26 @@ func closeUnqualifiedNativeDLP(config map[string]json.RawMessage) error {
 			}
 		}
 		config["native_services"] = dlpJSON(services)
-	} else {
-		// Older installed clients share the website service projection.
-		var web []map[string]any
-		if json.Unmarshal(config["services"], &web) != nil {
-			return bad("Invalid service policy.")
-		}
-		for _, service := range web {
-			if service["enabled"] == true {
-				service["mode"] = "block"
-				delete(service, "redirect_url")
-			}
-		}
-		config["services"] = dlpJSON(web)
+	} else if err := blockSharedDLPServices(config); err != nil {
+		return err
 	}
 	config["dlp_native_unavailable"] = dlpJSON(true)
+	return nil
+}
+
+// Older installed clients share the website service projection.
+func blockSharedDLPServices(config map[string]json.RawMessage) error {
+	var web []map[string]any
+	if json.Unmarshal(config["services"], &web) != nil {
+		return bad("Invalid service policy.")
+	}
+	for _, service := range web {
+		if service["enabled"] == true {
+			service["mode"] = "block"
+			delete(service, "redirect_url")
+		}
+	}
+	config["services"] = dlpJSON(web)
 	return nil
 }
 

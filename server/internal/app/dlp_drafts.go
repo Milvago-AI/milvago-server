@@ -23,18 +23,21 @@ func initializeDrafts(ctx context.Context, tx pgx.Tx, role string) error {
 }
 func (a *App) registerDraftRoutes() {
 	for _, base := range []string{"/api/dlp/draft", "/api/devices/{id}/dlp/draft", "/api/groups/{id}/dlp/draft"} {
-		a.console("GET "+base, "dlp.read", a.draft)
-		a.console("PUT "+base, "dlp.manage", a.draft)
+		a.console("GET "+base, permDLPRead, a.draft)
+		a.console("PUT "+base, permDLPManage, a.draft)
 		a.console("POST "+base+"/publish", "dlp.publish", a.draft)
 	}
 }
+
+var errDLPDraftConflict = apiError{409, "revision_conflict", "Reload the policy and draft."}
+
 func (a *App) draft(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	domain, kind, id, err := dlpScope(r, s)
 	if err != nil {
 		return err
 	}
 	ctx := r.Context()
-	if !hasPermission(s.Permissions, "dlp.read") {
+	if !hasPermission(s.Permissions, permDLPRead) {
 		return forbidden()
 	}
 	var version string
@@ -57,32 +60,8 @@ func (a *App) draft(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessio
 		reply(w, 200, map[string]any{"version": version, "draft": json.RawMessage(raw)})
 		return nil
 	}
-	conflict := apiError{409, "revision_conflict", "Reload the policy and draft."}
 	if r.Method == http.MethodPost {
-		var input struct {
-			Version string `json:"version"`
-		}
-		if err = decode(w, r, &input); err != nil {
-			return err
-		}
-		if version == "" || version != input.Version {
-			return conflict
-		}
-		var body dlpUpdate
-		if err = json.Unmarshal(raw, &body); err != nil {
-			return err
-		}
-		tag, err := tx.Exec(ctx, "DELETE FROM dlp_drafts WHERE organization_id=$1 AND domain=$2 AND kind=$3 AND scope_id=$4 AND version=$5", s.OrganizationID, domain, kind, id, version)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return conflict
-		}
-		if err = audit(ctx, tx, s.OrganizationID, s.UserID, "dlp.publish", id); err != nil {
-			return err
-		}
-		return a.applyDLPUpdate(w, r, tx, s, body)
+		return a.publishDraft(w, r, tx, s, dlpScopeKey{domain, kind, id}, version, raw)
 	}
 	var input struct {
 		Version string    `json:"version"`
@@ -92,11 +71,11 @@ func (a *App) draft(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessio
 		return err
 	}
 	if version != input.Version {
-		return conflict
+		return errDLPDraftConflict
 	}
 	body := input.Draft
 	if body.Revision != active.Revision {
-		return conflict
+		return errDLPDraftConflict
 	}
 	if body.Policy.Domain != domain {
 		return bad("Invalid policy domain.")
@@ -115,7 +94,7 @@ func (a *App) draft(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessio
  ON CONFLICT(organization_id,domain,kind,scope_id) DO UPDATE SET body=excluded.body,version=gen_random_uuid()
  WHERE dlp_drafts.version::text=$6 RETURNING version::text`, s.OrganizationID, domain, kind, id, raw, version).Scan(&version)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return conflict
+		return errDLPDraftConflict
 	}
 	if err != nil {
 		return err
@@ -128,6 +107,33 @@ func (a *App) draft(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessio
 	}
 	reply(w, 200, map[string]any{"version": version, "draft": body})
 	return nil
+}
+
+func (a *App) publishDraft(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session, scope dlpScopeKey, version string, raw []byte) error {
+	var input struct {
+		Version string `json:"version"`
+	}
+	if err := decode(w, r, &input); err != nil {
+		return err
+	}
+	if version == "" || version != input.Version {
+		return errDLPDraftConflict
+	}
+	var body dlpUpdate
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(r.Context(), "DELETE FROM dlp_drafts WHERE organization_id=$1 AND domain=$2 AND kind=$3 AND scope_id=$4 AND version=$5", s.OrganizationID, scope.domain, scope.kind, scope.id, version)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errDLPDraftConflict
+	}
+	if err = audit(r.Context(), tx, s.OrganizationID, s.UserID, "dlp.publish", scope.id); err != nil {
+		return err
+	}
+	return a.applyDLPUpdate(w, r, tx, s, body)
 }
 
 type dlpUpdate struct {

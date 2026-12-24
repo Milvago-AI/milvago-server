@@ -7,6 +7,9 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// dlpScopeKey addresses the settings row of one scope inside the current organization.
+type dlpScopeKey struct{ domain, kind, id string }
+
 func readDLPDefaultRules(ctx context.Context, tx pgx.Tx, domain, kind, id string) ([]string, error) {
 	ids := []string{}
 	var raw []byte
@@ -24,9 +27,9 @@ func readDLPDefaultRules(ctx context.Context, tx pgx.Tx, domain, kind, id string
 }
 
 // Default provenance belongs to the stored scope, never to a client flag or ID prefix.
-func protectDLPDefaultRules(ctx context.Context, tx pgx.Tx, domain, kind, id string, old DLPSettings, next DLPPolicy, inherited bool) (DLPPolicy, []string, bool, error) {
+func protectDLPDefaultRules(ctx context.Context, tx pgx.Tx, scope dlpScopeKey, old DLPSettings, next DLPPolicy, inherited bool) (DLPPolicy, []string, bool, error) {
 	var raw, idsRaw []byte
-	err := tx.QueryRow(ctx, `SELECT policy,default_rule_ids FROM dlp_settings WHERE domain=$1 AND scope_kind=$2 AND scope_id=$3`, domain, kind, id).Scan(&raw, &idsRaw)
+	err := tx.QueryRow(ctx, `SELECT policy,default_rule_ids FROM dlp_settings WHERE domain=$1 AND scope_kind=$2 AND scope_id=$3`, scope.domain, scope.kind, scope.id).Scan(&raw, &idsRaw)
 	exists := err == nil
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return next, nil, false, err
@@ -49,23 +52,31 @@ func protectDLPDefaultRules(ctx context.Context, tx pgx.Tx, domain, kind, id str
 		}
 		return stored, ids, true, nil
 	}
+	ids, err = adoptDLPDefaultRules(ids, old.DefaultRuleIDs, next.Rules)
+	if err != nil {
+		return next, nil, false, err
+	}
+	return next, ids, false, nil
+}
+
+func adoptDLPDefaultRules(ids, source []string, rules []DLPRule) ([]string, error) {
 	remaining := map[string]bool{}
-	for _, rule := range next.Rules {
+	for _, rule := range rules {
 		remaining[rule.ID] = true
 	}
 	protected := map[string]bool{}
 	for _, id := range ids {
 		if !remaining[id] {
-			return next, nil, false, apiError{409, "dlp_default_rule_protected", "Default DLP rules cannot be deleted. Disable them instead."}
+			return nil, apiError{409, "dlp_default_rule_protected", "Default DLP rules cannot be deleted. Disable them instead."}
 		}
 		protected[id] = true
 	}
 	// A new local copy may adopt defaults from the effective source policy.
-	for _, id := range old.DefaultRuleIDs {
+	for _, id := range source {
 		if remaining[id] && !protected[id] {
 			ids = append(ids, id)
 			protected[id] = true
 		}
 	}
-	return next, ids, false, nil
+	return ids, nil
 }

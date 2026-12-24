@@ -38,22 +38,21 @@ func migrateLegacyDLP(config ShadowConfig) DLPPolicy {
 	for _, category := range config.Privacy.Types {
 		id := "legacy-mask-" + category
 		policy.Detectors = append(policy.Detectors, DLPDetector{ID: id, Name: category, Definition: dlpJSON(map[string]any{"kind": "builtin", "category": category})})
-		mode := "off"
-		if config.Privacy.Enabled {
-			mode = "active"
-		}
-		makeRule(id, "Mask "+category, id, mode, map[string]any{"action": "mask", "detector": id, "label": upperDLP(category)}, config.Privacy.Review)
+		makeRule(id, "Mask "+category, id, legacyDLPMode(config.Privacy.Enabled), map[string]any{"action": "mask", "detector": id, "label": upperDLP(category)}, config.Privacy.Review)
 	}
 	for index, custom := range config.Privacy.CustomRules {
 		id := fmt.Sprintf("legacy-custom-%d", index+1)
 		policy.Detectors = append(policy.Detectors, DLPDetector{ID: id, Name: custom.Label, Definition: dlpJSON(map[string]any{"kind": "regex", "pattern": custom.Pattern, "ignore_case": custom.CaseInsensitive})})
-		mode := "off"
-		if custom.Enabled && config.Privacy.Enabled {
-			mode = "active"
-		}
-		makeRule(id, custom.Label, id, mode, map[string]any{"action": "mask", "detector": id, "label": custom.Label}, config.Privacy.Review)
+		makeRule(id, custom.Label, id, legacyDLPMode(custom.Enabled && config.Privacy.Enabled), map[string]any{"action": "mask", "detector": id, "label": custom.Label}, config.Privacy.Review)
 	}
 	return withDefaultDLPDetectors(policy)
+}
+
+func legacyDLPMode(enabled bool) string {
+	if enabled {
+		return "active"
+	}
+	return "off"
 }
 
 func upperDLP(value string) string {

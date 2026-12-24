@@ -1181,6 +1181,51 @@ func (a *App) privateDeviceRows(r *http.Request, tx pgx.Tx, s *Session, f privat
 	return page.items, page.total, nil
 }
 
+// describePrivateDevice adds what only the view of a single device shows.
+func (a *App) describePrivateDevice(r *http.Request, tx pgx.Tx, s *Session, id string, item map[string]any) error {
+	if item["status"] == "approved" && a.config.channel != nil && !s.pinned() && hasPermission(s.Permissions, "devices.approve") && hasPermission(s.Permissions, "devices.revoke") {
+		var bound bool
+		if err := tx.QueryRow(r.Context(), "SELECT active_cert_sha384 IS NOT NULL FROM devices WHERE organization_id=$1 AND id=$2", s.OrganizationID, id).Scan(&bound); err != nil {
+			return err
+		}
+		if bound {
+			item["certificate_recovery"] = true
+		}
+	}
+	if item["platform"] != "macos" || requireIndividual(r) != nil {
+		return nil
+	}
+	versions, err := macOSBrowserVersions(r.Context(), tx, s.OrganizationID, id)
+	if err != nil {
+		return err
+	}
+	item["browser_versions"] = versions
+	if item["status"] != "approved" {
+		return nil
+	}
+	return a.describeOfferedVersion(r, tx, s.OrganizationID, id, item)
+}
+
+func (a *App) describeOfferedVersion(r *http.Request, tx pgx.Tx, org, id string, item map[string]any) error {
+	_, m, offered, err := a.applicableUpdate(r, tx, org, id)
+	if err != nil {
+		var unavailable apiError
+		if !errors.As(err, &unavailable) || unavailable.code != "release_invalid" {
+			return err
+		}
+	}
+	if !offered {
+		return nil
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		return err
+	}
+	if a.verifyMacOSUpdate(r.Context(), m, io.Discard) == nil {
+		item["offered_version"] = m.Version
+	}
+	return nil
+}
+
 func (a *App) privateDevices(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	f, e := parsePrivateDeviceFilter(r)
 	if e != nil {
@@ -1216,37 +1261,9 @@ func (a *App) privateDevices(w http.ResponseWriter, r *http.Request, tx pgx.Tx, 
 	if e != nil {
 		return e
 	}
-	if deviceID != "" && len(items) == 1 && items[0]["status"] == "approved" && a.config.channel != nil && !s.pinned() && hasPermission(s.Permissions, "devices.approve") && hasPermission(s.Permissions, "devices.revoke") {
-		var bound bool
-		if err := tx.QueryRow(r.Context(), "SELECT active_cert_sha384 IS NOT NULL FROM devices WHERE organization_id=$1 AND id=$2", s.OrganizationID, deviceID).Scan(&bound); err != nil {
-			return err
-		}
-		if bound {
-			items[0]["certificate_recovery"] = true
-		}
-	}
-	if deviceID != "" && len(items) == 1 && items[0]["platform"] == "macos" && requireIndividual(r) == nil {
-		versions, err := macOSBrowserVersions(r.Context(), tx, s.OrganizationID, deviceID)
-		if err != nil {
-			return err
-		}
-		items[0]["browser_versions"] = versions
-		if items[0]["status"] == "approved" {
-			_, m, offered, err := a.applicableUpdate(r, tx, s.OrganizationID, deviceID)
-			if err != nil {
-				var unavailable apiError
-				if !errors.As(err, &unavailable) || unavailable.code != "release_invalid" {
-					return err
-				}
-			}
-			if offered {
-				if err := tx.Commit(r.Context()); err != nil {
-					return err
-				}
-			}
-			if offered && a.verifyMacOSUpdate(r.Context(), m, io.Discard) == nil {
-				items[0]["offered_version"] = m.Version
-			}
+	if deviceID != "" && len(items) == 1 {
+		if e = a.describePrivateDevice(r, tx, s, deviceID, items[0]); e != nil {
+			return e
 		}
 	}
 	reply(w, 200, map[string]any{"items": items, "total": total, "fleet": fleet, "pending": pending, "limit": limit, "offset": offset, "platforms": platforms})

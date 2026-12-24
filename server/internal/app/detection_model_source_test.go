@@ -47,15 +47,7 @@ func TestDetectionNetworkModelSource(t *testing.T) {
 			if !tc.ok {
 				return
 			}
-			out, e := json.Marshal(c)
-			if e != nil {
-				t.Fatal(e)
-			}
-			for _, key := range []string{"form_field", "model_header", "model_map"} {
-				if bytes.Contains(out, []byte(key)) != strings.Contains(tc.rule, key) {
-					t.Fatalf("%s must travel exactly when named: %s", key, out)
-				}
-			}
+			requireModelSourceFields(t, c, tc.rule)
 		})
 	}
 	t.Run("a header needs the path that reads it", func(t *testing.T) {
@@ -90,5 +82,18 @@ func TestDetectionModelMapIsNotSharedThroughCopies(t *testing.T) {
 	}
 	if got := again.Providers[0].Network[0].ModelMap["0123456789abcdef"]; got != "synthetic-fast" {
 		t.Fatalf("a write through a copy reached the memo: %q", got)
+	}
+}
+
+func requireModelSourceFields(t testing.TB, c DetectionContent, rule string) {
+	t.Helper()
+	out, e := json.Marshal(c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, key := range []string{"form_field", "model_header", "model_map"} {
+		if bytes.Contains(out, []byte(key)) != strings.Contains(rule, key) {
+			t.Fatalf("%s must travel exactly when named: %s", key, out)
+		}
 	}
 }

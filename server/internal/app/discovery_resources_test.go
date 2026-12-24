@@ -10,16 +10,7 @@ import (
 )
 
 func TestDiscoveryWASMInstancesRemainBoundedOnSuccessAndFailure(t *testing.T) {
-	entities := []any{}
-	matches := []any{}
-	for n := 0; n < 100; n++ {
-		id := discoveryCursor("synthetic", string(rune('a'+n)))
-		entities = append(entities, map[string]any{"id": id, "kind": "process"})
-		matches = append(matches, map[string]any{"entity_id": id, "application_id": "openclaw", "signature_id": "openclaw.process", "signature_revision": 1, "state": "executed", "evidence": []any{map[string]any{"fact_id": id, "source": "host_process", "observed_at": 1, "fields": []string{"executable"}}}})
-	}
-	report := map[string]any{"version": 1, "scope": "endpoint", "sequence": 1, "catalog_revision": discoveryFixtureCatalogRevision, "settings_revision": 1, "run_id": nil, "page": 0, "pages": 1, "observed_at": 1, "complete": false, "entities": entities, "relations": []any{}, "coverage": []any{}, "result": map[string]any{"identifications": matches, "communications": []any{}, "evaluated_facts": 100, "unknown_conditions": 0}}
-	valid := map[string]any{"op": "validate_report", "catalog": json.RawMessage(discoveryFactory), "report": report}
-	invalid := map[string]any{"op": "validate_report", "catalog": json.RawMessage(discoveryFactory), "report": map[string]any{"version": "data:image/png"}}
+	valid, invalid := discoveryResourceRequests()
 	exercise := func() error { return discoveryEngine(context.Background(), valid, nil) }
 	for n := 0; n < 32; n++ {
 		if err := exercise(); err != nil {
@@ -41,16 +32,7 @@ func TestDiscoveryWASMInstancesRemainBoundedOnSuccessAndFailure(t *testing.T) {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
-				for n := 0; n < 80; n++ {
-					if err := exercise(); err != nil {
-						failures <- err
-						return
-					}
-					if discoveryEngine(context.Background(), invalid, nil) == nil {
-						failures <- bad("Invalid report succeeded during repetition.")
-						return
-					}
-				}
+				repeatDiscoveryEvaluations(exercise, invalid, failures)
 			}()
 		}
 		workers.Wait()
@@ -78,6 +60,39 @@ func TestDiscoveryWASMInstancesRemainBoundedOnSuccessAndFailure(t *testing.T) {
 	if runtime.NumGoroutine() > goroutines+4 {
 		t.Fatal("evaluation goroutines accumulated")
 	}
+	requireNoDescriptorGrowth(t, descriptors, descriptorErr)
+}
+
+func discoveryResourceRequests() (map[string]any, map[string]any) {
+	entities := []any{}
+	matches := []any{}
+	for n := 0; n < 100; n++ {
+		id := discoveryCursor("synthetic", string(rune('a'+n)))
+		entities = append(entities, map[string]any{"id": id, "kind": "process"})
+		matches = append(matches, map[string]any{"entity_id": id, "application_id": "openclaw", "signature_id": "openclaw.process", "signature_revision": 1, "state": "executed", "evidence": []any{map[string]any{"fact_id": id, "source": "host_process", "observed_at": 1, "fields": []string{"executable"}}}})
+	}
+	report := map[string]any{"version": 1, "scope": "endpoint", "sequence": 1, "catalog_revision": discoveryFixtureCatalogRevision, "settings_revision": 1, "run_id": nil, "page": 0, "pages": 1, "observed_at": 1, "complete": false, "entities": entities, "relations": []any{}, "coverage": []any{}, "result": map[string]any{"identifications": matches, "communications": []any{}, "evaluated_facts": 100, "unknown_conditions": 0}}
+	valid := map[string]any{"op": "validate_report", "catalog": json.RawMessage(discoveryFactory), "report": report}
+	invalid := map[string]any{"op": "validate_report", "catalog": json.RawMessage(discoveryFactory), "report": map[string]any{"version": "data:image/png"}}
+	return valid, invalid
+}
+
+// Runs on a worker goroutine, so it reports the first failure instead of failing the test itself.
+func repeatDiscoveryEvaluations(exercise func() error, invalid map[string]any, failures chan<- error) {
+	for n := 0; n < 80; n++ {
+		if err := exercise(); err != nil {
+			failures <- err
+			return
+		}
+		if discoveryEngine(context.Background(), invalid, nil) == nil {
+			failures <- bad("Invalid report succeeded during repetition.")
+			return
+		}
+	}
+}
+
+func requireNoDescriptorGrowth(t testing.TB, descriptors []os.DirEntry, descriptorErr error) {
+	t.Helper()
 	if descriptorErr == nil {
 		after, err := os.ReadDir("/proc/self/fd")
 		if err != nil {

@@ -26,6 +26,8 @@ func (a *App) loginDeviceTrust(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+var errLoginExpired = apiError{401, "login_expired", "The login attempt has expired."}
+
 func (a *App) recordLoginDeviceTrust(w http.ResponseWriter, r *http.Request) error {
 	if a.config.DemoReadOnly || r.Header.Get("Authorization") != "" {
 		return forbidden()
@@ -42,12 +44,12 @@ func (a *App) recordLoginDeviceTrust(w http.ResponseWriter, r *http.Request) err
 	cookie, e := r.Cookie(a.cookieName("login"))
 	state := r.URL.Query().Get("state")
 	if e != nil || len(cookie.Value) != 43 || len(state) != 43 {
-		return apiError{401, "login_expired", "The login attempt has expired."}
+		return errLoginExpired
 	}
 	var allowed, remember bool
 	e = a.db.QueryRow(r.Context(), `SELECT allow_trusted_device,remember_device FROM login_attempts WHERE state_hash=$1 AND binding_hash=$2 AND expires_at>now() AND association_device IS NULL`, hash(state), hash(cookie.Value)).Scan(&allowed, &remember)
 	if errors.Is(e, pgx.ErrNoRows) {
-		return apiError{401, "login_expired", "The login attempt has expired."}
+		return errLoginExpired
 	}
 	if e != nil {
 		return e
@@ -74,7 +76,7 @@ func (a *App) recordLoginDeviceTrust(w http.ResponseWriter, r *http.Request) err
 		return e
 	}
 	if result.RowsAffected() != 1 {
-		return apiError{401, "login_expired", "The login attempt has expired."}
+		return errLoginExpired
 	}
 	reply(w, 200, map[string]bool{"remember": body.Remember})
 	return nil

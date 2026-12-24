@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type discoveryEvidence struct {
@@ -222,11 +224,8 @@ func (a *App) ingestDiscoveryReportRequest(w http.ResponseWriter, r *http.Reques
 	defer current.tx.Rollback(r.Context())
 	// A successful validation applies only to its exact immutable catalog, even
 	// when the catalog publisher has retained an earlier numeric revision.
-	if initial.completedReplay && !current.completedReplay {
-		return apiError{409, "run_not_active", "This collection is no longer active."}
-	}
-	if current.organization != initial.organization || current.device != initial.device || !bytes.Equal(current.catalog, validatedCatalog) {
-		return apiError{409, "revision_conflict", "Refresh discovery authorization."}
+	if err = initial.requireUnchanged(current, validatedCatalog); err != nil {
+		return err
 	}
 	tx, org, device := current.tx, current.organization, current.device
 	now := time.Now().Unix()
@@ -253,51 +252,19 @@ func (a *App) ingestDiscoveryReportRequest(w http.ResponseWriter, r *http.Reques
 	if scopes >= 32 {
 		return rejectDiscoveryCapacity(r, tx, org, device, report.Sequence)
 	}
-	if _, err = tx.Exec(r.Context(), `INSERT INTO discovery_scans(organization_id,device_id,scope,sequence,pages,observed_at,complete) VALUES($1,$2,$3,$4,$5,to_timestamp($6),$7) ON CONFLICT DO NOTHING`, org, device, report.Scope, report.Sequence, report.Pages, report.ObservedAt, report.Complete); err != nil {
+	hashes, err := openDiscoveryScan(r.Context(), tx, org, device, &report)
+	if err != nil {
 		return err
-	}
-	var sequence int64
-	var pages int
-	var observed time.Time
-	var complete bool
-	var hashes map[string]string
-	if err = tx.QueryRow(r.Context(), `SELECT sequence,pages,observed_at,complete,page_hashes FROM discovery_scans WHERE organization_id=$1 AND device_id=$2 AND scope=$3 FOR UPDATE`, org, device, report.Scope).Scan(&sequence, &pages, &observed, &complete, &hashes); err != nil {
-		return err
-	}
-	if sequence > report.Sequence {
-		return apiError{409, "stale_snapshot", "A newer discovery snapshot already exists."}
-	}
-	if sequence < report.Sequence {
-		if _, err = tx.Exec(r.Context(), `UPDATE discovery_scans SET sequence=$4,pages=$5,observed_at=to_timestamp($6),complete=$7,received_pages='{}',page_hashes='{}',finalized=false,updated_at=now() WHERE organization_id=$1 AND device_id=$2 AND scope=$3`, org, device, report.Scope, report.Sequence, report.Pages, report.ObservedAt, report.Complete); err != nil {
-			return err
-		}
-		hashes = map[string]string{}
-	} else if pages != report.Pages || observed.Unix() != report.ObservedAt || complete != report.Complete {
-		return apiError{409, "snapshot_conflict", "Discovery snapshot metadata changed."}
 	}
 	page := strconv.Itoa(report.Page)
 	if previous, ok := hashes[page]; ok {
 		if previous != hash {
 			return apiError{409, "snapshot_conflict", "Discovery page changed during retry."}
 		}
-		if err = a.captureDiscoveryObservation(r.Context(), tx, org, device, raw, report.ObservedAt); err != nil {
-			return err
-		}
-		// The admission charge can precede the original page's uncertain commit.
-		// Commit the credential/scan row locks after rereading its receipt, so
-		// synchronous replication also gates this acknowledgement's WAL.
-		if err = tx.Commit(r.Context()); err != nil {
-			return err
-		}
-		reply(w, 200, map[string]bool{"ok": true, "duplicate": true})
-		return nil
+		return a.acknowledgeDiscoveryRetry(w, r, tx, org, device, raw, report.ObservedAt)
 	}
 	if err = a.storeDiscoveryReport(r, tx, org, device, &report); err != nil {
-		var capacity apiError
-		if errors.As(err, &capacity) && capacity.code == "discovery_capacity" {
-			return rejectDiscoveryCapacity(r, tx, org, device, report.Sequence)
-		}
-		return err
+		return discoveryStorageFailure(r, tx, org, device, report.Sequence, err)
 	}
 	if err = a.captureDiscoveryObservation(r.Context(), tx, org, device, raw, report.ObservedAt); err != nil {
 		return err
@@ -308,25 +275,8 @@ func (a *App) ingestDiscoveryReportRequest(w http.ResponseWriter, r *http.Reques
 		return err
 	}
 	if len(hashes) == report.Pages {
-		if !report.Complete {
-			if err = reconcileDiscoveryProcessSources(r, tx, org, device, &report); err != nil {
-				return err
-			}
-		}
-		if report.Complete {
-			for _, table := range []string{"discovery_identifications", "discovery_relations", "discovery_communications"} {
-				if _, err = tx.Exec(r.Context(), `DELETE FROM `+table+` WHERE organization_id=$1 AND device_id=$2 AND scope=$3 AND sequence<$4`, org, device, report.Scope, report.Sequence); err != nil {
-					return err
-				}
-			}
-			if _, err = tx.Exec(r.Context(), `DELETE FROM discovery_entities WHERE organization_id=$1 AND device_id=$2 AND scope=$3 AND sequence<$4`, org, device, report.Scope, report.Sequence); err != nil {
-				return err
-			}
-		}
-		if report.RunID != nil {
-			if _, err = tx.Exec(r.Context(), `UPDATE discovery_runs SET status='completed' WHERE organization_id=$1 AND device_id=$2 AND id=$3 AND status='running'`, org, device, *report.RunID); err != nil {
-				return err
-			}
+		if err = finalizeDiscoveryReport(r, tx, org, device, &report); err != nil {
+			return err
 		}
 	}
 	if err = tx.Commit(r.Context()); err != nil {
@@ -334,4 +284,82 @@ func (a *App) ingestDiscoveryReportRequest(w http.ResponseWriter, r *http.Reques
 	}
 	reply(w, 200, map[string]bool{"ok": true})
 	return nil
+}
+
+// Validation ran without the locks, so only the exact state it read may proceed.
+func (initial *discoveryReportAuthority) requireUnchanged(current *discoveryReportAuthority, validatedCatalog json.RawMessage) error {
+	if initial.completedReplay && !current.completedReplay {
+		return apiError{409, "run_not_active", "This collection is no longer active."}
+	}
+	if current.organization != initial.organization || current.device != initial.device || !bytes.Equal(current.catalog, validatedCatalog) {
+		return apiError{409, "revision_conflict", "Refresh discovery authorization."}
+	}
+	return nil
+}
+
+// openDiscoveryScan locks the snapshot this page belongs to, starting it when it is
+// newer than the stored one, and returns the digests of the pages already received.
+func openDiscoveryScan(ctx context.Context, tx pgx.Tx, org, device string, report *discoveryReport) (map[string]string, error) {
+	if _, err := tx.Exec(ctx, `INSERT INTO discovery_scans(organization_id,device_id,scope,sequence,pages,observed_at,complete) VALUES($1,$2,$3,$4,$5,to_timestamp($6),$7) ON CONFLICT DO NOTHING`, org, device, report.Scope, report.Sequence, report.Pages, report.ObservedAt, report.Complete); err != nil {
+		return nil, err
+	}
+	var sequence int64
+	var pages int
+	var observed time.Time
+	var complete bool
+	var hashes map[string]string
+	if err := tx.QueryRow(ctx, `SELECT sequence,pages,observed_at,complete,page_hashes FROM discovery_scans WHERE organization_id=$1 AND device_id=$2 AND scope=$3 FOR UPDATE`, org, device, report.Scope).Scan(&sequence, &pages, &observed, &complete, &hashes); err != nil {
+		return nil, err
+	}
+	if sequence > report.Sequence {
+		return nil, apiError{409, "stale_snapshot", "A newer discovery snapshot already exists."}
+	}
+	if sequence < report.Sequence {
+		_, err := tx.Exec(ctx, `UPDATE discovery_scans SET sequence=$4,pages=$5,observed_at=to_timestamp($6),complete=$7,received_pages='{}',page_hashes='{}',finalized=false,updated_at=now() WHERE organization_id=$1 AND device_id=$2 AND scope=$3`, org, device, report.Scope, report.Sequence, report.Pages, report.ObservedAt, report.Complete)
+		return map[string]string{}, err
+	}
+	if pages != report.Pages || observed.Unix() != report.ObservedAt || complete != report.Complete {
+		return nil, apiError{409, "snapshot_conflict", "Discovery snapshot metadata changed."}
+	}
+	return hashes, nil
+}
+
+func discoveryStorageFailure(r *http.Request, tx pgx.Tx, org, device string, sequence int64, err error) error {
+	var capacity apiError
+	if errors.As(err, &capacity) && capacity.code == "discovery_capacity" {
+		return rejectDiscoveryCapacity(r, tx, org, device, sequence)
+	}
+	return err
+}
+
+func (a *App) acknowledgeDiscoveryRetry(w http.ResponseWriter, r *http.Request, tx pgx.Tx, org, device string, raw []byte, observedAt int64) error {
+	if err := a.captureDiscoveryObservation(r.Context(), tx, org, device, raw, observedAt); err != nil {
+		return err
+	}
+	// The admission charge can precede the original page's uncertain commit.
+	// Commit the credential/scan row locks after rereading its receipt, so
+	// synchronous replication also gates this acknowledgement's WAL.
+	if err := tx.Commit(r.Context()); err != nil {
+		return err
+	}
+	reply(w, 200, map[string]bool{"ok": true, "duplicate": true})
+	return nil
+}
+
+// finalizeDiscoveryReport retires what the last page of a snapshot no longer reports.
+func finalizeDiscoveryReport(r *http.Request, tx pgx.Tx, org, device string, report *discoveryReport) error {
+	if report.Complete {
+		for _, table := range []string{"discovery_identifications", "discovery_relations", "discovery_communications", "discovery_entities"} {
+			if _, err := tx.Exec(r.Context(), `DELETE FROM `+table+` WHERE organization_id=$1 AND device_id=$2 AND scope=$3 AND sequence<$4`, org, device, report.Scope, report.Sequence); err != nil {
+				return err
+			}
+		}
+	} else if err := reconcileDiscoveryProcessSources(r, tx, org, device, report); err != nil {
+		return err
+	}
+	if report.RunID == nil {
+		return nil
+	}
+	_, err := tx.Exec(r.Context(), `UPDATE discovery_runs SET status='completed' WHERE organization_id=$1 AND device_id=$2 AND id=$3 AND status='running'`, org, device, *report.RunID)
+	return err
 }

@@ -44,19 +44,7 @@ func TestDiscoveryFingerprintMemoMatchesLegacyDerivation(t *testing.T) {
 		``, `{`, `{"revision":}`, `{"number":01}`, `{"text":"\uZZZZ"}`,
 	} {
 		t.Run(fmt.Sprintf("case-%d", index), func(t *testing.T) {
-			var cache discoveryFingerprintCache
-			for _, revision := range []int64{-1, 0, 700, 1<<63 - 1} {
-				want, wantErr := legacyDiscoveryFingerprint(revision, configuration, json.RawMessage(catalog))
-				for range 2 {
-					got, err := cache.fingerprint("tenant-a", revision, configuration, json.RawMessage(catalog))
-					if (err == nil) != (wantErr == nil) || got != want {
-						t.Fatalf("memo changed legacy fingerprint or acceptance: got %q/%v, want %q/%v", got, err, want, wantErr)
-					}
-					if err != nil && err.Error() != wantErr.Error() {
-						t.Fatal("memo changed legacy error", err, wantErr)
-					}
-				}
-			}
+			requireFingerprintMatchesLegacy(t, configuration, catalog)
 		})
 	}
 }
@@ -82,24 +70,7 @@ func TestDiscoveryFingerprintMemoKeysEveryEffectiveInputAndTenant(t *testing.T) 
 	}
 	for index := range 8 {
 		next := configuration
-		switch index {
-		case 0:
-			next.Host = false
-		case 1:
-			next.Containers = true
-		case 2:
-			next.VirtualMachines = true
-		case 3:
-			next.GuestRead = true
-		case 4:
-			next.GuestExecute = true
-		case 5:
-			next.HTTP = true
-		case 6:
-			next.Network = true
-		case 7:
-			next.IntervalSeconds = 301
-		}
+		changeDiscoverySetting(&next, index)
 		variants = append(variants, variant{"tenant-a", 700, next, catalog, false})
 	}
 	variants = append(variants,
@@ -152,19 +123,7 @@ func TestDiscoveryFingerprintMemoDoesNotRememberFailuresAndBoundsEntries(t *test
 	if len(cache.entries) != discoveryFingerprintCacheEntries {
 		t.Fatal("memo did not retain its bounded completed entries")
 	}
-	var evicted json.RawMessage
-	for _, input := range inputs {
-		retained := false
-		for key := range cache.entries {
-			if key.catalog == sha256.Sum256(input) {
-				retained = true
-			}
-		}
-		if !retained {
-			evicted = input
-			break
-		}
-	}
+	evicted := evictedFingerprintInput(&cache, inputs)
 	if evicted == nil {
 		t.Fatal("overflow never evicted a completed entry")
 	}
@@ -207,4 +166,60 @@ func TestDiscoveryFingerprintMemoConcurrentMissesRemainPureAndBounded(t *testing
 	if len(cache.entries) > discoveryFingerprintCacheEntries {
 		t.Fatal("concurrent completions exceeded the memo bound")
 	}
+}
+
+func requireFingerprintMatchesLegacy(t testing.TB, configuration DiscoverySettings, catalog string) {
+	t.Helper()
+	var cache discoveryFingerprintCache
+	for _, revision := range []int64{-1, 0, 700, 1<<63 - 1} {
+		want, wantErr := legacyDiscoveryFingerprint(revision, configuration, json.RawMessage(catalog))
+		for range 2 {
+			got, err := cache.fingerprint("tenant-a", revision, configuration, json.RawMessage(catalog))
+			if (err == nil) != (wantErr == nil) || got != want {
+				t.Fatalf("memo changed legacy fingerprint or acceptance: got %q/%v, want %q/%v", got, err, want, wantErr)
+			}
+			if err != nil && err.Error() != wantErr.Error() {
+				t.Fatal("memo changed legacy error", err, wantErr)
+			}
+		}
+	}
+}
+
+func changeDiscoverySetting(next *DiscoverySettings, index int) {
+	switch index {
+	case 0:
+		next.Host = false
+	case 1:
+		next.Containers = true
+	case 2:
+		next.VirtualMachines = true
+	case 3:
+		next.GuestRead = true
+	case 4:
+		next.GuestExecute = true
+	case 5:
+		next.HTTP = true
+	case 6:
+		next.Network = true
+	case 7:
+		next.IntervalSeconds = 301
+	}
+}
+
+// Returns nil when every input is still retained.
+func evictedFingerprintInput(cache *discoveryFingerprintCache, inputs []json.RawMessage) json.RawMessage {
+	var evicted json.RawMessage
+	for _, input := range inputs {
+		retained := false
+		for key := range cache.entries {
+			if key.catalog == sha256.Sum256(input) {
+				retained = true
+			}
+		}
+		if !retained {
+			evicted = input
+			break
+		}
+	}
+	return evicted
 }

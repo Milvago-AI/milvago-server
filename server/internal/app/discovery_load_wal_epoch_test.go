@@ -137,35 +137,8 @@ func (snapshot *discoveryLoadFailureSnapshot) readWAL() (discoveryLoadWALSample,
 func (snapshot *discoveryLoadFailureSnapshot) beginWAL(t *testing.T, runtimePool *pgxpool.Pool) discoveryLoadWALEpoch {
 	t.Helper()
 	epoch := discoveryLoadWALEpoch{}
-	expected := os.Getenv("MILVAGO_DISCOVERY_EXPECT_WAL_COMPRESSION")
-	if expected != "" {
-		epoch.experiment = true
-		if expected == "off" || expected == "pglz" {
-			epoch.expected = expected
-		} else {
-			epoch.expected = "other"
-			t.Error("WAL experiment label is invalid; capacity is not qualified")
-		}
-	}
-	var settings discoveryLoadRuntimeWALSettings
-	if runtimePool != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), discoveryLoadSnapshotTimeout)
-		err := runtimePool.QueryRow(ctx, `SELECT current_setting('fsync'),current_setting('full_page_writes'),current_setting('synchronous_commit'),current_setting('wal_compression'),current_setting('wal_sync_method'),pg_catalog.pg_size_bytes(current_setting('max_wal_size')),pg_catalog.pg_size_bytes(current_setting('shared_buffers'))`).Scan(&settings.fsync, &settings.fullPage, &settings.commit, &settings.compression, &settings.syncMethod, &settings.maxWALBytes, &settings.sharedBufferBytes)
-		cancel()
-		if err == nil {
-			var sizesOK bool
-			settings, sizesOK, epoch.durable = discoveryLoadWALSettings(settings)
-			epoch.settingsOK = sizesOK
-			epoch.modeMatches = !epoch.experiment || discoveryLoadWALModeMatches(settings.compression, epoch.expected)
-			t.Logf("runtime WAL settings fsync=%s full_page_writes=%s synchronous_commit=%s wal_compression=%s wal_sync_method=%s max_wal_size_bytes=%d shared_buffers_bytes=%d numeric_settings_valid=%t durable=%t", settings.fsync, settings.fullPage, settings.commit, settings.compression, settings.syncMethod, settings.maxWALBytes, settings.sharedBufferBytes, sizesOK, epoch.durable)
-			if !epoch.durable {
-				t.Error("runtime WAL settings are non-durable or unverified; capacity is not qualified")
-			}
-			if epoch.experiment && !epoch.modeMatches {
-				t.Error("runtime WAL compression does not match experiment; capacity is not qualified")
-			}
-		}
-	}
+	epoch.declareExperiment(t)
+	epoch.proveRuntimeSettings(t, runtimePool)
 	if !epoch.settingsOK {
 		t.Log("runtime WAL settings unavailable or invalid; durability is unverified")
 		if epoch.experiment {
@@ -186,8 +159,8 @@ func (snapshot *discoveryLoadFailureSnapshot) endWAL(t *testing.T, epoch discove
 	t.Helper()
 	// The capture worker has been joined before this read of its dedicated Conn.
 	after, available := snapshot.readWAL()
-	delta, comparable := discoveryLoadWALDelta(epoch.baseline, after)
-	if !epoch.baselineOK || !available || !comparable {
+	delta, comparableCounters := discoveryLoadWALDelta(epoch.baseline, after)
+	if !epoch.baselineOK || !available || !comparableCounters {
 		t.Log("WAL epoch unavailable or reset/non-monotonic; no delta proof")
 		if epoch.experiment {
 			t.Error("WAL experiment lacks comparable counters; capacity is not qualified")
@@ -278,6 +251,45 @@ func TestDiscoveryLoadRuntimeWALSettingsAreDurableAndStatic(t *testing.T) {
 	}{{"off", "off", true}, {"pglz", "pglz", true}, {"off", "pglz", false}, {"pglz", "off", false}, {"other", "other", false}, {"off", "synthetic-secret", false}} {
 		if discoveryLoadWALModeMatches(pair.actual, pair.expected) != pair.matches {
 			t.Fatal("WAL experiment accepted the wrong/unverified runtime mode")
+		}
+	}
+}
+
+func (epoch *discoveryLoadWALEpoch) proveRuntimeSettings(t *testing.T, runtimePool *pgxpool.Pool) {
+	t.Helper()
+	var settings discoveryLoadRuntimeWALSettings
+	if runtimePool == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), discoveryLoadSnapshotTimeout)
+	err := runtimePool.QueryRow(ctx, `SELECT current_setting('fsync'),current_setting('full_page_writes'),current_setting('synchronous_commit'),current_setting('wal_compression'),current_setting('wal_sync_method'),pg_catalog.pg_size_bytes(current_setting('max_wal_size')),pg_catalog.pg_size_bytes(current_setting('shared_buffers'))`).Scan(&settings.fsync, &settings.fullPage, &settings.commit, &settings.compression, &settings.syncMethod, &settings.maxWALBytes, &settings.sharedBufferBytes)
+	cancel()
+	if err != nil {
+		return
+	}
+	var sizesOK bool
+	settings, sizesOK, epoch.durable = discoveryLoadWALSettings(settings)
+	epoch.settingsOK = sizesOK
+	epoch.modeMatches = !epoch.experiment || discoveryLoadWALModeMatches(settings.compression, epoch.expected)
+	t.Logf("runtime WAL settings fsync=%s full_page_writes=%s synchronous_commit=%s wal_compression=%s wal_sync_method=%s max_wal_size_bytes=%d shared_buffers_bytes=%d numeric_settings_valid=%t durable=%t", settings.fsync, settings.fullPage, settings.commit, settings.compression, settings.syncMethod, settings.maxWALBytes, settings.sharedBufferBytes, sizesOK, epoch.durable)
+	if !epoch.durable {
+		t.Error("runtime WAL settings are non-durable or unverified; capacity is not qualified")
+	}
+	if epoch.experiment && !epoch.modeMatches {
+		t.Error("runtime WAL compression does not match experiment; capacity is not qualified")
+	}
+}
+
+func (epoch *discoveryLoadWALEpoch) declareExperiment(t *testing.T) {
+	t.Helper()
+	expected := os.Getenv("MILVAGO_DISCOVERY_EXPECT_WAL_COMPRESSION")
+	if expected != "" {
+		epoch.experiment = true
+		if expected == "off" || expected == "pglz" {
+			epoch.expected = expected
+		} else {
+			epoch.expected = "other"
+			t.Error("WAL experiment label is invalid; capacity is not qualified")
 		}
 	}
 }

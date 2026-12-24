@@ -171,6 +171,66 @@ func conversationCursorFilter(r *http.Request, args []any) ([]any, string, error
 	return args, cursorWhere, nil
 }
 
+// conversationPeriodEmpty reports a period without any event. An offset beyond a
+// populated page still needs its real total: only the absence of any source row
+// proves the whole period empty.
+func conversationPeriodEmpty(r *http.Request, tx pgx.Tx, f shadowFilter) (bool, error) {
+	var noEvents bool
+	err := tx.QueryRow(r.Context(), `SELECT NOT EXISTS (
+			SELECT FROM shadow_event_metadata WHERE occurred_at BETWEEN $1 AND $2
+		) AND to_regprocedure('public.require_conversation_global_read_coverage(uuid)') IS NULL`,
+		pgx.QueryExecModeDescribeExec, f.From, f.To).Scan(&noEvents)
+	return noEvents, err
+}
+
+func replyEmptyConversations(w http.ResponseWriter, r *http.Request, tx pgx.Tx, withTotal bool) error {
+	payload := map[string]any{"items": []ConversationView{}, "next_cursor": ""}
+	if withTotal {
+		payload["total"] = 0
+	}
+	if err := auditSubjectFilters(r, tx, "conversations", 0); err != nil {
+		return err
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		return err
+	}
+	reply(w, 200, payload)
+	return nil
+}
+
+func scanConversations(rows pgx.Rows, decisions, withTotal bool) ([]ConversationView, int64, error) {
+	items := []ConversationView{}
+	var total int64
+	for rows.Next() {
+		var v ConversationView
+		dest := append(shadowDest(&v.Latest), &v.Key, &v.StartedAt, &v.LastAt, &v.Prompts, &v.Responses, &v.Navigations, &v.Blocked, &v.Redirected, &v.HasAttachment, &v.Model, &v.Effort, &v.Session, &v.DLPEvents)
+		if withTotal {
+			dest = append(dest, &total)
+		}
+		if e := rows.Scan(dest...); e != nil {
+			return nil, 0, e
+		}
+		finishShadow(&v.Latest)
+		if !decisions {
+			v.DLPEvents = 0
+		}
+		items = append(items, v)
+	}
+	return items, total, rows.Err()
+}
+
+// cutConversationPage drops the extra row that proves another page exists, and returns
+// the cursor to it.
+func cutConversationPage(items []ConversationView, limit int) ([]ConversationView, string) {
+	if len(items) <= limit {
+		return items, ""
+	}
+	items = items[:limit]
+	last := items[len(items)-1]
+	raw, _ := json.Marshal(conversationCursor{last.LastAt, last.Latest.DeviceID, last.Key})
+	return items, base64.RawURLEncoding.EncodeToString(raw)
+}
+
 func (a *App) shadowConversations(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	if e := requireIndividual(r); e != nil {
 		return e
@@ -205,29 +265,12 @@ func (a *App) shadowConversations(w http.ResponseWriter, r *http.Request, tx pgx
 		return e
 	}
 	if compact {
-		// An offset beyond a populated page still needs its real total.
-		// Only the absence of any source row proves the whole period empty.
-		var noEvents bool
-		err := tx.QueryRow(r.Context(), `SELECT NOT EXISTS (
-			SELECT FROM shadow_event_metadata WHERE occurred_at BETWEEN $1 AND $2
-		) AND to_regprocedure('public.require_conversation_global_read_coverage(uuid)') IS NULL`,
-			pgx.QueryExecModeDescribeExec, f.From, f.To).Scan(&noEvents)
-		if err != nil {
-			return err
+		noEvents, e := conversationPeriodEmpty(r, tx, f)
+		if e != nil {
+			return e
 		}
 		if noEvents {
-			payload := map[string]any{"items": []ConversationView{}, "next_cursor": ""}
-			if cursorWhere == "" {
-				payload["total"] = 0
-			}
-			if err := auditSubjectFilters(r, tx, "conversations", 0); err != nil {
-				return err
-			}
-			if err := tx.Commit(r.Context()); err != nil {
-				return err
-			}
-			reply(w, 200, payload)
-			return nil
+			return replyEmptyConversations(w, r, tx, cursorWhere == "")
 		}
 	}
 	keys := legacyConversationPageKeys(f) + `, list_groups AS (
@@ -299,34 +342,12 @@ func (a *App) shadowConversations(w http.ResponseWriter, r *http.Request, tx pgx
 		return e
 	}
 	defer rows.Close()
-	items := []ConversationView{}
-	var total int64
-	for rows.Next() {
-		var v ConversationView
-		dest := append(shadowDest(&v.Latest), &v.Key, &v.StartedAt, &v.LastAt, &v.Prompts, &v.Responses, &v.Navigations, &v.Blocked, &v.Redirected, &v.HasAttachment, &v.Model, &v.Effort, &v.Session, &v.DLPEvents)
-		if cursorWhere == "" {
-			dest = append(dest, &total)
-		}
-		if e = rows.Scan(dest...); e != nil {
-			return e
-		}
-		finishShadow(&v.Latest)
-		if !canReadDecisions(r) {
-			v.DLPEvents = 0
-		}
-		items = append(items, v)
-	}
-	if e = rows.Err(); e != nil {
+	items, total, e := scanConversations(rows, canReadDecisions(r), cursorWhere == "")
+	if e != nil {
 		return e
 	}
 	rows.Close()
-	next := ""
-	if len(items) > limit {
-		items = items[:limit]
-		last := items[len(items)-1]
-		raw, _ := json.Marshal(conversationCursor{last.LastAt, last.Latest.DeviceID, last.Key})
-		next = base64.RawURLEncoding.EncodeToString(raw)
-	}
+	items, next := cutConversationPage(items, limit)
 	for i := range items {
 		if e = protectShadow(r, tx, &items[i].Latest); e != nil {
 			return e

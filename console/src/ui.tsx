@@ -221,6 +221,8 @@ const knownErrorMessages: Partial<Record<string, TranslationKey>> = {
   historical_task_unavailable: "historyTaskUnavailable",
   invalid_search_regex: "eventQueryRegex",
   membership_changed: "membershipChanged",
+  revision_conflict: "newerVersionSaved",
+  domain_not_verified: "ssoDomainNotVerified",
   recovery_journal_unavailable: "changeConfirmationPending",
   read_timeout: "dataReadTimeout",
   read_capacity: "dataReadCapacity",

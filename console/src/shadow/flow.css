@@ -141,9 +141,9 @@ li.waiting .fd-option{opacity:.55}
   button.fd-rails-toggle{display:inline-flex;align-self:flex-start;margin:16px 20px 0}
 }
 @media(max-width:800px){
-  .fd-scroll{display:none!important}
+  .fd-scroll{display:none}
   .fd-vendors{display:none}
-  .fd-table{display:block!important}
+  .fd-table{display:block}
   .fd-toolbar>button{display:none}
   /* Below 800px the table is always visible and already scrolls horizontally (.table-scroll);
      the desktop-only wrap-inside-220px rule for .fd-select would otherwise break domain

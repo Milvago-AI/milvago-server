@@ -48,29 +48,28 @@ func dlpContextDelivery(policy DLPPolicy, caps []string) (DLPPolicy, bool) {
 		raw[d.ID] = d.Definition
 	}
 	for i, rule := range rules {
-		affected := false
-		for _, id := range dlpConsequenceDependencies(rule, raw) {
-			affected = affected || unsupported[id]
+		if slices.ContainsFunc(dlpConsequenceDependencies(rule, raw), func(id string) bool { return unsupported[id] }) {
+			rules[i] = dlpContextFallbackRule(rule)
 		}
-		if !affected {
-			continue
-		}
-		var effect struct{ Action string }
-		_ = json.Unmarshal(rule.Consequence, &effect)
-		if rule.Mode == "active" && effect.Action != "observe" {
-			rule.Condition = dlpJSON(map[string]string{"op": "true"})
-			rule.Consequence = dlpJSON(map[string]string{"action": "block"})
-			rule.Review = false
-			rule.Message = "Update Milvago to apply contextual dictionary protection."
-		} else {
-			// An unsupported simulation or audit must not manufacture a term match.
-			rule.Condition = dlpJSON(map[string]any{"op": "not", "child": map[string]string{"op": "true"}})
-		}
-		rules[i] = rule
 	}
 	policy.Detectors = detectors
 	policy.Rules = rules
 	return policy, true
+}
+
+func dlpContextFallbackRule(rule DLPRule) DLPRule {
+	var effect struct{ Action string }
+	_ = json.Unmarshal(rule.Consequence, &effect)
+	if rule.Mode == "active" && effect.Action != "observe" {
+		rule.Condition = dlpJSON(map[string]string{"op": "true"})
+		rule.Consequence = dlpJSON(map[string]string{"action": "block"})
+		rule.Review = false
+		rule.Message = "Update Milvago to apply contextual dictionary protection."
+	} else {
+		// An unsupported simulation or audit must not manufacture a term match.
+		rule.Condition = dlpJSON(map[string]any{"op": "not", "child": map[string]string{"op": "true"}})
+	}
+	return rule
 }
 
 func dlpContextRequiredPolicy(policy DLPPolicy) DLPPolicy {

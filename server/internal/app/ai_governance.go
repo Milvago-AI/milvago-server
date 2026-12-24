@@ -2,11 +2,12 @@ package app
 
 import (
 	"context"
-	_ "embed"
+	_ "embed" // Required by the go:embed directives.
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -17,7 +18,13 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const permAIGovernanceApprove = "ai.governance.approve"
+const (
+	permAIGovernanceApprove = "ai.governance.approve"
+	permGovernanceRead      = "governance.read"
+	permGovernanceManage    = "governance.manage"
+
+	msgDeviceNotFound = "Device not found."
+)
 
 //go:embed ai_governance_migration.sql
 var aiGovernanceMigration string
@@ -103,20 +110,51 @@ func (d AIGovernanceDocument) validate(now time.Time) error {
 		}
 		ids[r.ID] = true
 		targets[key] = true
-		if r.Application != "*" && !discoveryID(r.Application) || r.Activity != "presence" && r.Activity != "execution" || r.Decision != "allow" && r.Decision != "deny" {
-			return bad("Invalid application, activity or decision.")
-		}
-		if r.Scope != "organization" && r.Scope != "group" && r.Scope != "device" || r.Scope == "organization" && r.Target != "" || r.Scope != "organization" && !uuidPattern.MatchString(r.Target) {
-			return bad("Invalid governance scope.")
-		}
-		if r.Mandatory && r.Decision != "deny" || r.AllowExceptions && r.Decision != "deny" {
-			return bad("Only a denial may be mandatory or accept exceptions.")
-		}
-		if !validAIGovernanceText(r.Owner, 1, 200) || !validAIGovernanceText(r.Purpose, 8, 1000) || r.ReviewDue.IsZero() || r.ReviewDue.After(now.AddDate(2, 0, 0)) || r.ValidUntil != nil && !r.ValidUntil.After(now) {
-			return bad("A responsible owner, purpose and valid review date are required.")
+		if err := r.validate(now); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (r AIGovernanceRule) validate(now time.Time) error {
+	if r.Application != "*" && !discoveryID(r.Application) || r.Activity != "presence" && r.Activity != "execution" || r.Decision != "allow" && r.Decision != "deny" {
+		return bad("Invalid application, activity or decision.")
+	}
+	if !r.validScope() {
+		return bad("Invalid governance scope.")
+	}
+	if r.Mandatory && r.Decision != "deny" || r.AllowExceptions && r.Decision != "deny" {
+		return bad("Only a denial may be mandatory or accept exceptions.")
+	}
+	if !validAIGovernanceText(r.Owner, 1, 200) || !validAIGovernanceText(r.Purpose, 8, 1000) || r.ReviewDue.IsZero() || r.ReviewDue.After(now.AddDate(2, 0, 0)) || r.ValidUntil != nil && !r.ValidUntil.After(now) {
+		return bad("A responsible owner, purpose and valid review date are required.")
+	}
+	return nil
+}
+
+func (r AIGovernanceRule) validScope() bool {
+	switch r.Scope {
+	case "organization":
+		return r.Target == ""
+	case "group", "device":
+		return uuidPattern.MatchString(r.Target)
+	default:
+		return false
+	}
+}
+
+func (r AIGovernanceRule) covers(application, activity string, now time.Time) bool {
+	return r.Activity == activity && (r.Application == "*" || r.Application == application) && (r.ValidUntil == nil || r.ValidUntil.After(now))
+}
+
+// acceptsException reports whether this denial lets the device, in its group,
+// receive an exception now.
+func (r AIGovernanceRule) acceptsException(device, group string, now time.Time) bool {
+	return r.Decision == "deny" && r.AllowExceptions &&
+		(r.Scope != "device" || strings.EqualFold(r.Target, device)) &&
+		(r.Scope != "group" || strings.EqualFold(r.Target, group)) &&
+		(r.ValidUntil == nil || r.ValidUntil.After(now)) && r.ReviewDue.After(now)
 }
 
 func readAIGovernance(ctx context.Context, tx pgx.Tx, org string) (aiGovernanceLayer, error) {
@@ -136,19 +174,19 @@ func readAIGovernance(ctx context.Context, tx pgx.Tx, org string) (aiGovernanceL
 	return layer, err
 }
 func (a *App) registerAIGovernanceRoutes() {
-	a.console("GET /api/ai-governance/systems", "governance.read", a.aiGovernanceSystems)
-	a.console("POST /api/ai-governance/systems/validate", "governance.manage", a.validateAIGovernanceSystems)
-	a.sessionOnly("PUT /api/ai-governance/systems", "governance.manage", a.putAIGovernanceSystems)
+	a.console("GET /api/ai-governance/systems", permGovernanceRead, a.aiGovernanceSystems)
+	a.console("POST /api/ai-governance/systems/validate", permGovernanceManage, a.validateAIGovernanceSystems)
+	a.sessionOnly("PUT /api/ai-governance/systems", permGovernanceManage, a.putAIGovernanceSystems)
 	a.console("GET /api/ai-governance/framework", permDiscoveryRead, a.aiGovernanceFramework)
-	a.console("GET /api/ai-governance/policy", "governance.read", a.aiGovernancePolicy)
-	a.console("POST /api/ai-governance/validate", "governance.manage", a.validateAIGovernance)
-	a.sessionOnly("PUT /api/ai-governance/policy", "governance.manage", a.putAIGovernancePolicy)
+	a.console("GET /api/ai-governance/policy", permGovernanceRead, a.aiGovernancePolicy)
+	a.console("POST /api/ai-governance/validate", permGovernanceManage, a.validateAIGovernance)
+	a.sessionOnly("PUT /api/ai-governance/policy", permGovernanceManage, a.putAIGovernancePolicy)
 	a.console("GET /api/ai-governance/effective", permDiscoveryRead, a.aiGovernanceEffective)
 	a.console("GET /api/ai-governance/approval-options", permAIGovernanceApprove, a.aiGovernanceApprovalOptions)
 	a.console("GET /api/ai-governance/exceptions", permDevicesRead, a.aiGovernanceExceptions)
 	a.sessionOnly("POST /api/ai-governance/exceptions", permAIGovernanceApprove, a.approveAIGovernanceException)
 	a.sessionOnly("POST /api/ai-governance/exceptions/{id}/revoke", permAIGovernanceApprove, a.revokeAIGovernanceException)
-	a.console("GET /api/ai-governance/history", "governance.read", a.aiGovernanceHistory)
+	a.console("GET /api/ai-governance/history", permGovernanceRead, a.aiGovernanceHistory)
 }
 func (a *App) aiGovernancePolicy(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	if err := requireIndividual(r); err != nil {
@@ -192,6 +230,27 @@ func (a *App) validateAIGovernance(w http.ResponseWriter, r *http.Request, tx pg
 	reply(w, 200, map[string]any{"document": d, "simulation": true, "persisted": false})
 	return nil
 }
+
+// Resolve targets under tenant RLS. A valid UUID is never sufficient authority.
+func requireAIGovernanceTargets(ctx context.Context, tx pgx.Tx, org string, rules []AIGovernanceRule) error {
+	for _, rule := range rules {
+		if rule.Scope == "organization" {
+			continue
+		}
+		query := `SELECT EXISTS(SELECT 1 FROM devices WHERE organization_id=$1 AND id=$2)`
+		if rule.Scope == "group" {
+			query = `SELECT EXISTS(SELECT 1 FROM device_groups WHERE organization_id=$1 AND id=$2)`
+		}
+		var exists bool
+		if err := tx.QueryRow(ctx, query, org, rule.Target).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return bad("Governance target not found in this organization.")
+		}
+	}
+	return nil
+}
 func (a *App) putAIGovernancePolicy(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	if err := requireIndividual(r); err != nil {
 		return err
@@ -214,22 +273,8 @@ func (a *App) putAIGovernancePolicy(w http.ResponseWriter, r *http.Request, tx p
 	if err := a.requireFreshMFA(r, tx, s); err != nil {
 		return err
 	}
-	// Resolve targets under tenant RLS. A valid UUID is never sufficient authority.
-	for _, rule := range body.Document.Rules {
-		if rule.Scope == "organization" {
-			continue
-		}
-		query := `SELECT EXISTS(SELECT 1 FROM devices WHERE organization_id=$1 AND id=$2)`
-		if rule.Scope == "group" {
-			query = `SELECT EXISTS(SELECT 1 FROM device_groups WHERE organization_id=$1 AND id=$2)`
-		}
-		var exists bool
-		if err := tx.QueryRow(r.Context(), query, s.OrganizationID, rule.Target).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			return bad("Governance target not found in this organization.")
-		}
+	if err := requireAIGovernanceTargets(r.Context(), tx, s.OrganizationID, body.Document.Rules); err != nil {
+		return err
 	}
 	tag, err := tx.Exec(r.Context(), `INSERT INTO ai_governance_policies(organization_id) VALUES($1) ON CONFLICT DO NOTHING`, s.OrganizationID)
 	if err != nil {
@@ -256,57 +301,104 @@ func (a *App) putAIGovernancePolicy(w http.ResponseWriter, r *http.Request, tx p
 	return nil
 }
 
+// aiGovernanceSubject is one application on one device, seen from its organization.
+type aiGovernanceSubject struct {
+	Organization, Device, Group, Application string
+}
+
+type aiGovernanceCandidate struct {
+	rule      AIGovernanceRule
+	layer     aiGovernanceLayer
+	score     int
+	exception string
+}
+
+// specificity ranks the scope of a rule that applies to the subject.
+func (subject aiGovernanceSubject) specificity(rule AIGovernanceRule, layerOrganization string) (int, bool) {
+	switch rule.Scope {
+	case "organization":
+		return 0, true
+	case "group":
+		return 1, layerOrganization == subject.Organization && strings.EqualFold(rule.Target, subject.Group)
+	case "device":
+		return 2, layerOrganization == subject.Organization && strings.EqualFold(rule.Target, subject.Device)
+	default:
+		return 0, false
+	}
+}
+
+// activeException returns the first exception this device holds for the rule.
+func (subject aiGovernanceSubject) activeException(exceptions []aiGovernanceException, rule AIGovernanceRule, revision int64, now time.Time) string {
+	for _, e := range exceptions {
+		if strings.EqualFold(e.Device, subject.Device) && e.Rule == rule.ID && e.Revision == revision && e.RevokedAt == nil && e.ExpiresAt.After(now) {
+			return e.ID
+		}
+	}
+	return ""
+}
+
+func (subject aiGovernanceSubject) candidate(rule AIGovernanceRule, layer aiGovernanceLayer, depth int, exceptions []aiGovernanceException, now time.Time) (aiGovernanceCandidate, bool) {
+	scope, applies := subject.specificity(rule, layer.Organization)
+	if !applies {
+		return aiGovernanceCandidate{}, false
+	}
+	c := aiGovernanceCandidate{rule: rule, layer: layer, score: depth*10 + scope*2}
+	if rule.Application == subject.Application {
+		c.score++
+	}
+	if rule.AllowExceptions && layer.Organization == subject.Organization {
+		c.exception = subject.activeException(exceptions, rule, layer.Revision, now)
+	}
+	if rule.Mandatory && rule.Decision == "deny" && c.exception == "" {
+		c.score += 100000
+	}
+	return c, true
+}
+
+func (out *aiGovernanceAssessment) recordExceptions(ids []string) {
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			out.Exceptions = append(out.Exceptions, id)
+			seen[id] = true
+		}
+	}
+	if out.Exception == "" && len(out.Exceptions) > 0 {
+		out.Exception = out.Exceptions[0]
+	}
+}
+
+func (out aiGovernanceAssessment) statusFor(proven bool) string {
+	switch {
+	case !proven:
+		return "insufficient_evidence"
+	case out.Decision == "deny":
+		return "deviation"
+	case out.ReviewDue:
+		return "review_due"
+	default:
+		return "allowed"
+	}
+}
+
 // Mandatory denials are evaluated before specificity; a local allow cannot
 // remove one. Ancestor exceptions cannot be approved by a descendant's role.
-func evaluateAIGovernance(layers []aiGovernanceLayer, exceptions []aiGovernanceException, org, device, group, app, activity string, proven bool, now time.Time) aiGovernanceAssessment {
+func evaluateAIGovernance(layers []aiGovernanceLayer, exceptions []aiGovernanceException, subject aiGovernanceSubject, activity string, proven bool, now time.Time) aiGovernanceAssessment {
 	// UUID spelling is case-insensitive in PostgreSQL and at the API boundary.
-	device, group = strings.ToLower(device), strings.ToLower(group)
+	subject.Device, subject.Group = strings.ToLower(subject.Device), strings.ToLower(subject.Group)
 	out := aiGovernanceAssessment{Status: "no_rule", Enforcement: "detection_only"}
-	type candidate struct {
-		rule      AIGovernanceRule
-		layer     aiGovernanceLayer
-		score     int
-		exception string
-	}
-	candidates := []candidate{}
+	candidates := []aiGovernanceCandidate{}
 	mandatoryExceptions := []string{}
 	for depth, layer := range layers {
 		for _, rule := range layer.Document.Rules {
-			if rule.Activity != activity || rule.Application != "*" && rule.Application != app || rule.ValidUntil != nil && !rule.ValidUntil.After(now) {
+			if !rule.covers(subject.Application, activity, now) {
 				continue
 			}
-			scope := 0
-			switch rule.Scope {
-			case "organization":
-			case "group":
-				if layer.Organization != org || !strings.EqualFold(rule.Target, group) {
-					continue
-				}
-				scope = 1
-			case "device":
-				if layer.Organization != org || !strings.EqualFold(rule.Target, device) {
-					continue
-				}
-				scope = 2
-			default:
+			c, applies := subject.candidate(rule, layer, depth, exceptions, now)
+			if !applies {
 				continue
 			}
-			c := candidate{rule: rule, layer: layer, score: depth*10 + scope*2}
-			if rule.Application == app {
-				c.score++
-			}
-			if rule.AllowExceptions && layer.Organization == org {
-				for _, e := range exceptions {
-					if strings.EqualFold(e.Device, device) && e.Rule == rule.ID && e.Revision == layer.Revision && e.RevokedAt == nil && e.ExpiresAt.After(now) {
-						c.exception = e.ID
-						break
-					}
-				}
-			}
-			if rule.Mandatory && rule.Decision == "deny" && c.exception == "" {
-				c.score += 100000
-			}
-			if rule.Mandatory && c.exception != "" {
+			if rule.Mandatory {
 				mandatoryExceptions = append(mandatoryExceptions, c.exception)
 			}
 			candidates = append(candidates, c)
@@ -328,26 +420,9 @@ func evaluateAIGovernance(layers []aiGovernanceLayer, exceptions []aiGovernanceE
 		out.Decision = "allow"
 	}
 	if out.Decision == "allow" {
-		seen := map[string]bool{}
-		for _, id := range append(mandatoryExceptions, c.exception) {
-			if id != "" && !seen[id] {
-				out.Exceptions = append(out.Exceptions, id)
-				seen[id] = true
-			}
-		}
-		if out.Exception == "" && len(out.Exceptions) > 0 {
-			out.Exception = out.Exceptions[0]
-		}
+		out.recordExceptions(append(mandatoryExceptions, c.exception))
 	}
-	if !proven {
-		out.Status = "insufficient_evidence"
-	} else if out.Decision == "deny" {
-		out.Status = "deviation"
-	} else if out.ReviewDue {
-		out.Status = "review_due"
-	} else {
-		out.Status = "allowed"
-	}
+	out.Status = out.statusFor(proven)
 	return out
 }
 
@@ -399,7 +474,8 @@ func (a *App) governanceForLocations(r *http.Request, tx pgx.Tx, s *Session, app
 			execution = execution || state == "executed"
 		}
 		device := item["device_id"].(string)
-		item["governance"] = map[string]any{"presence": evaluateAIGovernance(layers, exceptions, s.OrganizationID, device, groups[device], app, "presence", presence, now), "execution": evaluateAIGovernance(layers, exceptions, s.OrganizationID, device, groups[device], app, "execution", execution, now), "evaluated_at": now, "group_id": groups[device]}
+		subject := aiGovernanceSubject{Organization: s.OrganizationID, Device: device, Group: groups[device], Application: app}
+		item["governance"] = map[string]any{"presence": evaluateAIGovernance(layers, exceptions, subject, "presence", presence, now), "execution": evaluateAIGovernance(layers, exceptions, subject, "execution", execution, now), "evaluated_at": now, "group_id": groups[device]}
 	}
 	return nil
 }
@@ -416,7 +492,7 @@ func (a *App) aiGovernanceEffective(w http.ResponseWriter, r *http.Request, tx p
 		return err
 	}
 	if !exists {
-		return apiError{404, "not_found", "Device not found."}
+		return apiError{404, "not_found", msgDeviceNotFound}
 	}
 	var states []string
 	if err := tx.QueryRow(r.Context(), `SELECT coalesce(array_agg(DISTINCT state),'{}') FROM `+discoveryInventorySource(s)+` WHERE organization_id=$1 AND device_id=$2 AND application_id=$3 AND expires_at>now()`, s.OrganizationID, device, app).Scan(&states); err != nil {
@@ -449,7 +525,7 @@ func readAIGovernanceExceptions(ctx context.Context, tx pgx.Tx, org string, devi
 	return items, rows.Err()
 }
 func (a *App) aiGovernanceExceptions(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	if !hasPermission(s.Permissions, "governance.read") && !hasPermission(s.Permissions, permAIGovernanceApprove) {
+	if !hasPermission(s.Permissions, permGovernanceRead) && !hasPermission(s.Permissions, permAIGovernanceApprove) {
 		return forbidden()
 	}
 	if err := discoveryDetails(r, s); err != nil {
@@ -480,7 +556,7 @@ func (a *App) aiGovernanceApprovalOptions(w http.ResponseWriter, r *http.Request
 	var group string
 	if err := tx.QueryRow(r.Context(), `SELECT coalesce(group_id::text,'') FROM devices WHERE organization_id=$1 AND id=$2`, s.OrganizationID, device).Scan(&group); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return apiError{404, "not_found", "Device not found."}
+			return apiError{404, "not_found", msgDeviceNotFound}
 		}
 		return err
 	}
@@ -491,10 +567,9 @@ func (a *App) aiGovernanceApprovalOptions(w http.ResponseWriter, r *http.Request
 	rules := []AIGovernanceRule{}
 	now := time.Now()
 	for _, rule := range layer.Document.Rules {
-		if rule.Decision != "deny" || !rule.AllowExceptions || rule.Application != "*" && rule.Application != app || rule.Scope == "device" && !strings.EqualFold(rule.Target, device) || rule.Scope == "group" && !strings.EqualFold(rule.Target, group) || rule.ValidUntil != nil && !rule.ValidUntil.After(now) || !rule.ReviewDue.After(now) {
-			continue
+		if (rule.Application == "*" || rule.Application == app) && rule.acceptsException(device, group, now) {
+			rules = append(rules, rule)
 		}
-		rules = append(rules, rule)
 	}
 	reply(w, 200, map[string]any{"revision": layer.Revision, "rules": rules})
 	return nil
@@ -539,22 +614,15 @@ func (a *App) approveAIGovernanceException(w http.ResponseWriter, r *http.Reques
 	var group string
 	if err = tx.QueryRow(r.Context(), `SELECT coalesce(group_id::text,'') FROM devices WHERE organization_id=$1 AND id=$2`, s.OrganizationID, body.Device).Scan(&group); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return bad("Device not found.")
+			return bad(msgDeviceNotFound)
 		}
 		return err
 	}
-	var rule *AIGovernanceRule
-	for _, candidate := range layer.Document.Rules {
-		if candidate.ID == body.Rule {
-			copy := candidate
-			rule = &copy
-			break
-		}
-	}
-	if rule == nil || rule.Decision != "deny" || !rule.AllowExceptions || rule.Scope == "device" && !strings.EqualFold(rule.Target, body.Device) || rule.Scope == "group" && !strings.EqualFold(rule.Target, group) || rule.ValidUntil != nil && !rule.ValidUntil.After(now) || !rule.ReviewDue.After(now) {
+	index := slices.IndexFunc(layer.Document.Rules, func(candidate AIGovernanceRule) bool { return candidate.ID == body.Rule })
+	if index < 0 || !layer.Document.Rules[index].acceptsException(body.Device, group, now) {
 		return bad("This rule does not permit an exception for this device.")
 	}
-	if rule.ValidUntil != nil && body.Expires.After(*rule.ValidUntil) {
+	if until := layer.Document.Rules[index].ValidUntil; until != nil && body.Expires.After(*until) {
 		return bad("Exception cannot outlive its rule.")
 	}
 	var duplicate bool

@@ -112,19 +112,7 @@ func (trace *discoveryLoadTrace) transactionBoundary(conn *pgx.Conn, query disco
 	}
 	switch query.class {
 	case "query:begin":
-		if failed || tag != "BEGIN" {
-			return
-		}
-		if _, exists := trace.transactions[conn]; exists {
-			// PostgreSQL accepts a repeated BEGIN with a warning; it does not
-			// restart the transaction whose original hold time we are measuring.
-			return
-		}
-		if len(trace.transactions) >= discoveryLoadMaxTransactions {
-			trace.finishLocked(discoveryLoadSpan{epoch: query.epoch, class: "transaction_tracking_dropped"}, 0, true)
-			return
-		}
-		trace.transactions[conn] = discoveryLoadSpan{start: time.Now(), epoch: query.epoch, class: "transaction_hold"}
+		trace.trackBeginLocked(conn, query, tag, failed)
 	case "query:commit", "query:rollback":
 		span, exists := trace.transactions[conn]
 		delete(trace.transactions, conn)
@@ -301,9 +289,9 @@ func instrumentDiscoveryLoadWASM(t *testing.T, trace *discoveryLoadTrace) {
 		if err != nil {
 			return base, err
 		}
-		copy := *base
-		copy.runtime = &discoveryLoadWASMRuntime{Runtime: base.runtime, trace: trace}
-		return &copy, nil
+		instrumented := *base
+		instrumented.runtime = &discoveryLoadWASMRuntime{Runtime: base.runtime, trace: trace}
+		return &instrumented, nil
 	}
 	// Register before constructing the App: LIFO cleanup restores the factory
 	// only after the App, its workers and its runtime DB pool have closed.
@@ -445,4 +433,20 @@ func TestDiscoveryLoadTraceEndFreezesMeasuredEpoch(t *testing.T) {
 		t.Fatal("a new epoch retained the prior measurement")
 	}
 	trace.end()
+}
+
+func (trace *discoveryLoadTrace) trackBeginLocked(conn *pgx.Conn, query discoveryLoadSpan, tag string, failed bool) {
+	if failed || tag != "BEGIN" {
+		return
+	}
+	if _, exists := trace.transactions[conn]; exists {
+		// PostgreSQL accepts a repeated BEGIN with a warning; it does not
+		// restart the transaction whose original hold time we are measuring.
+		return
+	}
+	if len(trace.transactions) >= discoveryLoadMaxTransactions {
+		trace.finishLocked(discoveryLoadSpan{epoch: query.epoch, class: "transaction_tracking_dropped"}, 0, true)
+		return
+	}
+	trace.transactions[conn] = discoveryLoadSpan{start: time.Now(), epoch: query.epoch, class: "transaction_hold"}
 }

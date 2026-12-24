@@ -1,4 +1,4 @@
-use crate::model::*;
+use crate::model::{Effect, Expr, MAX_DEPTH, MAX_NODES, Mode, Rule};
 
 #[derive(Clone)]
 struct Token { text: String, string: bool, at: usize }
@@ -69,6 +69,14 @@ impl Parser<'_> {
     }
 }
 
+/// Returns the offset after the closing quote of the string which opens at `at`.
+fn string_end(source: &str, at: usize) -> Option<usize> {
+    let mut escape = false;
+    for (offset, c) in source.bytes().enumerate().skip(at + 1) {
+        if escape { escape = false; } else if c == b'\\' { escape = true; } else if c == b'"' { return Some(offset + 1); }
+    }
+    None
+}
 fn tokenize(source: &str) -> Result<Vec<Token>, String> {
     if source.len() > 16384 { return Err("1:1: Rule source exceeds the limit".into()); }
     let mut result = Vec::new(); let mut at = 0;
@@ -77,12 +85,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
         if c.is_whitespace() { at += c.len_utf8(); continue; }
         let start = at;
         if c == '"' {
-            at += 1; let mut escape = false; let mut closed = false;
-            while at < source.len() {
-                let c = source.as_bytes()[at]; at += 1;
-                if escape { escape = false; } else if c == b'\\' { escape = true; } else if c == b'"' { closed = true; break; }
-            }
-            if !closed { return Err("1:1: Unterminated quoted string".into()); }
+            at = string_end(source, at).ok_or("1:1: Unterminated quoted string")?;
             let text: String = serde_json::from_str(&source[start..at]).map_err(|_| "1:1: Invalid quoted string")?;
             if text.len() > 1024 { return Err("1:1: String exceeds the limit".into()); }
             result.push(Token { text, string: true, at: start });

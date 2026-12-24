@@ -12,15 +12,7 @@ func (a *App) discoveryDeviceNames(r *http.Request, tx pgx.Tx, s *Session, items
 	if err := discoveryDetails(r, s); err != nil {
 		return err
 	}
-	ids := []string{}
-	seen := map[string]bool{}
-	for _, item := range items {
-		id, _ := item["device_id"].(string)
-		if uuidPattern.MatchString(id) && !seen[id] {
-			ids = append(ids, id)
-			seen[id] = true
-		}
-	}
+	ids := discoveryItemDevices(items)
 	if len(ids) == 0 {
 		return nil
 	}
@@ -59,4 +51,17 @@ func (a *App) discoveryDeviceNames(r *http.Request, tx pgx.Tx, s *Session, items
 		}
 	}
 	return nil
+}
+
+func discoveryItemDevices(items []map[string]any) []string {
+	ids := []string{}
+	seen := map[string]bool{}
+	for _, item := range items {
+		id, _ := item["device_id"].(string)
+		if uuidPattern.MatchString(id) && !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
+		}
+	}
+	return ids
 }

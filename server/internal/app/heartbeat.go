@@ -31,45 +31,74 @@ type heartbeatBrowser struct {
 	LastSeen time.Time `json:"last_seen"`
 }
 
+type heartbeatReport struct {
+	DiscoveryEngine *int              `json:"discovery_engine"`
+	DLPEngine       *int              `json:"dlp_engine"`
+	OSUser          *string           `json:"os_user"`
+	Version         *string           `json:"version"`
+	DetectorHealth  []DetectorBatch   `json:"detector_health"`
+	CollectorHealth []CollectorHealth `json:"collector_health"`
+	// Browsers whose extension talked to the local agent recently. Without it a
+	// user who disables the extension simply disappears from the console, with
+	// nothing distinguishing "no AI use" from "no longer supervised".
+	Browsers []heartbeatBrowser `json:"browsers"`
+}
+
+// validate returns the trimmed interactive user, or nil when none was reported.
+func (b *heartbeatReport) validate() (*string, error) {
+	if b.DLPEngine != nil && (*b.DLPEngine < 0 || *b.DLPEngine > 3) {
+		return nil, bad(msgInvalidHeartbeat)
+	}
+	if b.DiscoveryEngine != nil && (*b.DiscoveryEngine < 0 || *b.DiscoveryEngine > 1) {
+		return nil, bad(msgInvalidHeartbeat)
+	}
+	user := ""
+	if b.OSUser != nil {
+		user = strings.TrimSpace(*b.OSUser)
+	}
+	if !validOSUser(user) {
+		return nil, bad(msgInvalidHeartbeat)
+	}
+	if b.Version != nil && !validHeartbeatVersion(*b.Version) {
+		return nil, bad("Invalid heartbeat version.")
+	}
+	if b.OSUser == nil {
+		return nil, nil
+	}
+	return &user, nil
+}
+
+func (b *heartbeatReport) negotiate(capabilities []string) []string {
+	return heartbeatCapabilities(capabilities, b.Version != nil, b.DLPEngine, b.DiscoveryEngine)
+}
+
+func encodeCollectorHealth(reported []CollectorHealth) ([]byte, error) {
+	if reported == nil {
+		return nil, nil
+	}
+	if !validCollectorHealth(reported) {
+		return nil, bad("Invalid collector health.")
+	}
+	encoded, err := json.Marshal(reported)
+	if err != nil {
+		return nil, bad("Invalid collector health.")
+	}
+	return encoded, nil
+}
+
 // deviceHeartbeat records the interactive OS user reported by an approved
 // device on each synchronization pass. The value is informational only: it
 // never grants authority, is never logged, and is not audited (one report per
 // minute per device would flood the append-only audit).
 func (a *App) deviceHeartbeat(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		DiscoveryEngine *int              `json:"discovery_engine"`
-		DLPEngine       *int              `json:"dlp_engine"`
-		OSUser          *string           `json:"os_user"`
-		Version         *string           `json:"version"`
-		DetectorHealth  []DetectorBatch   `json:"detector_health"`
-		CollectorHealth []CollectorHealth `json:"collector_health"`
-		// Browsers whose extension talked to the local agent recently. Without it a
-		// user who disables the extension simply disappears from the console, with
-		// nothing distinguishing "no AI use" from "no longer supervised".
-		Browsers []heartbeatBrowser `json:"browsers"`
-	}
+	var body heartbeatReport
 	if e := decode(w, r, &body); e != nil {
 		a.fail(w, e)
 		return
 	}
-	if body.DLPEngine != nil && (*body.DLPEngine < 0 || *body.DLPEngine > 3) {
-		a.fail(w, bad(msgInvalidHeartbeat))
-		return
-	}
-	if body.DiscoveryEngine != nil && (*body.DiscoveryEngine < 0 || *body.DiscoveryEngine > 1) {
-		a.fail(w, bad(msgInvalidHeartbeat))
-		return
-	}
-	user := ""
-	if body.OSUser != nil {
-		user = strings.TrimSpace(*body.OSUser)
-	}
-	if !validOSUser(user) {
-		a.fail(w, bad(msgInvalidHeartbeat))
-		return
-	}
-	if body.Version != nil && !validHeartbeatVersion(*body.Version) {
-		a.fail(w, bad("Invalid heartbeat version."))
+	reportedUser, e := body.validate()
+	if e != nil {
+		a.fail(w, e)
 		return
 	}
 	encoded, e := encodeHeartbeatBrowsers(body.Browsers, time.Now().UTC())
@@ -77,39 +106,22 @@ func (a *App) deviceHeartbeat(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, e)
 		return
 	}
-	var collector []byte
-	if body.CollectorHealth != nil {
-		if !validCollectorHealth(body.CollectorHealth) {
-			a.fail(w, bad("Invalid collector health."))
-			return
-		}
-		collector, e = json.Marshal(body.CollectorHealth)
-		if e != nil {
-			a.fail(w, bad("Invalid collector health."))
-			return
-		}
-	}
-	if len(body.DetectorHealth) == 0 {
-		r = r.WithContext(context.WithValue(r.Context(), partitionFreeDeviceSetupKey{}, true))
+	collector, e := encodeCollectorHealth(body.CollectorHealth)
+	if e != nil {
+		a.fail(w, e)
+		return
 	}
 	var comparison *heartbeatComparison
 	if len(body.DetectorHealth) == 0 {
+		r = r.WithContext(context.WithValue(r.Context(), partitionFreeDeviceSetupKey{}, true))
 		comparison = newHeartbeatComparisonWithCollector(encoded, body.Version, collector)
-	}
-	var reportedUser *string
-	if body.OSUser != nil {
-		reportedUser = &user
-	}
-	negotiate := func(capabilities []string) []string {
-		next := heartbeatCapabilities(capabilities, body.Version != nil, body.DLPEngine, body.DiscoveryEngine)
-		return next
 	}
 	if reportedUser == nil && encoded == nil && body.Version == nil && collector == nil &&
 		body.DLPEngine == nil && body.DiscoveryEngine == nil &&
-		a.groupDetectorHealth(w, r, body.DetectorHealth, negotiate) {
+		a.groupDetectorHealth(w, r, body.DetectorHealth, body.negotiate) {
 		return
 	}
-	if a.groupDeviceHeartbeat(w, r, comparison, reportedUser, encoded, body.Version, collector, negotiate) {
+	if a.groupDeviceHeartbeat(w, r, comparison, reportedUser, encoded, body.Version, collector, body.negotiate) {
 		return
 	}
 	tx, org, device, e := a.deviceTxWithHeartbeat(r, comparison)
@@ -123,7 +135,7 @@ func (a *App) deviceHeartbeat(w http.ResponseWriter, r *http.Request) {
 		a.failTransaction(w, r, tx, e)
 		return
 	}
-	e = a.persistDeviceHeartbeatCompared(r.Context(), tx, org, device, reportedUser, encoded, body.Version, collector, comparison, negotiate)
+	e = a.persistDeviceHeartbeatCompared(r.Context(), tx, org, device, reportedUser, encoded, body.Version, collector, comparison, body.negotiate)
 	if e == nil {
 		e = tx.Commit(r.Context())
 	}

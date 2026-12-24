@@ -9,21 +9,46 @@ import (
 	"strings"
 )
 
+// Delegated permission keys; the tests keep the literals to pin the wire values.
+const (
+	permDevicesAssignGroup = "devices.assign_group"
+	permGroupsRead         = "groups.read"
+	permRolesRead          = "roles.read"
+	permConversationsRead  = "conversations.read"
+	permDLPDecisionsRead   = "dlp.decisions.read"
+	permDLPRead            = "dlp.read"
+	permDLPManage          = "dlp.manage"
+	permDLPPublish         = "dlp.publish"
+	permHistoryQuery       = "history.query"
+	permPrivacyRead        = "privacy.read"
+	permPrivacyManage      = "privacy.manage"
+	permRetentionRead      = "retention.read"
+	permRetentionManage    = "retention.manage"
+	permLDAPManage         = "ldap.manage"
+	permSSOManage          = "sso.manage"
+	permInstallersDownload = "installers.download"
+	permDeploymentKeysRead = "deployment_keys.read"
+	permReportsExport      = "reports.export"
+	permIdentityRotate     = "identity.rotate"
+	permAPIKeysAudit       = "apikeys.audit"
+	permAPIKeysRevoke      = "apikeys.revoke"
+)
+
 // Legacy expansion runs once, never when evaluating a newly delegated scope.
 var permissionSplits = map[string][]string{
-	"devices.manage":    {"devices.enroll", "devices.approve", "devices.revoke", "devices.delete", "devices.assign_group", "groups.manage"},
-	"devices.read":      {"groups.read"},
-	"members.read":      {"roles.read"},
-	"members.manage":    {"members.invite", "members.remove", "members.assign_role", "members.update_language"},
-	"events.read":       {"conversations.read", "cartography.read", "exports.create", "filters.share", "dlp.decisions.read", "history.query"},
-	"policy.manage":     {"policy.read", "dlp.read", "dlp.manage", "dlp.publish", "governance.read", "governance.manage", "history.query"},
-	"settings.manage":   {"privacy.read", "privacy.manage", "retention.read", "retention.manage"},
-	"directory.manage":  {"ldap.manage", "sso.manage"},
-	"installers.manage": {"installers.download", "deployment_keys.read", "deployment_keys.rotate", "deployment_keys.revoke"},
-	"reports.aggregate": {"reports.export"},
-	"identity.erase":    {"identity.rotate"},
-	"audit.read":        {"history.query"},
-	"discovery.read":    {"history.query"},
+	"devices.manage":     {"devices.enroll", "devices.approve", "devices.revoke", "devices.delete", permDevicesAssignGroup, permGroupsManage},
+	permDevicesRead:      {permGroupsRead},
+	permMembersRead:      {permRolesRead},
+	"members.manage":     {"members.invite", "members.remove", "members.assign_role", "members.update_language"},
+	permEventsRead:       {permConversationsRead, "cartography.read", "exports.create", "filters.share", permDLPDecisionsRead, permHistoryQuery},
+	"policy.manage":      {"policy.read", permDLPRead, permDLPManage, permDLPPublish, permGovernanceRead, permGovernanceManage, permHistoryQuery},
+	"settings.manage":    {permPrivacyRead, permPrivacyManage, permRetentionRead, permRetentionManage},
+	"directory.manage":   {permLDAPManage, permSSOManage},
+	"installers.manage":  {permInstallersDownload, permDeploymentKeysRead, "deployment_keys.rotate", "deployment_keys.revoke"},
+	permReportsAggregate: {permReportsExport},
+	permIdentityErase:    {permIdentityRotate},
+	permAuditRead:        {permHistoryQuery},
+	permDiscoveryRead:    {permHistoryQuery},
 }
 var retiredPermissions = []string{"devices.manage", "members.manage", "directory.manage", "installers.manage"}
 
@@ -43,41 +68,41 @@ func expandedPermissions(old []string, personal bool) []string {
 }
 func keyUsable(p string) bool {
 	switch p {
-	case "roles.manage", "content.purge", "identity.reveal", "identity.erase", "identity.rotate", "devices.delete", "privacy.manage", "apikeys.create", "apikeys.revoke", "apikeys.audit", "reports.export", "history.query":
+	case "roles.manage", "content.purge", permIdentityReveal, permIdentityErase, permIdentityRotate, "devices.delete", permPrivacyManage, "apikeys.create", permAPIKeysRevoke, permAPIKeysAudit, permReportsExport, permHistoryQuery:
 		return false
 	}
 	return slices.Contains(permissionCatalog, p)
 }
 
 var accessTemplates = map[string][]string{
-	"analyst":    {"events.read", "conversations.read", "cartography.read", "devices.read", "discovery.read", "dlp.decisions.read", "history.query"},
-	"dlp":        {"dlp.read", "dlp.manage", "dlp.publish", "dlp.decisions.read", "devices.read", "groups.read"},
-	"dpo":        {"privacy.read", "privacy.manage", "retention.read", "retention.manage", "audit.read", "reports.aggregate", "identity.reveal", "events.read", "conversations.read"},
-	"auditor":    {"audit.read", "reports.aggregate", "roles.read", "history.query"},
-	"technician": {"devices.read", "devices.enroll", "devices.approve", "devices.revoke", "devices.assign_group", "groups.read", "groups.manage"},
-	"governance": {"devices.read", "discovery.read", "governance.read", "governance.manage", "ai.governance.approve"},
-	"deployment": {"installers.download", "deployment_keys.read"},
-	"management": {"overview.read", "reports.aggregate", "reports.export"},
+	"analyst":    {permEventsRead, permConversationsRead, "cartography.read", permDevicesRead, permDiscoveryRead, permDLPDecisionsRead, permHistoryQuery},
+	"dlp":        {permDLPRead, permDLPManage, permDLPPublish, permDLPDecisionsRead, permDevicesRead, permGroupsRead},
+	"dpo":        {permPrivacyRead, permPrivacyManage, permRetentionRead, permRetentionManage, permAuditRead, permReportsAggregate, permIdentityReveal, permEventsRead, permConversationsRead},
+	"auditor":    {permAuditRead, permReportsAggregate, permRolesRead, permHistoryQuery},
+	"technician": {permDevicesRead, "devices.enroll", "devices.approve", "devices.revoke", permDevicesAssignGroup, permGroupsRead, permGroupsManage},
+	"governance": {permDevicesRead, permDiscoveryRead, permGovernanceRead, permGovernanceManage, permAIGovernanceApprove},
+	"deployment": {permInstallersDownload, permDeploymentKeysRead},
+	"management": {"overview.read", permReportsAggregate, permReportsExport},
 }
 var accessNeeds = map[string][]string{
-	"installers.download": {"deployment_keys.read"}, "deployment_keys.rotate": {"deployment_keys.read"}, "deployment_keys.revoke": {"deployment_keys.read"},
-	"apikeys.revoke": {"apikeys.audit"}, "privacy.manage": {"privacy.read"}, "retention.manage": {"retention.read"}, "dlp.manage": {"dlp.read"}, "dlp.publish": {"dlp.read"},
-	"governance.manage": {"governance.read"}, "ai.governance.approve": {"devices.read", "discovery.read"},
-	"members.assign_role": {"members.read", "roles.read"}, "members.invite": {"members.read", "roles.read"}, "members.remove": {"members.read"},
-	"devices.assign_group": {"devices.read", "groups.read"}, "groups.manage": {"groups.read"}, "reports.export": {"reports.aggregate"},
-	"exports.create": {"events.read"}, "filters.share": {"events.read"}, "policy.manage": {"policy.read"},
+	permInstallersDownload: {permDeploymentKeysRead}, "deployment_keys.rotate": {permDeploymentKeysRead}, "deployment_keys.revoke": {permDeploymentKeysRead},
+	permAPIKeysRevoke: {permAPIKeysAudit}, permPrivacyManage: {permPrivacyRead}, permRetentionManage: {permRetentionRead}, permDLPManage: {permDLPRead}, permDLPPublish: {permDLPRead},
+	permGovernanceManage: {permGovernanceRead}, permAIGovernanceApprove: {permDevicesRead, permDiscoveryRead},
+	"members.assign_role": {permMembersRead, permRolesRead}, "members.invite": {permMembersRead, permRolesRead}, "members.remove": {permMembersRead},
+	permDevicesAssignGroup: {permDevicesRead, permGroupsRead}, permGroupsManage: {permGroupsRead}, permReportsExport: {permReportsAggregate},
+	"exports.create": {permEventsRead}, "filters.share": {permEventsRead}, "policy.manage": {"policy.read"},
 }
 
 func accessCatalog() []map[string]any {
 	rows := []map[string]any{}
 	for _, p := range permissionCatalog {
-		mfa := slices.Contains([]string{"roles.manage", "privacy.manage", "identity.reveal", "identity.erase", "identity.rotate", "content.purge", "apikeys.revoke", "ai.governance.approve", "ldap.manage", "sso.manage", "governance.manage"}, p)
+		mfa := slices.Contains([]string{"roles.manage", permPrivacyManage, permIdentityReveal, permIdentityErase, permIdentityRotate, "content.purge", permAPIKeysRevoke, permAIGovernanceApprove, permLDAPManage, permSSOManage, permGovernanceManage}, p)
 		rows = append(rows, map[string]any{"id": p, "category": strings.SplitN(p, ".", 2)[0], "delegable": p != permRolesManage, "api_key": keyUsable(p), "requires": accessNeeds[p], "fresh_mfa": mfa})
 	}
 	return rows
 }
 func (a *App) registerAccess() {
-	a.sessionOnly("GET /api/reports/export", "reports.export", a.exportReports)
+	a.sessionOnly("GET /api/reports/export", permReportsExport, a.exportReports)
 	a.sessionOnly("GET /api/permissions/catalog", "", func(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 		reply(w, 200, accessCatalog())
 		return nil
@@ -89,15 +114,15 @@ func (a *App) registerAccess() {
 	a.sessionOnly("GET /api/profile/permissions", "", a.effectiveRights)
 	a.sessionOnly("GET /api/members/{id}/permissions", permMembersRead, a.effectiveRights)
 	a.sessionOnly("GET /api/roles/{name}/impact", permRolesManage, a.roleMembers)
-	a.sessionOnly("GET /api/organization/api-keys", "apikeys.audit", a.organizationKeys)
-	a.sessionOnly("DELETE /api/organization/api-keys/{id}", "apikeys.revoke", a.revokeManagedKey)
+	a.sessionOnly("GET /api/organization/api-keys", permAPIKeysAudit, a.organizationKeys)
+	a.sessionOnly("DELETE /api/organization/api-keys/{id}", permAPIKeysRevoke, a.revokeManagedKey)
 }
 func (a *App) effectiveRights(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	user := r.PathValue("id")
 	if user == "" {
 		user = s.UserID
 	} else {
-		if !uuidPattern.MatchString(user) || !hasPermission(s.Permissions, "roles.read") {
+		if !uuidPattern.MatchString(user) || !hasPermission(s.Permissions, permRolesRead) {
 			return forbidden()
 		}
 		var exists bool
@@ -166,57 +191,72 @@ func migrateAccess(ctx context.Context, tx pgx.Tx) error {
 		return err
 	}
 	for _, org := range ids {
-		if _, err = tx.Exec(ctx, sqlSetOrganizationContext, org); err != nil {
+		if err = migrateOrganizationAccess(ctx, tx, org, done); err != nil {
 			return err
-		}
-		for name, rights := range builtinRolePermissions {
-			tag, e := tx.Exec(ctx, `INSERT INTO roles(organization_id,name,permissions,builtin) VALUES($1,$2,$3,true) ON CONFLICT(organization_id,name) DO UPDATE SET permissions=excluded.permissions WHERE roles.builtin AND roles.permissions IS DISTINCT FROM excluded.permissions`, org, name, rights)
-			if e != nil {
-				return e
-			}
-			if tag.RowsAffected() == 0 {
-				var builtin bool
-				if e = tx.QueryRow(ctx, "SELECT builtin FROM roles WHERE name=$1 AND organization_id=$2", name, org).Scan(&builtin); e != nil || !builtin {
-					return fmt.Errorf("reserved role conflict: %s", name)
-				}
-			}
-		}
-		if !done {
-			if _, err = tx.Exec(ctx, "UPDATE memberships SET role='viewer' WHERE organization_id=$1 AND role='analyst' AND NOT EXISTS(SELECT 1 FROM roles WHERE name='analyst' AND organization_id=$1)", org); err != nil {
-				return err
-			}
-		}
-		if done {
-			continue
-		}
-		rows, err := tx.Query(ctx, `SELECT name,permissions,false FROM roles WHERE NOT builtin AND organization_id=$1 UNION ALL SELECT id::text,permissions,true FROM api_keys WHERE organization_id=$1 AND revoked_at IS NULL AND expires_at>now()`, org)
-		if err != nil {
-			return err
-		}
-		items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[accessRecord])
-		if err != nil {
-			return err
-		}
-		for _, item := range items {
-			rights, err := migratedRights(item)
-			if err != nil {
-				return fmt.Errorf("organization %s: %w", org, err)
-			}
-			if item.Key {
-				if len(rights) == 0 {
-					_, err = tx.Exec(ctx, "UPDATE api_keys SET revoked_at=coalesce(revoked_at,now()) WHERE id=$1", item.Name)
-				} else {
-					_, err = tx.Exec(ctx, "UPDATE api_keys SET permissions=$2 WHERE id=$1", item.Name, rights)
-				}
-			} else {
-				_, err = tx.Exec(ctx, "UPDATE roles SET permissions=$2 WHERE name=$1 AND NOT builtin AND organization_id=$3", item.Name, rights, org)
-			}
-			if err != nil {
-				return err
-			}
 		}
 	}
 	_, err = tx.Exec(ctx, `SELECT set_config('milvago.organization_id','',true); DELETE FROM schema_migrations WHERE version IN (2026110563,2026121501); INSERT INTO schema_migrations(version) VALUES(20261215) ON CONFLICT DO NOTHING`)
+	return err
+}
+
+func migrateOrganizationAccess(ctx context.Context, tx pgx.Tx, org string, done bool) error {
+	if _, err := tx.Exec(ctx, sqlSetOrganizationContext, org); err != nil {
+		return err
+	}
+	if err := convergeBuiltinRoles(ctx, tx, org); err != nil {
+		return err
+	}
+	if done {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, "UPDATE memberships SET role='viewer' WHERE organization_id=$1 AND role='analyst' AND NOT EXISTS(SELECT 1 FROM roles WHERE name='analyst' AND organization_id=$1)", org); err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `SELECT name,permissions,false FROM roles WHERE NOT builtin AND organization_id=$1 UNION ALL SELECT id::text,permissions,true FROM api_keys WHERE organization_id=$1 AND revoked_at IS NULL AND expires_at>now()`, org)
+	if err != nil {
+		return err
+	}
+	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[accessRecord])
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		if err = migrateAccessRecord(ctx, tx, org, item); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func convergeBuiltinRoles(ctx context.Context, tx pgx.Tx, org string) error {
+	for name, rights := range builtinRolePermissions {
+		tag, err := tx.Exec(ctx, `INSERT INTO roles(organization_id,name,permissions,builtin) VALUES($1,$2,$3,true) ON CONFLICT(organization_id,name) DO UPDATE SET permissions=excluded.permissions WHERE roles.builtin AND roles.permissions IS DISTINCT FROM excluded.permissions`, org, name, rights)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			var builtin bool
+			if err = tx.QueryRow(ctx, "SELECT builtin FROM roles WHERE name=$1 AND organization_id=$2", name, org).Scan(&builtin); err != nil || !builtin {
+				return fmt.Errorf("reserved role conflict: %s", name)
+			}
+		}
+	}
+	return nil
+}
+
+func migrateAccessRecord(ctx context.Context, tx pgx.Tx, org string, item accessRecord) error {
+	rights, err := migratedRights(item)
+	if err != nil {
+		return fmt.Errorf("organization %s: %w", org, err)
+	}
+	switch {
+	case !item.Key:
+		_, err = tx.Exec(ctx, "UPDATE roles SET permissions=$2 WHERE name=$1 AND NOT builtin AND organization_id=$3", item.Name, rights, org)
+	case len(rights) == 0:
+		_, err = tx.Exec(ctx, "UPDATE api_keys SET revoked_at=coalesce(revoked_at,now()) WHERE id=$1", item.Name)
+	default:
+		_, err = tx.Exec(ctx, "UPDATE api_keys SET permissions=$2 WHERE id=$1", item.Name, rights)
+	}
 	return err
 }
 
@@ -253,5 +293,5 @@ func migratedRights(item accessRecord) ([]string, error) {
 
 func canReadDecisions(r *http.Request) bool {
 	p := privacyFor(r)
-	return p != nil && p.session != nil && hasPermission(p.session.Permissions, "dlp.decisions.read")
+	return p != nil && p.session != nil && hasPermission(p.session.Permissions, permDLPDecisionsRead)
 }

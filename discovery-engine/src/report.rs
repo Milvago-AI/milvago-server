@@ -1,4 +1,7 @@
-use crate::*;
+use crate::{
+    Catalog, Coverage, CoverageStatus, Engine, EntityKind, Evaluation, Evidence, Expression, Field,
+    MAX_ENTITIES, Report, Snapshot, Source, VERSION, identifier, validate_snapshot,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn validate(report: &Report, catalog: &Catalog) -> Result<(), String> {

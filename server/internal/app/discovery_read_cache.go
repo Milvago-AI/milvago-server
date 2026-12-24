@@ -64,55 +64,19 @@ func (c *discoveryReadCache) loadAttempt(ctx context.Context, key discoveryReadK
 		c.Unlock()
 		return nil, apiError{503, "discovery_busy", "Discovery summaries are stopping."}
 	}
-	if c.entries == nil {
-		c.entries = make(map[discoveryReadKey]*discoveryReadEntry)
-	}
-	for key, entry := range c.entries {
-		select {
-		case <-entry.done:
-			if !now.Before(entry.expires.Add(2 * time.Second)) {
-				delete(c.entries, key)
-			}
-		default:
-		}
-	}
+	c.expireEntries(now)
 	var previous json.RawMessage
 	var previousUntil time.Time
-	completed := false
-	if entry, ok := c.entries[key]; ok {
-		select {
-		case <-entry.done:
-			if now.Before(entry.expires) {
-				c.Unlock()
-				return entry.value, entry.err
-			}
-			if entry.err == nil && !entry.invalidated {
-				previous, previousUntil = entry.value, entry.expires.Add(2*time.Second)
-			}
-			completed = true
-		default:
-			if !entry.invalidated && entry.previous != nil && now.Before(entry.previousUntil) {
-				value := entry.previous
-				c.Unlock()
-				return value, nil
-			}
+	current, completed := c.entries[key]
+	if completed && !current.finished() {
+		return c.joinFlight(ctx, key, current, now, read, retry)
+	}
+	if completed {
+		if now.Before(current.expires) {
 			c.Unlock()
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-entry.done:
-				// A background budget belongs to its independent transaction. A
-				// live reader gets one coalesced attempt under its own deadline;
-				// no stale grace or background deadline is renewed.
-				if retry && entry.background && errors.Is(entry.err, context.DeadlineExceeded) {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					return c.loadAttempt(ctx, key, read, nil, false)
-				}
-				return entry.value, entry.err
-			}
+			return current.value, current.err
 		}
+		previous, previousUntil = current.grace()
 	}
 	// Each completed page is at most 128 KiB; live entries and computations
 	// together remain bounded to 64, including independent organizations.
@@ -134,25 +98,87 @@ func (c *discoveryReadCache) loadAttempt(ctx context.Context, key discoveryReadK
 	c.entries[key] = entry
 	c.running++
 	if background {
-		if c.work == nil {
-			c.work, c.stop = context.WithCancel(context.Background())
-		}
-		refreshContext, cancel := context.WithTimeout(c.work, 2*time.Second)
+		work, deadline := c.backgroundWork(), time.Now().Add(2*time.Second)
 		c.refreshing++
 		c.workers.Add(1)
 		c.Unlock()
-		go func() {
-			defer c.workers.Done()
-			defer cancel()
-			// compute releases its flight even on panic. A background panic must
-			// not terminate the process or leave an immortal refresh permit.
-			defer func() { _ = recover() }()
-			c.compute(key, entry, func() (json.RawMessage, error) { return refresh(refreshContext) }, true)
-		}()
+		go c.refreshInBackground(work, deadline, key, entry, refresh)
 		return previous, nil
 	}
 	c.Unlock()
 	return c.compute(key, entry, read, false)
+}
+
+// Callers hold the cache lock.
+func (c *discoveryReadCache) expireEntries(now time.Time) {
+	if c.entries == nil {
+		c.entries = make(map[discoveryReadKey]*discoveryReadEntry)
+	}
+	for key, entry := range c.entries {
+		if entry.finished() && !now.Before(entry.expires.Add(2*time.Second)) {
+			delete(c.entries, key)
+		}
+	}
+}
+
+func (e *discoveryReadEntry) finished() bool {
+	select {
+	case <-e.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// grace returns the value a finished entry may still serve during its refresh.
+func (e *discoveryReadEntry) grace() (json.RawMessage, time.Time) {
+	if e.err != nil || e.invalidated {
+		return nil, time.Time{}
+	}
+	return e.value, e.expires.Add(2 * time.Second)
+}
+
+// joinFlight is entered with the cache lock held and always releases it.
+func (c *discoveryReadCache) joinFlight(ctx context.Context, key discoveryReadKey, entry *discoveryReadEntry, now time.Time, read func() (json.RawMessage, error), retry bool) (json.RawMessage, error) {
+	if !entry.invalidated && entry.previous != nil && now.Before(entry.previousUntil) {
+		value := entry.previous
+		c.Unlock()
+		return value, nil
+	}
+	c.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-entry.done:
+		// A background budget belongs to its independent transaction. A
+		// live reader gets one coalesced attempt under its own deadline;
+		// no stale grace or background deadline is renewed.
+		if retry && entry.background && errors.Is(entry.err, context.DeadlineExceeded) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return c.loadAttempt(ctx, key, read, nil, false)
+		}
+		return entry.value, entry.err
+	}
+}
+
+// Callers hold the cache lock.
+func (c *discoveryReadCache) backgroundWork() context.Context {
+	if c.work == nil {
+		c.work, c.stop = context.WithCancel(context.Background())
+	}
+	return c.work
+}
+
+func (c *discoveryReadCache) refreshInBackground(work context.Context, deadline time.Time, key discoveryReadKey, entry *discoveryReadEntry, refresh func(context.Context) (json.RawMessage, error)) {
+	defer c.workers.Done()
+	ctx, cancel := context.WithDeadline(work, deadline)
+	defer cancel()
+	// compute releases its flight even on panic. A background panic must
+	// not terminate the process or leave an immortal refresh permit.
+	defer func() { _ = recover() }()
+	c.compute(key, entry, func() (json.RawMessage, error) { return refresh(ctx) }, true)
 }
 
 func (c *discoveryReadCache) compute(key discoveryReadKey, entry *discoveryReadEntry, read func() (json.RawMessage, error), background bool) (json.RawMessage, error) {

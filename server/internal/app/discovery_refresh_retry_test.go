@@ -34,12 +34,7 @@ func TestDiscoveryRefreshExpiredBudgetDoesNotCancelLiveReaders(t *testing.T) {
 			var once sync.Once
 			finish := func() { once.Do(func() { close(release) }) }
 			t.Cleanup(finish)
-			backgroundError := error(fmt.Errorf("independent refresh: %w", context.DeadlineExceeded))
-			if mode == "background_error" {
-				backgroundError = errors.New("synthetic non-timeout failure")
-			} else if mode == "background_cancelled" {
-				backgroundError = context.Canceled
-			}
+			backgroundError := discoveryRefreshBackgroundError(mode)
 			cache.loadRefreshing(context.Background(), key, func() (json.RawMessage, error) { t.Error("unexpected initial foreground read"); return nil, nil }, func(context.Context) (json.RawMessage, error) {
 				<-release
 				return nil, backgroundError
@@ -66,30 +61,11 @@ func TestDiscoveryRefreshExpiredBudgetDoesNotCancelLiveReaders(t *testing.T) {
 				}, nil)
 			}()
 			awaitDiscoveryRefresh(t, ctx.waiting)
-			switch mode {
-			case "request_cancelled":
-				cancel()
-			case "invalidated":
-				cache.invalidate(key.organization)
-			case "closed":
-				cache.Lock()
-				cache.closed = true
-				cache.Unlock()
-			}
+			interruptDiscoveryRefresh(&cache, mode, key.organization, cancel)
 			finish()
 			awaitDiscoveryRefresh(t, done)
 			awaitDiscoveryRefresh(t, flight.done)
-			if mode == "recover" {
-				if err != nil || string(value) != `{"current":true}` || calls.Load() != 1 {
-					t.Fatalf("background deadline escaped into live reader: value=%s calls=%d err=%v", value, calls.Load(), err)
-				}
-			} else if mode == "foreground_deadline" {
-				if !errors.Is(err, context.DeadlineExceeded) || calls.Load() != 1 {
-					t.Fatal("foreground deadline was retried or lost", err, calls.Load())
-				}
-			} else if err == nil || value != nil || calls.Load() != 0 {
-				t.Fatal("unrelated error, governance change or cancellation retried", mode, err, calls.Load())
-			}
+			requireDiscoveryRefreshOutcome(t, mode, value, err, calls.Load())
 		})
 	}
 }
@@ -133,5 +109,43 @@ func TestDiscoveryRefreshDeadlineRetryCoalescesConcurrentReaders(t *testing.T) {
 	cache.close()
 	if cache.running != 0 || cache.refreshing != 0 {
 		t.Fatal("retry retained permits")
+	}
+}
+
+func discoveryRefreshBackgroundError(mode string) error {
+	switch mode {
+	case "background_error":
+		return errors.New("synthetic non-timeout failure")
+	case "background_cancelled":
+		return context.Canceled
+	}
+	return fmt.Errorf("independent refresh: %w", context.DeadlineExceeded)
+}
+
+func interruptDiscoveryRefresh(cache *discoveryReadCache, mode, organization string, cancel context.CancelFunc) {
+	switch mode {
+	case "request_cancelled":
+		cancel()
+	case "invalidated":
+		cache.invalidate(organization)
+	case "closed":
+		cache.Lock()
+		cache.closed = true
+		cache.Unlock()
+	}
+}
+
+func requireDiscoveryRefreshOutcome(t testing.TB, mode string, value json.RawMessage, err error, calls int32) {
+	t.Helper()
+	if mode == "recover" {
+		if err != nil || string(value) != `{"current":true}` || calls != 1 {
+			t.Fatalf("background deadline escaped into live reader: value=%s calls=%d err=%v", value, calls, err)
+		}
+	} else if mode == "foreground_deadline" {
+		if !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
+			t.Fatal("foreground deadline was retried or lost", err, calls)
+		}
+	} else if err == nil || value != nil || calls != 0 {
+		t.Fatal("unrelated error, governance change or cancellation retried", mode, err, calls)
 	}
 }
