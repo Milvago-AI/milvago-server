@@ -304,7 +304,8 @@ describe('Console workflows', () => {
     });
     render(<App />);
     const logout = await screen.findByRole('button', { name: 'Déconnexion' });
-    vi.useFakeTimers();
+    // Only the session deadline is synthetic. Keep the drawer animation clock live.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       returning = true;
       fireEvent(window, new Event('focus'));
@@ -796,8 +797,13 @@ describe('Console workflows', () => {
     render(<App/>);const user=userEvent.setup();
     const application=await screen.findByRole('button',{name:'Ollama'});
     expect(fetcher.mock.calls.some(([url])=>String(url).includes('/instances?'))).toBe(false);
-    await user.click(application);const dialog=await screen.findByRole('dialog');
-    await user.click(await within(dialog).findByRole('button',{name:'Preuves'}));
+    await user.click(application);
+    const dialog = await waitFor(() => {
+      const current = screen.getByRole('dialog', { name: 'Ollama' });
+      expect(within(current).getByRole('button', { name: 'Preuves' })).toBeEnabled();
+      return current;
+    });
+    await user.click(within(dialog).getByRole('button', { name: 'Preuves' }));
     expect(await within(dialog).findByRole('link',{name:/device-1/})).toHaveAttribute('href','#devices?id=device-1');
     await user.click(within(dialog).getByRole('button',{name:'Suivant'}));
     expect(await within(dialog).findByRole('link',{name:/device-2/})).toBeInTheDocument();
