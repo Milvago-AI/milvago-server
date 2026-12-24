@@ -117,7 +117,7 @@ func validHumanChange(c recoveryHumanChange, root string) bool {
 			return true
 		}
 		v := c.Role
-		if v == nil || v.Organization != c.Organization || v.Name != c.Key || len(v.Permissions) > 4*len(permissionCatalog) || !validPermissions(v.Permissions) {
+		if v == nil || v.Organization != c.Organization || v.Name != c.Key || len(v.Permissions) > 4*len(permissionCatalog) || !allHeld(append(slices.Clone(permissionCatalog), retiredPermissions...), v.Permissions) {
 			return false
 		}
 		_, builtin := builtinRolePermissions[v.Name]

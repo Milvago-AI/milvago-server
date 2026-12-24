@@ -311,6 +311,9 @@ func (a *App) shadowConversations(w http.ResponseWriter, r *http.Request, tx pgx
 			return e
 		}
 		finishShadow(&v.Latest)
+		if !canReadDecisions(r) {
+			v.DLPEvents = 0
+		}
 		items = append(items, v)
 	}
 	if e = rows.Err(); e != nil {

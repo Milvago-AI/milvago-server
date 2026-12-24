@@ -1,4 +1,4 @@
-export const installationSchemaCeiling = 2026121501;
+export const installationSchemaCeiling = 2026122400;
 const prefix = 'MILVAGO-DATABASE-SCHEMA/1 ';
 const unavailable = () => { throw Error('Database schema classification is unavailable; preserve the installation and retry safely.'); };
 

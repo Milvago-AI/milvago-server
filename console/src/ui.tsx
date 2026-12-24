@@ -74,7 +74,7 @@ export function LanguagePicker({ language, choose }: Readonly<{ language: Langua
 export function useResource<T>(path: string) {
   const [data, setData] = useState<T>(); const [error, setError] = useState<unknown>(); const [loading, setLoading] = useState(true); const [version, setVersion] = useState(0);
   useEffect(() => {
-    const controller = new AbortController(); setLoading(true); setError(undefined); setData(undefined);
+    if(!path){setData(undefined); setLoading(false);return;}const controller = new AbortController(); setLoading(true); setError(undefined); setData(undefined);
     request<T>(path, { signal: controller.signal }).then(value => { if (!controller.signal.aborted) setData(value); }).catch(e => { if (!controller.signal.aborted) setError(e); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [path, version]);
@@ -273,16 +273,17 @@ export function idFromHash(): string {
   const raw = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('id') ?? '';
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw) ? raw : '';
 }
-export function can(session: Session, permission: string) { return session.permissions?.includes(permission) ?? false; }
+const legacyAccess:Record<string,string[]>={"devices.manage":["devices.enroll","devices.approve","devices.revoke","devices.delete","devices.assign_group","groups.manage"],"devices.read":["groups.read"],"members.read":["roles.read"],"members.manage":["members.invite","members.remove","members.assign_role","members.update_language"],"events.read":["conversations.read","cartography.read","exports.create","filters.share","dlp.decisions.read","history.query"],"policy.manage":["policy.read","dlp.read","dlp.manage","dlp.publish","governance.read","governance.manage","history.query"],"settings.manage":["privacy.read","privacy.manage","retention.read","retention.manage"],"directory.manage":["ldap.manage","sso.manage"],"installers.manage":["installers.download","deployment_keys.read","deployment_keys.rotate","deployment_keys.revoke"],"reports.aggregate":["reports.export"],"identity.erase":["identity.rotate"],"audit.read":["history.query"],"discovery.read":["history.query"]};
+export function can(session: Session, permission: string) { return !!session.permissions?.includes(permission) || (!session.access_version && (permission==="apikeys.create"||!!session.permissions?.some(p=>legacyAccess[p]?.includes(permission)))); }
 // Whether this instance refuses every write. Deliberately not folded into `can()`:
 // a permission answers "may this account do it", this answers "does this instance
 // accept it at all", and the two must stay apart — a demonstration keeps its
 // configuration screens open to look at, which is exactly what removing the
 // permission would take away.
 export function readOnly(session: Session) { return session.demo_read_only === true; }
-export function canManage(session: Session) { return can(session, 'members.manage'); }
+export function canManage(session: Session) { return ['members.assign_role','members.remove','members.update_language'].some(p=>can(session,p)); }
 /** Approving, revoking and deleting devices: the server gates them on devices.manage. */
-export function canManageDevices(session: Session) { return can(session, 'devices.manage'); }
+export function canManageDevices(session: Session) { return can(session, 'devices.delete'); }
 export function canAnalyze(session: Session) { return !session.privacy?.aggregate_only && can(session, 'events.read'); }
 export function RefreshButton({ onClick }: Readonly<{ onClick: () => void }>) { const t = useText(); return <button className="button secondary" onClick={onClick}><Icon name="refresh" />{t("refresh")}</button>; }
 

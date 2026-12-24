@@ -124,7 +124,7 @@ SELECT NOT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname<>'public'
   SELECT 1 / CASE WHEN count(*) BETWEEN 2 AND 4096 AND min(version)>0
     AND bool_or(version=1) AND bool_or(version=2)
     -- Keep this source-bound ceiling aligned with the compiled runtime.
-    AND max(version)<=2026121501 THEN 1 ELSE 0 END AS installation_schema_guard,
+    AND max(version)<=2026122400 THEN 1 ELSE 0 END AS installation_schema_guard,
     max(version) AS installation_schema_version FROM bounded \gset
   WITH bounded AS MATERIALIZED(SELECT singleton FROM ONLY public.app_config LIMIT 2)
   SELECT 1 / CASE WHEN count(*)=1 AND bool_and(singleton) THEN 1 ELSE 0 END AS installation_schema_guard FROM bounded \gset

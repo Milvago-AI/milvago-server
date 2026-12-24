@@ -198,7 +198,7 @@ func TestMacOSUnsignedInstallerCannotAuthorizeDownloadOrCampaign(t *testing.T) {
 	request := httptest.NewRequest("GET", "/api/installer/macos", nil)
 	request.SetPathValue("platform", "macos")
 	response := httptest.NewRecorder()
-	err = app.downloadInstaller(response, request, tx, &Session{OrganizationID: tx.org, UserID: "synthetic-user"})
+	err = app.downloadInstaller(response, request, tx, &Session{OrganizationID: tx.org, UserID: "synthetic-user", Permissions: []string{"installers.download", "deployment_keys.read"}})
 	if value, ok := err.(apiError); !ok || value.status != 503 || value.code != "installer_unavailable" {
 		t.Fatal("Mac download was not refused before packaging")
 	}
@@ -226,7 +226,7 @@ func TestMacOSInstallerDownloadPlatformDispatchIsClosed(t *testing.T) {
 			request := httptest.NewRequest("GET", "/api/installer/synthetic", nil)
 			request.SetPathValue("platform", test.platform)
 			response := httptest.NewRecorder()
-			err := app.downloadInstaller(response, request, tx, &Session{OrganizationID: tx.org, UserID: "synthetic-user"})
+			err := app.downloadInstaller(response, request, tx, &Session{OrganizationID: tx.org, UserID: "synthetic-user", Permissions: []string{"installers.download", "deployment_keys.read"}})
 			value, ok := err.(apiError)
 			if !ok || value.status != test.status || tx.queries != test.queries {
 				t.Fatalf("unexpected download dispatch: status=%d queries=%d", value.status, tx.queries)

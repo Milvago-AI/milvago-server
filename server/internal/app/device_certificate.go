@@ -216,6 +216,10 @@ func (a *App) registerChannelRoutes() {
 // administrator. The device never sends the private key to the console. The
 // previous certificate is disabled immediately, even before activation.
 func (a *App) recoverCertificate(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	// Recovery invalidates the previous certificate and approves its replacement.
+	if !hasPermission(s.Permissions, "devices.revoke") {
+		return forbidden()
+	}
 	var body struct {
 		Org      string `json:"organization_id"`
 		ID       string `json:"device_id"`

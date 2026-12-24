@@ -3,7 +3,7 @@ import { ObservabilityPage } from './ObservabilityPage';
 import { App } from './App';
 import { PublisherPanel } from './PublisherPanel';
 import { DetectionCatalog } from './DetectionCatalog';
-import { translate } from './ui';
+import { can, translate } from './ui';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -67,7 +67,7 @@ it('discards revealed projections on revocation notification before refetch comp
 });
 
 it('defaults export to aliases and requires explicit selection of revealed identities',()=>{
- render(wrap(<ExportMenu criteria={{}}/>));
+ render(wrap(<ExportMenu criteria={{}}/>,[...session.permissions,'events.read','exports.create']));
  expect(screen.getByRole('combobox',{name:'Export identity'})).toHaveValue('aliases');
  fireEvent.change(screen.getByRole('combobox',{name:'Export identity'}),{target:{value:'revealed'}});
  expect(screen.getByRole('combobox',{name:'Export identity'})).toHaveValue('revealed');
@@ -368,7 +368,7 @@ it('exports the displayed cells as a spreadsheet-safe CSV',async()=>{
  Object.defineProperty(URL,'createObjectURL',{configurable:true,value:(blob:Blob)=>{blobs.push(blob);return 'blob:synthetic'}});
  Object.defineProperty(URL,'revokeObjectURL',{configurable:true,value:()=>{}});
  const click=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});
- render(wrap(<ReportsPanel/>));
+ render(wrap(<ReportsPanel/>,['reports.aggregate','reports.export']));
  await screen.findByRole('columnheader',{name:'Team'});
  fireEvent.click(screen.getByRole('button',{name:'Groups'}));
  fireEvent.click(screen.getByRole('button',{name:'Export'}));
@@ -395,4 +395,27 @@ it('binds a content rotation to the displayed organization and version', async (
  await screen.findByText(/No progress for ten minutes/);
  expect(screen.queryByRole('textbox')).toBeNull();
  expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body))).toEqual({organization_id:session.organization.id,version:4,reason:'Routine rotation'});
+});
+it('does not infer any new scope from the role name or broad legacy permissions in v2',()=>{
+ const current:Session={...session,access_version:2,permissions:['events.read','devices.manage','policy.manage']};
+ for(const permission of ['dlp.publish','dlp.decisions.read','reports.export','devices.revoke','apikeys.create','conversations.read','cartography.read','exports.create']){
+  expect(can(current,permission)).toBe(false);
+ }
+ expect(can({...current,organization:{...current.organization,role:'viewer'},permissions:['devices.approve']},'devices.approve')).toBe(true);
+});
+it('keeps reports readable without export permission',async()=>{
+ serveAggregate(aggregate());
+ render(<Context.Provider value={{session:{...session,access_version:2,permissions:['reports.aggregate']},language:'en',refreshSession:async()=>{}}}><ReportsPanel/></Context.Provider>);
+ await screen.findByRole('columnheader',{name:'Team'});
+ expect(screen.queryByRole('button',{name:'Export'})).toBeNull();
+});
+it('sends report exports through the server under the current contract',async()=>{
+ serveAggregate(aggregate());
+ let path='';
+ vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(function(this:HTMLAnchorElement){path=this.getAttribute('href')??''});
+ render(<Context.Provider value={{session:{...session,access_version:2,permissions:['reports.aggregate','reports.export']},language:'en',refreshSession:async()=>{}}}><ReportsPanel/></Context.Provider>);
+ await screen.findByRole('columnheader',{name:'Team'});
+ fireEvent.click(screen.getByRole('button',{name:'Groups'}));
+ fireEvent.click(screen.getByRole('button',{name:'Export'}));
+ expect(path).toBe('/api/reports/export?breakdown=groups');
 });

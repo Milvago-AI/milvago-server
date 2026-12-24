@@ -18,14 +18,14 @@ BEGIN
  FROM public.sessions s WHERE s.token_hash=session_digest AND s.organization_id=tenant
  AND s.expires_at>statement_timestamp() AND s.identity_expires_at>statement_timestamp();
  IF actor IS NULL THEN RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='historical job actor unavailable'; END IF;
- needed:=CASE family_name WHEN 'events' THEN 'events.read' WHEN 'conversations' THEN 'events.read'
+ needed:=CASE family_name WHEN 'events' THEN 'events.read' WHEN 'conversations' THEN 'conversations.read'
  WHEN 'inventory' THEN 'policy.manage' WHEN 'health' THEN 'policy.manage' WHEN 'discovery' THEN 'discovery.read'
- WHEN 'dlp' THEN 'events.read' WHEN 'audit' THEN 'audit.read' ELSE NULL END;
+ WHEN 'dlp' THEN 'dlp.decisions.read' WHEN 'audit' THEN 'audit.read' ELSE NULL END;
  IF needed IS NULL OR (with_content AND family_name NOT IN('events','conversations','dlp')) OR (with_identity AND family_name='health') THEN
   RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='historical job scope unavailable';
  END IF;
  SELECT a.permissions INTO privileges FROM public.effective_access(actor,tenant) a;
- IF privileges IS NULL OR NOT coalesce(needed=ANY(privileges),false) OR (with_content AND NOT coalesce('content.read'=ANY(privileges),false))
+ IF privileges IS NULL OR NOT coalesce('history.query'=ANY(privileges),false) OR NOT coalesce(needed=ANY(privileges),false) OR (with_content AND NOT coalesce('content.read'=ANY(privileges),false))
  OR (with_identity AND NOT coalesce('identity.reveal'=ANY(privileges),false)) OR ((with_content OR with_identity) AND NOT fresh) THEN
   RAISE EXCEPTION USING ERRCODE='42501',MESSAGE='historical job permission unavailable';
  END IF;

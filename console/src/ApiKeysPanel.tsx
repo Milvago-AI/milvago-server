@@ -2,7 +2,8 @@ import { Fragment, useContext, useState } from "react";
 import type { SubmitEvent } from "react";
 import { ApiError } from "./api";
 import type { ApiKey, ApiKeyCreated, ApiKeyExpiryDays } from "./api";
-import { permLabel } from "./RolesPanel";
+import { can } from "./ui";
+import { EffectiveAccess,permLabel } from "./RolesPanel";
 import {
   Badge,
   Card,
@@ -67,7 +68,7 @@ export function ApiKeysPanel() {
   const atLimit = (resource.data?.items.length ?? 0) >= activeLimit;
   return (
     <>
-    <section className="panel table-panel">
+    {session.access_version&&<EffectiveAccess/>}{can(session,"apikeys.audit")&&<OrganizationKeys/>}<section className="panel table-panel">
       <div className="section-heading">
         <div>
           <h2>{t("apiKeys")}</h2>
@@ -77,7 +78,7 @@ export function ApiKeysPanel() {
         </div>
         <button
           className="button primary"
-          disabled={atLimit}
+          hidden={!can(session,"apikeys.create")} disabled={atLimit || !can(session,"apikeys.create")}
           title={
             atLimit
               ? t("limitOf5ActiveKeysReached")
@@ -403,7 +404,7 @@ function CreateApiKeyDialog({
   // Nothing is pre-checked: a key should start with no authority and be widened
   // deliberately, and the list is the caller's own rights so it can never offer
   // a permission the server would refuse.
-  const offered = session.permissions ?? [];
+  const offered = session.key_permissions ?? session.permissions ?? [];
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
@@ -542,7 +543,7 @@ function CreateApiKeyDialog({
             natural way to automate a mass deployment) — so it has to be said at
             the moment the box is ticked, not buried in documentation.
           */}
-          {permissions.includes("installers.manage") && (
+          {(permissions.includes("installers.download")||permissions.includes("installers.manage")) && (
             <Notice
               tone="warning"
               title={t("thisPermissionOutlivesTheKey")}
@@ -609,4 +610,10 @@ function CreateApiKeyDialog({
       </form>
     </Dialog>
   );
+}
+
+function OrganizationKeys(){
+ const t=useText();const {session}=useContext(Context);const mutation=useMutation();const [offset,setOffset]=useState(0);
+ const keys=useResource<{items:(ApiKey&{revoked_at?:string;user_id:string})[]}>("/api/organization/api-keys?limit=50&offset="+offset);
+ return <section className="panel"><h2>{t("access_apikeys_audit")}</h2><ErrorNotice error={mutation.error}/><ResourceView resource={keys}>{data=><>{data.items.map(k=><p key={k.id}>{k.name} · {k.user_id} · {k.permissions.map(p=>permLabel(t,p)).join(", ")} · {k.revoked_at??k.expires_at} {!k.revoked_at&&can(session,"apikeys.revoke")&&<button type="button" className="button danger small" disabled={mutation.pending} onClick={()=>{if(window.confirm(t("revokeThisKey")))void mutation.run("/api/organization/api-keys/"+encodeURIComponent(k.id),"DELETE").then(keys.reload).catch(()=>undefined)}}>{t("revoke")}</button>}</p>)}<button className="button secondary" disabled={!offset} onClick={()=>setOffset(offset-50)}>←</button><button className="button secondary" disabled={data.items.length<50} onClick={()=>setOffset(offset+50)}>→</button></>}</ResourceView></section>
 }

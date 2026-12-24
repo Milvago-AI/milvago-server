@@ -66,7 +66,7 @@ function DiscoverySwitch() {
   const resource = useResource<Privacy>('/api/privacy');
   const mutation = useMutation();
   const [reason, setReason] = useState('');
-  const editable = can(session, 'settings.manage');
+  const editable = can(session, 'privacy.manage');
 
   async function save(privacy: Privacy, enabled: boolean) {
     // The whole document is sent back, as Privacy does: a partial write would reset the

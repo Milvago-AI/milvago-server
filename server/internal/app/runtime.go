@@ -24,7 +24,7 @@ const (
 	RoleIdentityMaintenance = "identity-maintenance"
 	RoleHealthMaintenance   = "health-maintenance"
 
-	runtimeSchemaVersion = 2026121501
+	runtimeSchemaVersion = 2026122400
 )
 
 func (c Config) ProcessRole() string {

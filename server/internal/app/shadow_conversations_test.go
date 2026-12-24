@@ -326,7 +326,7 @@ func testConversationContentGuards(t *testing.T, base time.Time) {
 	// Revealed, but the role does not carry content.read. Reaching contentDenied
 	// now takes a role that may lift an identity and still not read the text —
 	// the two rights are distinct, and the order of the gates says so.
-	requireHTTP(t, f.call("POST", "/api/roles", map[string]any{"name": "revealer", "permissions": []string{"overview.read", "events.read", "identity.reveal"}}, f.csrf), 201)
+	requireHTTP(t, f.call("POST", "/api/roles", map[string]any{"name": "revealer", "permissions": []string{"overview.read", "events.read", "conversations.read", "identity.reveal"}}, f.csrf), 201)
 	setRole := func(role string) {
 		t.Helper()
 		if _, e := f.admin.Exec(ctx, `UPDATE memberships SET role=$1 WHERE organization_id=$2 AND user_id=$3`, role, f.org, f.user); e != nil {

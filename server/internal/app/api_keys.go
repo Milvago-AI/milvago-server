@@ -64,7 +64,7 @@ var apiKeyLifetimes = map[int]bool{30: true, 90: true, 365: true}
 // db.go, and would silently strip the capability from every existing custom role.
 func (a *App) registerAPIKeyRoutes() {
 	a.sessionOnly("GET /api/profile/api-keys", "", a.apiKeys)
-	a.sessionOnly("POST /api/profile/api-keys", "", a.createAPIKey)
+	a.sessionOnly("POST /api/profile/api-keys", "apikeys.create", a.createAPIKey)
 	a.sessionOnly("DELETE /api/profile/api-keys/{id}", "", a.revokeAPIKey)
 }
 
@@ -409,7 +409,10 @@ func (s *Session) mayGrant(permissions []string) bool {
 // hand someone a role that is broader than the key itself.
 func mayGrantRole(ctx context.Context, tx pgx.Tx, s *Session, role string) (bool, error) {
 	var permissions []string
-	if e := tx.QueryRow(ctx, `SELECT permissions FROM roles WHERE name=$1 FOR SHARE`, role).Scan(&permissions); e != nil {
+	if e := tx.QueryRow(ctx, `SELECT permissions FROM roles WHERE name=$1 AND organization_id=$2 FOR SHARE`, role, s.OrganizationID).Scan(&permissions); e != nil {
+		if e == pgx.ErrNoRows {
+			return false, bad("Unknown role for this organization.")
+		}
 		return false, e
 	}
 	return allHeld(s.Permissions, permissions), nil
@@ -515,8 +518,13 @@ func (a *App) createAPIKey(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s 
 	if !apiKeyLifetimes[body.ExpiresInDays] {
 		return bad("Choose an expiry of 30, 90 or 365 days.")
 	}
-	if len(body.Permissions) == 0 {
-		return bad("Choose at least one permission for the key.")
+	if len(body.Permissions) == 0 || len(body.Permissions) > 64 {
+		return bad("Choose between 1 and 64 permissions for the key.")
+	}
+	for _, p := range body.Permissions {
+		if !keyUsable(p) {
+			return bad("Permission unavailable for keys.")
+		}
 	}
 	if !validPermissions(body.Permissions) {
 		return bad("Unknown permission.")

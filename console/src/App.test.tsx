@@ -7,7 +7,7 @@ import type { Session } from './api';
 import { browser } from './secondFactor';
 import type { ShadowSettings } from './shadow/types';
 
-const adminPermissions = ['overview.read', 'events.read', 'devices.read', 'devices.manage', 'members.read', 'members.manage', 'settings.manage', 'policy.manage', 'installers.manage'];
+const adminPermissions = ["apikeys.create","cartography.read","content.read","conversations.read","deployment_keys.read","deployment_keys.revoke","deployment_keys.rotate","devices.approve","devices.assign_group","devices.delete","devices.enroll","devices.read","devices.revoke","discovery.catalog.manage","discovery.manage","discovery.read","discovery.run","dlp.decisions.read","dlp.manage","dlp.publish","dlp.read","events.read","exports.create","filters.share","governance.manage","governance.read","groups.manage","groups.read","history.query","installers.download","members.assign_role","members.invite","members.read","members.remove","members.update_language","overview.read","policy.manage","policy.read","privacy.manage","privacy.read","reports.aggregate","reports.export","retention.manage","retention.read","roles.read","settings.manage"];
 const session: Session = { user: { id: 'user-1', email: 'admin@example.org', display_name: 'Administrateur' }, organization: { id: 'org-1', name: 'Organisation de test', role: 'admin' }, organizations: [{ id: 'org-1', name: 'Organisation de test', role: 'admin' }], permissions: adminPermissions, csrf_token: 'session-csrf', edition: 'community' };
 const confirmedSettings = { name: 'Organisation de test', event_retention_days: 30, public_url: 'https://console.example.org', public_url_confirmed: true, public_url_editable: true };
 const deviceShadowSettings: ShadowSettings = { revision: 5, inherit_sections: [], inherited_from: {}, capabilities: { model_access_browser: false, model_access_native: false, browser: true, native: false, organization_inheritance: false, content_storage: true, device_overrides: true, local_privacy: true, local_privacy_patterns: false, usage_sensitivity: false, file_names: true, signed_updates: false }, config: { enrollment: { approval: 'manual', cidrs: [] }, collection: { enabled: true, store_content: false, store_file_names: true, content_retention_days: 7 }, services: [{ id: 'chatgpt', domains: ['chatgpt.com'], mode: 'observe', redirect_url: '', enabled: true }], protection: { block_uploads: false, keywords: [], exact: 'observe', unicode: 'observe', fuzzy: 'off', exceptions: [], message: '' }, privacy: { enabled: false, review: false, types: [], custom_rules: [] }, classification: { browser: ['iban', 'card', 'social_id'], coding: [], medical_terms: ['diagnostic'] }, operations: { metrics_enabled: false, destinations: [], updates: { enabled: false, device_ids: [], percentage: 0, paused_versions: [] } } } };
@@ -656,16 +656,16 @@ describe('Console workflows', () => {
     await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirmer la révocation' }));
     expect(await screen.findByRole('status')).toHaveTextContent('Le poste a été révoqué.');
   });
-  it('offers device actions on devices.manage, the permission the server checks, not members.manage', async () => {
+  it('offers revocation only with devices.revoke, regardless of the role name', async () => {
     window.location.hash = '#devices';
     const approved = { id: 'device-1', hostname: 'Poste de test', platform: 'windows', version: '0.1.0', status: 'approved', last_seen: null, os_user: 'utilisateur-test' };
-    const withoutDevices = { ...session, permissions: adminPermissions.filter(p => p !== 'devices.manage') };
+    const withoutDevices = { ...session, permissions: adminPermissions.filter(p => p !== 'devices.revoke') };
     serve({ '/api/devices': devices([approved]) }, url => url === '/api/session' ? reply(withoutDevices) : undefined);
     const first = render(<App />);
     expect(await screen.findByText('Poste de test')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Révoquer' })).not.toBeInTheDocument();
     first.unmount(); vi.restoreAllMocks();
-    const devicesOnly = { ...session, permissions: ['overview.read', 'events.read', 'devices.read', 'devices.manage'] };
+    const devicesOnly = { ...session, permissions: ['overview.read', 'events.read', 'devices.read', 'devices.revoke'] };
     serve({ '/api/devices': devices([approved]) }, url => url === '/api/session' ? reply(devicesOnly) : undefined);
     render(<App />);
     expect(await screen.findByRole('button', { name: 'Révoquer' })).toBeInTheDocument();
@@ -727,7 +727,7 @@ describe('Console workflows', () => {
   });
   it('limits a viewer to readable administration settings', async () => {
     window.location.hash = '#settings';
-    serve({ '/api/settings': { name: 'Organisation de test', event_retention_days: 30 } }, url => url === '/api/session' ? reply({ ...session, organization: { ...session.organization, role: 'viewer' } }) : undefined);
+    serve({ '/api/settings': { name: 'Organisation de test', event_retention_days: 30 } }, url => url === '/api/session' ? reply({ ...session, permissions:["apikeys.create","cartography.read","conversations.read","devices.read","discovery.read","dlp.decisions.read","events.read","exports.create","filters.share","groups.read","history.query","overview.read","reports.aggregate","reports.export"],organization: { ...session.organization, role: 'viewer' } }) : undefined);
     render(<App />);
     expect(await screen.findByRole('textbox', { name: 'Nom de l’organisation' })).toBeDisabled();
     expect(screen.queryByRole('link', { name: /Activité/ })).not.toBeInTheDocument();

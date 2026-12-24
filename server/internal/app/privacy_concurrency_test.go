@@ -95,7 +95,7 @@ func TestPrivacyConcurrentRoleWithdrawal(t *testing.T) {
 	awaitLockWait(t, f, "relation")
 	revoked := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		revoked <- f.call("PUT", "/api/roles/"+role, map[string]any{"permissions": []string{"events.read"}}, f.csrf)
+		revoked <- f.call("PUT", "/api/roles/"+role, map[string]any{"revision": 1, "permissions": []string{"events.read"}}, f.csrf)
 	}()
 	awaitLockWait(t, f, "advisory")
 	if _, e := holder.Exec(ctx, "ROLLBACK"); e != nil {
@@ -164,7 +164,7 @@ func testPrivacyAPIKeyLockOrder(t *testing.T, withdrawal string) {
 	}
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		done <- p.as("key", "PUT", "/api/roles/synthetic-lock-order", map[string]any{"permissions": []string{"events.read"}})
+		done <- p.as("key", "PUT", "/api/members/11111111-1111-4111-8111-111111111111/role", map[string]any{"role": "viewer"})
 	}()
 	waiting := false
 	for ctx.Err() == nil {

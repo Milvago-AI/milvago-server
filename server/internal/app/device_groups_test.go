@@ -365,10 +365,10 @@ func (x *deviceGroupsFixture) assertPermissions(t *testing.T) {
 		decodeJSON(t, w, &k)
 		return k.Secret
 	}
-	readKey := mint(t, []string{"devices.read"})
+	readKey := mint(t, []string{"devices.read", "groups.read"})
 	requireHTTP(t, f.callAs("GET", "/api/groups", nil, nil, "", readKey), 200)
 	requireHTTP(t, f.callAs("POST", "/api/groups", map[string]string{"name": "Key group"}, nil, "", readKey), 403)
-	fleetKey := mint(t, []string{"devices.read", "devices.manage"})
+	fleetKey := mint(t, []string{"devices.read", "groups.read", "groups.manage"})
 	requireHTTP(t, f.callAs("PUT", "/api/groups/"+groupA, map[string]string{"name": "Renamed by key"}, nil, "", fleetKey), 200)
 	requireHTTP(t, f.callAs("GET", "/api/groups/"+groupA+"/shadow", nil, nil, "", fleetKey), 403)
 	requireHTTP(t, f.callAs("PUT", "/api/groups/"+groupA+"/shadow", map[string]any{"revision": 0, "config": map[string]any{}, "inherit_sections": []string{}}, nil, "", fleetKey), 403)

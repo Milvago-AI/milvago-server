@@ -28,6 +28,9 @@ func historicalConversationDLPResultSQL(at time.Time) string {
 // ID or policy decision ID is accepted. Expired selected attribution is an
 // explicit stale-result refusal, never a misleading "no DLP" response.
 func (h *historicalAuditHTTP) conversationDLP(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	if !hasPermission(s.Permissions, "dlp.decisions.read") {
+		return forbidden()
+	}
 	if e := h.ready(r, tx); e != nil {
 		return e
 	}
