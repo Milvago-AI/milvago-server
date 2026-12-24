@@ -629,10 +629,11 @@ func (a *App) cartography(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	// native sources have no selectors to break.
 	// Usage sensitivity is an Enterprise capability: Community emits neither the
 	// per-flow counter nor the totals key, rather than a column of zeroes.
-	flowSensitive, totalSensitive := "", ""
+	flowSensitive, totalSensitive, groupSensitive := "", "", ""
 	if Edition == "commercial" {
-		flowSensitive = `,count(*) FILTER(WHERE sensitivity='sensitive') sensitive`
-		totalSensitive = `,'sensitive',count(*) FILTER(WHERE sensitivity='sensitive')`
+		flowSensitive = `,coalesce(sum(n) FILTER(WHERE sensitivity='sensitive'),0) sensitive`
+		totalSensitive = `,'sensitive',coalesce(sum(n) FILTER(WHERE sensitivity='sensitive'),0)`
+		groupSensitive = `,f.sensitivity`
 	}
 	// The map names a person by the verified association first, then by the OS
 	// account the record belongs to: an informational attribution, kept apart from
@@ -652,6 +653,11 @@ func (a *App) cartography(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	if e != nil {
 		return e
 	}
+	// The planner expects far more groups than exist and sorts the whole period
+	// on disk to form them. Hashing them is several seconds faster over a month.
+	if _, e = tx.Exec(r.Context(), "SET LOCAL enable_sort = off"); e != nil {
+		return e
+	}
 	// The model of an exchange, not the model of one record: a request is written
 	// before it leaves, so the name of the model that answered is only known once the
 	// answer is there, and it lands on the response. Reading it from prompts alone left
@@ -659,7 +665,8 @@ func (a *App) cartography(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	// correlation the extension puts on one submission is what holds the two together.
 	namesArg, criteriaArg := "$"+strconv.Itoa(len(f.Args)+1), "$"+strconv.Itoa(len(f.Args)+2)
 	// Retain one filtered copy for all chart series. The exchange lookup
-	// needs only the newest nonempty label per device and correlation.
+	// needs only the newest nonempty label per device and correlation. Group the
+	// events once: counting them for every metric rescans the whole period.
 	mapJoins := strings.Replace(shadowJoins, " FROM shadow_event_metadata e ", " FROM cartography_events e ", 1)
 
 	projection := cartographyProjection
@@ -671,7 +678,12 @@ func (a *App) cartography(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	query := `WITH cartography_events AS NOT MATERIALIZED (SELECT ` + projection + `,e.organization_id,e.user_key FROM shadow_event_metadata e WHERE ` + f.EventWhere + ` AND NOT ` + attachmentPredicate("e", len(f.Args)+3) + `), filtered AS MATERIALIZED (SELECT ` + projection + `,` + actorBucket + ` actor_bucket,coalesce(c.alias,` + namesArg + `::jsonb->>(` + actorBucket + `),` + osAliasSQL + `,'Unattributed') actor_name` + mapJoins + ` WHERE ` + f.JoinWhere + `), exchange AS (SELECT DISTINCT ON (device_id,correlation_id) device_id,correlation_id,model
  FROM filtered WHERE model<>'' AND correlation_id<>'' AND EXISTS (
  SELECT FROM filtered p WHERE p.kind='prompt' AND p.correlation_id<>'' AND p.model='')
- ORDER BY device_id,correlation_id,occurred_at DESC,id DESC), flows AS (SELECT f.actor_bucket actor_id,f.actor_name,f.tool,f.provider,coalesce(nullif(f.model,''),nullif(xm.model,''),'unknown') model,count(*) count` + flowSensitive + `,count(*) FILTER(WHERE f.action='blocked') blocked FROM filtered f LEFT JOIN exchange xm ON xm.device_id=f.device_id AND xm.correlation_id=f.correlation_id WHERE f.kind='prompt' GROUP BY f.actor_bucket,f.actor_name,f.tool,f.provider,5 LIMIT 10001), series AS (SELECT date_trunc('hour',occurred_at) at,count(*) requests FROM filtered WHERE kind='prompt' GROUP BY 1), capture AS (SELECT provider,count(*) FILTER(WHERE kind='navigation') navigations,count(*) FILTER(WHERE kind='prompt') requests,count(DISTINCT device_id) FILTER(WHERE kind='navigation') devices_seen,count(DISTINCT device_id) FILTER(WHERE kind='prompt') devices_reporting FROM filtered WHERE source='browser' GROUP BY provider) SELECT CASE WHEN (SELECT count(*) FROM flows)>10000 THEN '{"read_overflow":true}'::jsonb ELSE jsonb_build_object('totals',(SELECT jsonb_build_object('requests',count(*) FILTER(WHERE kind='prompt'),'responses',count(*) FILTER(WHERE kind='response'),'navigations',count(*) FILTER(WHERE kind='navigation'),'conversations',count(DISTINCT (device_id,conversation_id)) FILTER(WHERE conversation_id<>''),'actors',count(DISTINCT actor_bucket) FILTER(WHERE actor_bucket<>'unknown'),'tools',count(DISTINCT tool),'providers',count(DISTINCT provider),'models',count(DISTINCT model) FILTER(WHERE model<>'')` + totalSensitive + `,'blocked',count(*) FILTER(WHERE action='blocked')) FROM filtered),'flows',coalesce((SELECT jsonb_agg(x ORDER BY x.count DESC,x.actor_id,x.tool,x.provider,x.model) FROM flows x),'[]'::jsonb),'series',coalesce((SELECT jsonb_agg(x ORDER BY x.at) FROM series x),'[]'::jsonb),'capture',coalesce((SELECT jsonb_agg(x ORDER BY x.navigations DESC,x.provider) FROM capture x WHERE x.navigations>0),'[]'::jsonb),'unattributed',(SELECT count(*) FROM filtered WHERE collaborator_id IS NULL),'criteria',` + criteriaArg + `::jsonb) END`
+ ORDER BY device_id,correlation_id,occurred_at DESC,id DESC), grouped AS MATERIALIZED (
+ SELECT f.kind,f.source,f.device_id,f.actor_bucket,f.actor_name,f.tool,f.provider,f.model,f.action` + groupSensitive + `,f.collaborator_id IS NULL unattributed,
+ CASE WHEN f.kind='prompt' THEN coalesce(nullif(f.model,''),nullif(xm.model,''),'unknown') END flow_model,count(*) n
+ FROM filtered f LEFT JOIN exchange xm ON xm.device_id=f.device_id AND xm.correlation_id=f.correlation_id
+ GROUP BY f.kind,f.source,f.device_id,f.actor_bucket,f.actor_name,f.tool,f.provider,f.model,f.action` + groupSensitive + `,unattributed,flow_model
+ ), flows AS (SELECT actor_bucket actor_id,actor_name,tool,provider,flow_model model,sum(n) count` + flowSensitive + `,coalesce(sum(n) FILTER(WHERE action='blocked'),0) blocked FROM grouped WHERE kind='prompt' GROUP BY actor_bucket,actor_name,tool,provider,flow_model LIMIT 10001), series AS (SELECT date_trunc('hour',occurred_at) at,count(*) requests FROM filtered WHERE kind='prompt' GROUP BY 1), capture AS (SELECT provider,coalesce(sum(n) FILTER(WHERE kind='navigation'),0) navigations,coalesce(sum(n) FILTER(WHERE kind='prompt'),0) requests,count(DISTINCT device_id) FILTER(WHERE kind='navigation') devices_seen,count(DISTINCT device_id) FILTER(WHERE kind='prompt') devices_reporting FROM grouped WHERE source='browser' GROUP BY provider) SELECT CASE WHEN (SELECT count(*) FROM flows)>10000 THEN '{"read_overflow":true}'::jsonb ELSE jsonb_build_object('totals',(SELECT jsonb_build_object('requests',coalesce(sum(n) FILTER(WHERE kind='prompt'),0),'responses',coalesce(sum(n) FILTER(WHERE kind='response'),0),'navigations',coalesce(sum(n) FILTER(WHERE kind='navigation'),0),'conversations',(SELECT count(*) FROM (SELECT device_id,conversation_id FROM filtered WHERE conversation_id<>'' GROUP BY device_id,conversation_id) x),'actors',count(DISTINCT actor_bucket) FILTER(WHERE actor_bucket<>'unknown'),'tools',count(DISTINCT tool),'providers',count(DISTINCT provider),'models',count(DISTINCT model) FILTER(WHERE model<>'')` + totalSensitive + `,'blocked',coalesce(sum(n) FILTER(WHERE action='blocked'),0)) FROM grouped),'flows',coalesce((SELECT jsonb_agg(x ORDER BY x.count DESC,x.actor_id,x.tool,x.provider,x.model) FROM flows x),'[]'::jsonb),'series',coalesce((SELECT jsonb_agg(x ORDER BY x.at) FROM series x),'[]'::jsonb),'capture',coalesce((SELECT jsonb_agg(x ORDER BY x.navigations DESC,x.provider) FROM capture x WHERE x.navigations>0),'[]'::jsonb),'unattributed',(SELECT coalesce(sum(n),0) FROM grouped WHERE unattributed),'criteria',` + criteriaArg + `::jsonb) END`
 	criteria, _ := json.Marshal(f.Criteria)
 	args := append(append([]any{pgx.QueryExecModeDescribeExec}, f.Args...), names, criteria, oldest)
 	if e = tx.QueryRow(r.Context(), query, args...).Scan(&raw); e != nil {
