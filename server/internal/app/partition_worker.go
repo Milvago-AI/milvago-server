@@ -51,6 +51,9 @@ func RunPartitionMaintenance(ctx context.Context, c Config, log *slog.Logger) er
 			err = retireExpiredFactGroups(pass, pool)
 		}
 		if err == nil {
+			err = dropEmptyPartitions(pass, pool, now)
+		}
+		if err == nil {
 			err = refreshTemporalStatistics(pass, pool)
 		}
 		if err == nil {
