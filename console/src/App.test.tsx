@@ -797,13 +797,18 @@ describe('Console workflows', () => {
     render(<App/>);const user=userEvent.setup();
     const application=await screen.findByRole('button',{name:'Ollama'});
     expect(fetcher.mock.calls.some(([url])=>String(url).includes('/instances?'))).toBe(false);
-    await user.click(application);
-    const dialog = await waitFor(() => {
-      const current = screen.getByRole('dialog', { name: 'Ollama' });
-      expect(within(current).getByRole('button', { name: 'Preuves' })).toBeEnabled();
-      return current;
-    });
-    await user.click(within(dialog).getByRole('button', { name: 'Preuves' }));
+    // The drawer defers its children to the next frame. Advance just that
+    // frame so this test doesn't depend on jsdom's visual refresh interval.
+    vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
+    try {
+      await user.click(application);
+      const loading = screen.getByRole('dialog', { name: 'Ollama' });
+      expect(within(loading).getByRole('status')).toBeInTheDocument();
+      expect(fetcher.mock.calls.some(([url]) => String(url).includes('/instances?'))).toBe(false);
+      await act(async () => { vi.advanceTimersToNextFrame(); });
+    } finally { vi.useRealTimers(); }
+    const dialog = screen.getByRole('dialog', { name: 'Ollama' });
+    await user.click(await within(dialog).findByRole('button', { name: 'Preuves' }));
     expect(await within(dialog).findByRole('link',{name:/device-1/})).toHaveAttribute('href','#devices?id=device-1');
     await user.click(within(dialog).getByRole('button',{name:'Suivant'}));
     expect(await within(dialog).findByRole('link',{name:/device-2/})).toBeInTheDocument();
