@@ -433,13 +433,13 @@ func (w macOSCommitWriter) Write(data []byte) (int, error) {
 	return w.ResponseRecorder.Write(data)
 }
 func TestMacOSProvisionRequiresDeploymentKeyRead(t *testing.T) {
-	if err := (&App{}).authorizeMacOSDownload(httptest.NewRequest("POST", "/api/installer/macos/package", nil), nil, &Session{Permissions: []string{"installers.download"}}); err != forbidden() {
+	if (&App{}).authorizeMacOSDownload(httptest.NewRequest("POST", "/api/installer/macos/package", nil), nil, &Session{Permissions: []string{"installers.download"}}) != forbidden() {
 		t.Fatal("package provisioning must check deployment key access first")
 	}
 }
 
 func TestCertificateRecoveryRequiresRevocation(t *testing.T) {
-	if err := (&App{}).recoverCertificate(httptest.NewRecorder(), httptest.NewRequest("POST", "/api/devices/test/certificate/recover", nil), nil, &Session{Permissions: []string{"devices.approve"}}); err != forbidden() {
+	if (&App{}).recoverCertificate(httptest.NewRecorder(), httptest.NewRequest("POST", "/api/devices/test/certificate/recover", nil), nil, &Session{Permissions: []string{"devices.approve"}}) != forbidden() {
 		t.Fatal("approval alone must not replace an existing device certificate")
 	}
 }

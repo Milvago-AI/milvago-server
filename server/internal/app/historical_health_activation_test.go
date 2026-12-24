@@ -37,7 +37,7 @@ func TestHistoricalHealthActivationMigrationServingAndWorkerCompleteRealHTTPJobs
 	if err := p.a.OpenHistoricalServing(ctx); err != nil {
 		t.Fatal("qualified health serving did not start", err)
 	}
-	if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=ARRAY['policy.manage'] WHERE organization_id=$1 AND name='admin'`, p.org); err != nil {
+	if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=ARRAY['policy.manage','history.query'] WHERE organization_id=$1 AND name='admin'`, p.org); err != nil {
 		t.Fatal(err)
 	}
 	caps := historicalHTTPCall(p, "admin", "GET", "/api/history/capabilities", nil, "", nil)

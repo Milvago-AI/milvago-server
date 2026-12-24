@@ -204,11 +204,13 @@ export type DirectoryUser = {
   display_name: string;
 };
 
+export type HistoricalFamily = 'inventory' | 'conversations' | 'events';
+
 export class ApiError extends Error {
   status: number;
   code: string;
-  historicalFamily?: 'inventory' | 'conversations' | 'events';
-  constructor(status: number, code: string, message: string, historicalFamily?: 'inventory' | 'conversations' | 'events') {
+  historicalFamily?: HistoricalFamily;
+  constructor(status: number, code: string, message: string, historicalFamily?: HistoricalFamily) {
     super(message);
     this.status = status;
     this.code = code;
@@ -300,7 +302,7 @@ async function rawErrorBody(response: Response, signal?: AbortSignal): Promise<s
   }
 }
 
-function asyncResource(path: string): 'inventory' | 'conversations' | 'events' {
+function asyncResource(path: string): HistoricalFamily {
   if (path.startsWith('/api/detection/') || path.startsWith('/api/discovery/inventory')) return 'inventory';
   return path.split('?')[0] === '/api/shadow/conversations' ? 'conversations' : 'events';
 }

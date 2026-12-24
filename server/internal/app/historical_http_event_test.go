@@ -13,7 +13,7 @@ import (
 func historicalHTTPEventFixture(t *testing.T) (*projectionFixture, *historicalJobStore, *historicalKeyRing, historicalQuery) {
 	t.Helper()
 	p, store, query := historicalEventWorkerFixture(t)
-	if _, err := p.admin.Exec(context.Background(), `UPDATE public.roles SET permissions=ARRAY['events.read'] WHERE organization_id=$1 AND name='admin'`, p.org); err != nil {
+	if _, err := p.admin.Exec(context.Background(), `UPDATE public.roles SET permissions=ARRAY['events.read','history.query'] WHERE organization_id=$1 AND name='admin'`, p.org); err != nil {
 		t.Fatal(err)
 	}
 	ring := historicalAuditWorkerRing(t)
@@ -119,7 +119,7 @@ func TestHistoricalHTTPCapabilitiesUseCurrentPermissionsAndIndividualPrivacy(t *
 	check("owner", `["audit","events"]`)
 	requireHTTP(t, historicalHTTPCall(p, "key", "GET", "/api/history/capabilities", nil, "", nil), 403)
 	requireHTTP(t, historicalHTTPCall(p, "admin", "GET", "/api/history/capabilities?from=image", nil, "", nil), 400)
-	if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=ARRAY['audit.read'] WHERE organization_id=$1 AND name='admin'`, p.org); err != nil {
+	if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=ARRAY['audit.read','history.query'] WHERE organization_id=$1 AND name='admin'`, p.org); err != nil {
 		t.Fatal(err)
 	}
 	check("admin", `["audit"]`)
@@ -127,10 +127,14 @@ func TestHistoricalHTTPCapabilitiesUseCurrentPermissionsAndIndividualPrivacy(t *
 		t.Fatal(err)
 	}
 	check("owner", `["audit"]`)
-	if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=ARRAY[]::text[] WHERE organization_id=$1 AND name='admin'`, p.org); err != nil {
+	if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=ARRAY['history.query'] WHERE organization_id=$1 AND name='admin'`, p.org); err != nil {
 		t.Fatal(err)
 	}
 	check("admin", `[]`)
+	if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=ARRAY[]::text[] WHERE organization_id=$1 AND name='admin'`, p.org); err != nil {
+		t.Fatal(err)
+	}
+	requireHTTP(t, historicalHTTPCall(p, "admin", "GET", "/api/history/capabilities", nil, "", nil), 403)
 	if jobs, reserved := historicalBudget(t, store, p.org); jobs != 0 || reserved != 0 {
 		t.Fatal("capability reads reserved storage", jobs, reserved)
 	}
@@ -151,7 +155,7 @@ func TestHistoricalHTTPEventAndAuditFamiliesDoNotSharePermissionOrActorAuthority
 					t.Fatal(err)
 				}
 			}
-			if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=ARRAY[$2::text] WHERE organization_id=$1 AND name='admin'`, p.org, permission); err != nil {
+			if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=ARRAY[$2::text,'history.query'] WHERE organization_id=$1 AND name='admin'`, p.org, permission); err != nil {
 				t.Fatal(err)
 			}
 			wire, _ := json.Marshal(query)
