@@ -265,6 +265,44 @@ func TestMacOSSignedSourceFileGuards(t *testing.T) {
 		})
 	}
 }
+func TestMacOSSourceChecksBytesWhenMetadataMatches(t *testing.T) {
+	for _, name := range []string{"index", "artifact"} {
+		t.Run(name, func(t *testing.T) {
+			f := macOSReleaseTestFixture(t)
+			source, err := f.load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.files.close()
+			files := source.files.(*macOSLinuxSourceFiles)
+			path, record := f.artifact(), files.artifact
+			if name == "index" {
+				path, record = f.index(), files.index
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw[0] ^= 1
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			// Model an unchanged timestamp even on high-resolution filesystems.
+			record.before, err = record.file.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if err := source.checkMetadata(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if source.check(ctx) == nil {
+				t.Fatal("changed contents accepted with matching file metadata")
+			}
+		})
+	}
+}
+
 func TestMacOSSignedSourceRechecksAndNoDigestCache(t *testing.T) {
 	for _, kind := range []string{"index_replace", "artifact_replace", "same_size_mtime", "expiry", "cancelled"} {
 		t.Run(kind, func(t *testing.T) {
@@ -610,6 +648,9 @@ type macOSFreshnessFiles struct{ checkFn func() error }
 func (*macOSFreshnessFiles) manifest() []byte { return nil }
 func (*macOSFreshnessFiles) hash(context.Context, string, int64, io.Writer) (string, error) {
 	return "", errors.New("unused fixture operation")
+}
+func (*macOSFreshnessFiles) verifyContents(context.Context, string) error {
+	return errors.New("unused fixture operation")
 }
 func (f *macOSFreshnessFiles) check() error { return f.checkFn() }
 func (*macOSFreshnessFiles) close() error   { return nil }

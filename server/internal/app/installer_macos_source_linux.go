@@ -3,6 +3,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -105,6 +106,27 @@ func (s *macOSLinuxSourceFiles) check() error {
 	}
 	return nil
 }
+
+// Timestamps can coincide across writes. Read the original descriptors again
+// without changing their offsets or reopening the package by name.
+func (s *macOSLinuxSourceFiles) verifyContents(ctx context.Context, expected string) error {
+	if s.artifact == nil || s.index == nil || ctx.Err() != nil {
+		return macOSSourceUnavailable()
+	}
+	size := s.artifact.before.Size()
+	digest := sha256.New()
+	reader := macOSSourceReader{ctx, io.NewSectionReader(s.artifact.file, 0, size+1)}
+	n, err := io.Copy(digest, reader)
+	if err != nil || n != size || ctx.Err() != nil || hex.EncodeToString(digest.Sum(nil)) != expected {
+		return macOSSourceUnavailable()
+	}
+	raw, err := io.ReadAll(io.NewSectionReader(s.index.file, 0, macOSSourceLimit+1))
+	if err != nil || !bytes.Equal(raw, s.metadata) {
+		return macOSSourceUnavailable()
+	}
+	return nil
+}
+
 func (s *macOSLinuxSourceFiles) close() error {
 	var result error
 	for _, record := range []*macOSSourceRecord{s.artifact, s.index} {

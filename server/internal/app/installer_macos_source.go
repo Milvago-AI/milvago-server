@@ -31,6 +31,7 @@ type macOSSourceFiles interface {
 	manifest() []byte
 	hash(context.Context, string, int64, io.Writer) (string, error)
 	check() error
+	verifyContents(context.Context, string) error
 	close() error
 }
 
@@ -73,6 +74,16 @@ func (s *macOSInstallerSource) fresh(ctx context.Context) error {
 }
 
 func (s *macOSInstallerSource) check(ctx context.Context) error {
+	if err := s.checkMetadata(ctx); err != nil {
+		return err
+	}
+	if err := s.files.verifyContents(ctx, s.document.SHA256); err != nil {
+		return macOSSourceUnavailable()
+	}
+	return s.checkMetadata(ctx)
+}
+
+func (s *macOSInstallerSource) checkMetadata(ctx context.Context) error {
 	if err := s.fresh(ctx); err != nil {
 		return err
 	}
@@ -142,7 +153,7 @@ func (a *App) readMacOSSource(ctx context.Context, name, version, digest string,
 		return nil, macOSSourceUnavailable()
 	}
 	source := &macOSInstallerSource{document: document, files: files}
-	if source.check(ctx) != nil {
+	if source.checkMetadata(ctx) != nil {
 		return nil, macOSSourceUnavailable()
 	}
 	success = true
@@ -311,7 +322,9 @@ func (a *App) macOSDownloadProvision(ctx context.Context, r *http.Request, tx pg
 			return nil, err
 		}
 	}
-	if err := source.check(ctx); err != nil {
+	// Loading just verified the digest. Keep the path and freshness check
+	// after MFA short, then verify all bytes again before responding.
+	if err := source.checkMetadata(ctx); err != nil {
 		return nil, macOSSourceUnavailable()
 	}
 	origin := a.publicOriginIn(ctx, tx)
@@ -348,7 +361,9 @@ func (a *App) macOSDownloadProvision(ctx context.Context, r *http.Request, tx pg
 	if err != nil || len(raw)+1 > 16*1024 {
 		return nil, macOSSourceUnavailable()
 	}
-	if err := source.check(ctx); err != nil {
+	// Keep full reads outside the deployment-key lock. Recheck the contents
+	// after commit, before any provision bytes can reach the client.
+	if err := source.checkMetadata(ctx); err != nil {
 		return nil, macOSSourceUnavailable()
 	}
 	if err = audit(ctx, tx, s.OrganizationID, s.UserID, "deployment_key.provisioning", provision.ProfileID); err != nil {
