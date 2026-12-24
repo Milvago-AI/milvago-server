@@ -169,7 +169,8 @@ func validatePresenceSnapshotRows(ctx context.Context, tx pgx.Tx, runtimeRole, p
 // second. The snapshot lives four seconds: keeping it warm for a small tenant
 // costs a constant share of the database, even when nobody opens the page.
 // shortcut: device count stands for read cost, revisit if a small fleet reads slowly.
-const livePresenceDevices = 100
+// Only tests change it.
+var livePresenceDevices = 100
 
 func refreshPresenceCache(ctx context.Context, pool *pgxpool.Pool, org string) (bool, error) {
 	tx, err := tenantTx(ctx, pool, org)

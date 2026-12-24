@@ -218,6 +218,7 @@ func TestProductionGlobalSnapshotPreparationCost(t *testing.T) {
 // fact target. Eight facts per device/day still exercise every working hour and
 // every device/day summary. Message ciphertext and cold SSD I/O are not covered.
 func TestProductionReducedMonthReadmodels(t *testing.T) {
+	keepPresenceCache(t)
 	if os.Getenv("MILVAGO_PRODUCTION_REDUCED_MONTH") != "1" {
 		t.Skip("requires the single bounded 8000-device reduced-month qualification")
 	}

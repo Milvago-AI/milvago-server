@@ -27,3 +27,11 @@ func TestPresenceCacheSkipsTenantsReadLive(t *testing.T) {
 		t.Fatal("a larger tenant lost its snapshot", published, err)
 	}
 }
+
+// Tests of the published snapshot run a tiny fleet and still need it.
+func keepPresenceCache(t *testing.T) {
+	t.Helper()
+	before := livePresenceDevices
+	livePresenceDevices = -1
+	t.Cleanup(func() { livePresenceDevices = before })
+}

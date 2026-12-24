@@ -121,6 +121,7 @@ func (h productionProjectionWarnings) WithGroup(string) slog.Handler      { retu
 // uses two connections; a capacity profile can select another supported limit.
 func startProductionRuntimeProjector(t *testing.T, f *observabilityFixture) *productionProjectors {
 	t.Helper()
+	keepPresenceCache(t)
 	ctx := context.Background()
 	// General mixed profiles keep their thirty-day policy. Endurance exercises
 	// the maximum supported retention on the bounded physical history.

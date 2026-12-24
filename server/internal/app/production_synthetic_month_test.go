@@ -17,6 +17,7 @@ import (
 // Its historical rows are synthetic: only the concurrent arrivals use the real
 // HTTP admission and custody path. The physical month remains a separate gate.
 func TestProductionSyntheticMonthLiveReadmodels(t *testing.T) {
+	keepPresenceCache(t)
 	if os.Getenv("MILVAGO_PRODUCTION_SYNTHETIC_MONTH_LIVE") != "1" {
 		t.Skip("requires isolated live traffic over synthetic historical models")
 	}
