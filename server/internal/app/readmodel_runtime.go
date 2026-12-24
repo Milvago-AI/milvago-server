@@ -168,7 +168,7 @@ func RunReadmodelProjector(ctx context.Context, c Config, log *slog.Logger) erro
 			if !snapshots.allow(org, time.Now()) {
 				return false, nil
 			}
-			return refreshCurrentPresenceSnapshot(work, cachePool, org)
+			return refreshPresenceCache(work, cachePool, org)
 		})
 	}()
 	tasks.Wait()
