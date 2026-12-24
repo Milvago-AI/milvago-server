@@ -29,28 +29,28 @@ func dlpHasConfirmation(policy DLPPolicy, activeOnly bool) bool {
 	})
 }
 
-func dlpConsequenceDependencies(rule DLPRule, detectors map[string]json.RawMessage) []string {
-	found := map[string]bool{}
-	var visit func(any)
-	visit = func(value any) {
-		switch item := value.(type) {
-		case map[string]any:
-			if id, ok := item["detector"].(string); ok {
-				found[id] = true
-			}
-			for _, child := range item {
-				visit(child)
-			}
-		case []any:
-			for _, child := range item {
-				visit(child)
-			}
+func collectDLPDetectorIDs(value any, found map[string]bool) {
+	switch item := value.(type) {
+	case map[string]any:
+		if id, ok := item["detector"].(string); ok {
+			found[id] = true
+		}
+		for _, child := range item {
+			collectDLPDetectorIDs(child, found)
+		}
+	case []any:
+		for _, child := range item {
+			collectDLPDetectorIDs(child, found)
 		}
 	}
+}
+
+func dlpConsequenceDependencies(rule DLPRule, detectors map[string]json.RawMessage) []string {
+	found := map[string]bool{}
 	for _, raw := range []json.RawMessage{rule.Condition, rule.Consequence} {
 		var value any
 		_ = json.Unmarshal(raw, &value)
-		visit(value)
+		collectDLPDetectorIDs(value, found)
 	}
 	for id := range found {
 		var definition struct {

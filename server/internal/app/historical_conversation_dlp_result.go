@@ -28,7 +28,7 @@ func historicalConversationDLPResultSQL(at time.Time) string {
 // ID or policy decision ID is accepted. Expired selected attribution is an
 // explicit stale-result refusal, never a misleading "no DLP" response.
 func (h *historicalAuditHTTP) conversationDLP(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	if !hasPermission(s.Permissions, "dlp.decisions.read") {
+	if !hasPermission(s.Permissions, permDLPDecisionsRead) {
 		return forbidden()
 	}
 	if e := h.ready(r, tx); e != nil {
@@ -50,54 +50,9 @@ func (h *historicalAuditHTTP) conversationDLP(w http.ResponseWriter, r *http.Req
 	var trace *DLPTrace
 	var retainedUntil time.Time
 	if evidence := selection.member.DLP; evidence != nil {
-		if !evidence.Until.After(state.now) || !evidence.Trace.Until.After(state.now) {
-			return errHistoricalArtifactEvidence
-		}
-		if e = requireHistoricalDLPSourceEntry(r.Context(), tx, h.app.config.RuntimeRole); e != nil {
+		if trace, retainedUntil, e = h.historicalConversationTrace(r, tx, s, state, f, evidence); e != nil {
 			return e
 		}
-		if e = requireHistoricalConversationDLPReceiptEntry(r.Context(), tx, h.app.config.RuntimeRole); e != nil {
-			return e
-		}
-		if !historicalSnapshotValid(state.request.Snapshot) {
-			return errHistoricalArtifactEvidence
-		}
-		var visible bool
-		if e = tx.QueryRow(r.Context(), `SELECT public.historical_conversation_dlp_receipt($1,$2,$3,$4,$5,$6,$7)`, state.job.Scope.Organization, state.job.Scope.Job, s.TokenHash, state.job.Scope.Authority, evidence.Trace.ID, evidence.Trace.At, state.request.Snapshot).Scan(&visible); e != nil {
-			return e
-		}
-		if !visible {
-			return errHistoricalArtifactEvidence
-		}
-		var value DLPTrace
-		var payload []byte
-		sql := historicalConversationDLPResultSQL(evidence.Trace.At)
-		args := []any{state.job.Scope.Organization, evidence.Trace.ID, evidence.Trace.At, f.Device, f.ID, f.At}
-		if state.query.Filters.Conversation.hasDLP() {
-			predicate := historicalConversationDLPDecisionSQL(7)
-			sql = strings.Replace(sql, "AND c.channel IN('browser','native'))", "AND c.channel IN('browser','native') AND CASE WHEN "+historicalDLPDecisionShapeSQL+" THEN "+predicate+" ELSE false END)", 1)
-			args = append(args, state.query.Filters.Conversation.dlpWire())
-		}
-		e = tx.QueryRow(r.Context(), sql, args...).Scan(&value.Fingerprint, &value.Action, &value.Delivery, &retainedUntil, &payload)
-		if errors.Is(e, pgx.ErrNoRows) {
-			return errHistoricalArtifactEvidence
-		}
-		if e != nil {
-			return e
-		}
-		value.Decisions, e = decodeHistoricalDLPDecisions(payload)
-		clear(payload)
-		if e != nil {
-			return e
-		}
-		if !validDLPFingerprint(value.Fingerprint) || !slices.Contains([]string{"observe", "block", "transform", "review"}, value.Action) || !slices.Contains(dlpDeliveries, value.Delivery) || len(value.Decisions) > 0 && !validDLPTrace(&value) {
-			return errHistoricalArtifactEvidence
-		}
-		// Keep legacy empty decisions as empty. They still carry policy identity.
-		if evidence.Trace.Until.Before(retainedUntil) {
-			retainedUntil = evidence.Trace.Until
-		}
-		trace = &value
 	}
 	if e = state.recheck(r, tx, h.app.config.RuntimeRole, state.job.Scope.Job, selection.page); e != nil {
 		return e
@@ -106,18 +61,9 @@ func (h *historicalAuditHTTP) conversationDLP(w http.ResponseWriter, r *http.Req
 		return e
 	}
 	if trace != nil {
-		if !retainedUntil.After(state.now) {
-			return errHistoricalArtifactEvidence
-		}
-		var deadline time.Time
-		if e = tx.QueryRow(r.Context(), `SELECT least(expires_at,identity_expires_at,
- CASE WHEN $4::boolean THEN coalesce(mfa_verified_at+interval '5 minutes','epoch'::timestamptz) ELSE 'infinity'::timestamptz END,
- clock_timestamp()+interval '30 seconds',$5::timestamptz,$6::timestamptz)
- FROM public.sessions WHERE organization_id=$1 AND user_id=$2 AND token_hash=$3`, s.OrganizationID, s.UserID, s.TokenHash, state.query.Content || state.query.Identity, retainedUntil, time.UnixMicro(state.job.Scope.ExpiresMicros)).Scan(&deadline); e != nil {
+		deadline, e := historicalDLPDisclosureDeadline(r, tx, s, state, retainedUntil)
+		if e != nil {
 			return e
-		}
-		if !deadline.After(state.now) {
-			return errHistoricalArtifactEvidence
 		}
 		result["dlp_state"], result["dlp"], result["dlp_expires_at"] = "available", trace, deadline
 	}
@@ -129,4 +75,80 @@ func (h *historicalAuditHTTP) conversationDLP(w http.ResponseWriter, r *http.Req
 	}
 	reply(w, 200, result)
 	return nil
+}
+
+func (h *historicalAuditHTTP) requireHistoricalDLPReceipt(r *http.Request, tx pgx.Tx, s *Session, state *historicalConversationRead, evidence *historicalConversationMemberDLP) error {
+	if !evidence.Until.After(state.now) || !evidence.Trace.Until.After(state.now) {
+		return errHistoricalArtifactEvidence
+	}
+	if e := requireHistoricalDLPSourceEntry(r.Context(), tx, h.app.config.RuntimeRole); e != nil {
+		return e
+	}
+	if e := requireHistoricalConversationDLPReceiptEntry(r.Context(), tx, h.app.config.RuntimeRole); e != nil {
+		return e
+	}
+	if !historicalSnapshotValid(state.request.Snapshot) {
+		return errHistoricalArtifactEvidence
+	}
+	var visible bool
+	if e := tx.QueryRow(r.Context(), `SELECT public.historical_conversation_dlp_receipt($1,$2,$3,$4,$5,$6,$7)`, state.job.Scope.Organization, state.job.Scope.Job, s.TokenHash, state.job.Scope.Authority, evidence.Trace.ID, evidence.Trace.At, state.request.Snapshot).Scan(&visible); e != nil {
+		return e
+	}
+	if !visible {
+		return errHistoricalArtifactEvidence
+	}
+	return nil
+}
+
+func (h *historicalAuditHTTP) historicalConversationTrace(r *http.Request, tx pgx.Tx, s *Session, state *historicalConversationRead, f historicalConversationFact, evidence *historicalConversationMemberDLP) (*DLPTrace, time.Time, error) {
+	var retainedUntil time.Time
+	if e := h.requireHistoricalDLPReceipt(r, tx, s, state, evidence); e != nil {
+		return nil, retainedUntil, e
+	}
+	var value DLPTrace
+	var payload []byte
+	sql := historicalConversationDLPResultSQL(evidence.Trace.At)
+	args := []any{state.job.Scope.Organization, evidence.Trace.ID, evidence.Trace.At, f.Device, f.ID, f.At}
+	if state.query.Filters.Conversation.hasDLP() {
+		predicate := historicalConversationDLPDecisionSQL(7)
+		sql = strings.Replace(sql, "AND c.channel IN('browser','native'))", "AND c.channel IN('browser','native') AND CASE WHEN "+historicalDLPDecisionShapeSQL+" THEN "+predicate+" ELSE false END)", 1)
+		args = append(args, state.query.Filters.Conversation.dlpWire())
+	}
+	e := tx.QueryRow(r.Context(), sql, args...).Scan(&value.Fingerprint, &value.Action, &value.Delivery, &retainedUntil, &payload)
+	if errors.Is(e, pgx.ErrNoRows) {
+		return nil, retainedUntil, errHistoricalArtifactEvidence
+	}
+	if e != nil {
+		return nil, retainedUntil, e
+	}
+	value.Decisions, e = decodeHistoricalDLPDecisions(payload)
+	clear(payload)
+	if e != nil {
+		return nil, retainedUntil, e
+	}
+	if !validDLPFingerprint(value.Fingerprint) || !slices.Contains([]string{"observe", "block", "transform", "review"}, value.Action) || !slices.Contains(dlpDeliveries, value.Delivery) || len(value.Decisions) > 0 && !validDLPTrace(&value) {
+		return nil, retainedUntil, errHistoricalArtifactEvidence
+	}
+	// Keep legacy empty decisions as empty. They still carry policy identity.
+	if evidence.Trace.Until.Before(retainedUntil) {
+		retainedUntil = evidence.Trace.Until
+	}
+	return &value, retainedUntil, nil
+}
+
+func historicalDLPDisclosureDeadline(r *http.Request, tx pgx.Tx, s *Session, state *historicalConversationRead, retainedUntil time.Time) (time.Time, error) {
+	var deadline time.Time
+	if !retainedUntil.After(state.now) {
+		return deadline, errHistoricalArtifactEvidence
+	}
+	if e := tx.QueryRow(r.Context(), `SELECT least(expires_at,identity_expires_at,
+ CASE WHEN $4::boolean THEN coalesce(mfa_verified_at+interval '5 minutes','epoch'::timestamptz) ELSE 'infinity'::timestamptz END,
+ clock_timestamp()+interval '30 seconds',$5::timestamptz,$6::timestamptz)
+ FROM public.sessions WHERE organization_id=$1 AND user_id=$2 AND token_hash=$3`, s.OrganizationID, s.UserID, s.TokenHash, state.query.Content || state.query.Identity, retainedUntil, time.UnixMicro(state.job.Scope.ExpiresMicros)).Scan(&deadline); e != nil {
+		return deadline, e
+	}
+	if !deadline.After(state.now) {
+		return deadline, errHistoricalArtifactEvidence
+	}
+	return deadline, nil
 }

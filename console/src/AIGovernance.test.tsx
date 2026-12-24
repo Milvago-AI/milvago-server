@@ -53,7 +53,7 @@ describe('NIST AI governance',()=>{
   const view=show(<AIGovernanceDevice device="d" application="fixture"/>);
   await screen.findByText(/Autorisé par la règle actuelle/);expired=true;fireEvent(window,new Event('focus'));
   await screen.findByText(/Écart observé/);expect(screen.queryByText(/Autorisé par la règle actuelle/)).not.toBeInTheDocument();
-  view.unmount();const count=fetcher.mock.calls.length;fireEvent(window,new Event('focus'));await new Promise(resolve=>setTimeout(resolve,0));expect(fetcher.mock.calls.length).toBe(count);
+  view.unmount();const count=fetcher.mock.calls.length;fireEvent(window,new Event('focus'));await new Promise(resolve=>setTimeout(resolve,0));expect(fetcher.mock.calls).toHaveLength(count);
  });
  it('lets a delegated approver approve an applicable exception without publication rights',async()=>{
   let saved:Record<string,unknown>|undefined;

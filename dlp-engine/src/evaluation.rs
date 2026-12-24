@@ -1,4 +1,7 @@
-use crate::model::*;
+use crate::model::{
+    Application, Decision, Detector, DetectorKind, Domain, Effect, Expr, Input, MAX_DEPTH, MAX_DETECTORS, MAX_LARGE_UNIT_TEXT, MAX_LARGE_UNIT_VALUES,
+    MAX_MATCHES, MAX_NODES, MAX_POLICY, MAX_RULES, MAX_TEXT, Mode, Output, Policy, Rule, Truth,
+};
 use regex::{Regex, RegexBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 use unicode_normalization::UnicodeNormalization;
@@ -44,59 +47,78 @@ pub fn validate(policy: &Policy) -> Result<(), String> {
     let mut detectors = BTreeSet::new();
     for d in &policy.detectors {
         if !identifier(&d.id) || !bounded(&d.name, 100) || !detectors.insert(d.id.as_str()) { return Err("Invalid or duplicate detector".into()); }
-        match &d.definition {
-            DetectorKind::Literal { value, ignore_case, whole_word, .. } => { literal(value, *ignore_case, *whole_word)?; }
-            DetectorKind::Regex { pattern, ignore_case } => { if pattern.len() > 200 { return Err("Custom pattern exceeds the limit".into()); } regex(pattern, *ignore_case)?; }
-            DetectorKind::Builtin { category } => { builtin(category)?; }
-            DetectorKind::Keyword { value, tier, exceptions } => {
-                if !bounded(value, 200) || !["exact", "unicode", "fuzzy"].contains(&tier.as_str()) || exceptions.len() > 200 || exceptions.iter().any(|v| !bounded(v, 200)) { return Err("Invalid legacy keyword detector".into()); }
-            }
-            DetectorKind::Dictionary { values, exceptions } => {
-                if values.len() > 200 || exceptions.len() > 200 || values.iter().chain(exceptions.iter()).any(|v| !bounded(v,200)) { return Err("Dictionary exceeds its limits".into()); }
-            }
-            DetectorKind::KeywordTier { dictionary, tier } => {
-                if !["exact","unicode","fuzzy"].contains(&tier.as_str()) || !policy.detectors.iter().any(|d| d.id == *dictionary && matches!(d.definition, DetectorKind::Dictionary { .. })) { return Err("Invalid dictionary reference".into()); }
-            }
-            DetectorKind::DictionaryContext { dictionary, minimum } => {
-                if !(1..=200).contains(minimum) || !policy.detectors.iter().any(|d| d.id == *dictionary && matches!(d.definition, DetectorKind::Dictionary { .. })) { return Err("Invalid contextual dictionary reference or threshold".into()); }
-            }
-        }
+        validate_definition(&d.definition, &policy.detectors)?;
     }
     let mut ids = BTreeSet::new();
     for r in &policy.rules {
         if !identifier(&r.id) || !ids.insert(&r.id) || r.revision == 0 || r.revision > 9007199254740991 || !bounded(&r.name, 100) || r.message.len() > 1000 || r.message.contains('\0') { return Err("Invalid or duplicate rule".into()); }
-        let targets: Vec<&str> = match &r.application {
-            Some(Application::Group{id}|Application::Device{id})=>vec![id.as_str()],
-            Some(Application::Groups{ids}|Application::Devices{ids})=>ids.iter().map(String::as_str).collect(),
-            _=>vec![],
-        };
-        let multiple=matches!(r.application,Some(Application::Groups{..}|Application::Devices{..}));
-        if multiple && !(1..=128).contains(&targets.len()) {return Err("Choose 1 to 128 rule targets".into());}
-        let mut identities=BTreeSet::new();
-        for id in targets {
-            if id.len()!=36 || !id.bytes().enumerate().all(|(i,b)|if [8,13,18,23].contains(&i){b==b'-'}else{b.is_ascii_hexdigit()}) || !identities.insert(id.to_ascii_lowercase()) {return Err("Invalid or duplicate rule application identity".into());}
-        }
+        let multiple = validate_application(&r.application)?;
         let mut nodes = if multiple {2} else {0};
         validate_expr(&r.condition, false, &detectors, 0, &mut nodes)?;
         validate_expr(&r.scope, true, &detectors, usize::from(multiple), &mut nodes)?;
-        if r.review && (matches!(r.consequence, Effect::Observe | Effect::Warn | Effect::Block)) { return Err("Review requires an interactive transformation".into()); }
-        match &r.consequence {
-            Effect::Observe | Effect::Block => (),
-            Effect::Warn => {if r.message.trim().is_empty(){return Err("Confirmation requires a message".into());}},
-            Effect::Replace { value, replacement, ignore_case, whole_word } => {
-                literal(value, *ignore_case, *whole_word)?;
-                if replacement.len() > 1024 || replacement.contains('\0') { return Err("Replacement exceeds the limit".into()); }
-            }
-            Effect::Mask { detector, label } => {
-                if !detectors.contains(detector.as_str()) || !bounded(label, 60) || label.chars().any(|c| matches!(c, '[' | ']')) { return Err("Invalid mask target or label".into()); }
-                if let Some(Detector { definition: DetectorKind::Regex { pattern, ignore_case }, .. }) = policy.detectors.iter().find(|d| &d.id == detector) {
-                    if regex(pattern, *ignore_case)?.is_match(label) { return Err("A mask label must not match its own detector".into()); }
-                }
-                if policy.detectors.iter().find(|d| &d.id == detector).is_some_and(|d| match &d.definition {DetectorKind::Keyword{..}|DetectorKind::DictionaryContext{..}=>true,DetectorKind::KeywordTier{tier,..}=>tier=="fuzzy",_=>false}) { return Err("Contextual or approximate dictionary matches cannot mask; choose exact or Unicode matching".into()); }
-            }
+        validate_consequence(r, &policy.detectors)?;
+    }
+    Ok(())
+}
+fn is_dictionary(detectors: &[Detector], id: &str) -> bool {
+    detectors.iter().any(|d| d.id == id && matches!(d.definition, DetectorKind::Dictionary { .. }))
+}
+fn validate_definition(definition: &DetectorKind, detectors: &[Detector]) -> Result<(), String> {
+    match definition {
+        DetectorKind::Literal { value, ignore_case, whole_word, .. } => { literal(value, *ignore_case, *whole_word)?; }
+        DetectorKind::Regex { pattern, ignore_case } => { if pattern.len() > 200 { return Err("Custom pattern exceeds the limit".into()); } regex(pattern, *ignore_case)?; }
+        DetectorKind::Builtin { category } => { builtin(category)?; }
+        DetectorKind::Keyword { value, tier, exceptions } => {
+            if !bounded(value, 200) || !["exact", "unicode", "fuzzy"].contains(&tier.as_str()) || exceptions.len() > 200 || exceptions.iter().any(|v| !bounded(v, 200)) { return Err("Invalid legacy keyword detector".into()); }
+        }
+        DetectorKind::Dictionary { values, exceptions } => {
+            if values.len() > 200 || exceptions.len() > 200 || values.iter().chain(exceptions.iter()).any(|v| !bounded(v,200)) { return Err("Dictionary exceeds its limits".into()); }
+        }
+        DetectorKind::KeywordTier { dictionary, tier } => {
+            if !["exact","unicode","fuzzy"].contains(&tier.as_str()) || !is_dictionary(detectors, dictionary) { return Err("Invalid dictionary reference".into()); }
+        }
+        DetectorKind::DictionaryContext { dictionary, minimum } => {
+            if !(1..=200).contains(minimum) || !is_dictionary(detectors, dictionary) { return Err("Invalid contextual dictionary reference or threshold".into()); }
         }
     }
     Ok(())
+}
+/// Returns whether the rule names a list of targets, which costs condition nodes.
+fn validate_application(application: &Option<Application>) -> Result<bool, String> {
+    let targets: Vec<&str> = match application {
+        Some(Application::Group{id}|Application::Device{id})=>vec![id.as_str()],
+        Some(Application::Groups{ids}|Application::Devices{ids})=>ids.iter().map(String::as_str).collect(),
+        _=>vec![],
+    };
+    let multiple=matches!(application,Some(Application::Groups{..}|Application::Devices{..}));
+    if multiple && !(1..=128).contains(&targets.len()) {return Err("Choose 1 to 128 rule targets".into());}
+    let mut identities=BTreeSet::new();
+    for id in targets {
+        if id.len()!=36 || !id.bytes().enumerate().all(|(i,b)|if [8,13,18,23].contains(&i){b==b'-'}else{b.is_ascii_hexdigit()}) || !identities.insert(id.to_ascii_lowercase()) {return Err("Invalid or duplicate rule application identity".into());}
+    }
+    Ok(multiple)
+}
+fn validate_consequence(r: &Rule, detectors: &[Detector]) -> Result<(), String> {
+    if r.review && (matches!(r.consequence, Effect::Observe | Effect::Warn | Effect::Block)) { return Err("Review requires an interactive transformation".into()); }
+    match &r.consequence {
+        Effect::Observe | Effect::Block => (),
+        Effect::Warn => {if r.message.trim().is_empty(){return Err("Confirmation requires a message".into());}},
+        Effect::Replace { value, replacement, ignore_case, whole_word } => {
+            literal(value, *ignore_case, *whole_word)?;
+            if replacement.len() > 1024 || replacement.contains('\0') { return Err("Replacement exceeds the limit".into()); }
+        }
+        Effect::Mask { detector, label } => validate_mask(detectors.iter().find(|d| &d.id == detector), label)?,
+    }
+    Ok(())
+}
+fn validate_mask(target: Option<&Detector>, label: &str) -> Result<(), String> {
+    let Some(target) = target.filter(|_| bounded(label, 60) && !label.contains(['[', ']'])) else { return Err("Invalid mask target or label".into()); };
+    match &target.definition {
+        DetectorKind::Regex { pattern, ignore_case } if regex(pattern, *ignore_case)?.is_match(label) => Err("A mask label must not match its own detector".into()),
+        DetectorKind::Keyword{..}|DetectorKind::DictionaryContext{..} => Err("Contextual or approximate dictionary matches cannot mask; choose exact or Unicode matching".into()),
+        DetectorKind::KeywordTier{tier,..} if tier=="fuzzy" => Err("Contextual or approximate dictionary matches cannot mask; choose exact or Unicode matching".into()),
+        _ => Ok(()),
+    }
 }
 
 fn builtin(category: &str) -> Result<Regex, String> {
@@ -162,9 +184,21 @@ fn distance_one(a: &str, b: &str) -> bool {
     while i < a.len() && j < b.len() {
         if a[i] == b[j] { i += 1; j += 1; continue; }
         errors += 1; if errors > 1 { return false; }
-        if a.len() >= b.len() { i += 1; } if b.len() >= a.len() { j += 1; }
+        if a.len() >= b.len() { i += 1; }
+        if b.len() >= a.len() { j += 1; }
     }
     errors + a.len() - i + b.len() - j <= 1
+}
+fn digits(compact: &str) -> Vec<u32> { compact.chars().filter_map(|c| c.to_digit(10)).collect() }
+fn luhn(digits: &[u32]) -> bool {
+    digits.iter().rev().enumerate().map(|(i,v)| { let n = if i % 2 == 1 { v * 2 } else { *v }; if n > 9 { n - 9 } else { n } }).sum::<u32>() % 10 == 0
+}
+fn iban(compact: &str) -> bool {
+    let value = compact.to_ascii_uppercase(); if !(15..=34).contains(&value.len()) || !value.is_ascii() { return false; }
+    let mut remainder = 0; for b in value.bytes().skip(4).chain(value.bytes().take(4)) {
+        if b.is_ascii_digit() { remainder = (remainder * 10 + u32::from(b - b'0')) % 97; }
+        else if b.is_ascii_uppercase() { remainder = (remainder * 100 + u32::from(b - b'A' + 10)) % 97; } else { return false; }
+    } remainder == 1
 }
 fn plausible(category: &str, text: &str) -> bool {
     let compact: String = text.chars().filter(|c| !matches!(c, ' ' | '-' | '.' | '\t' | '\n' | '\r')).collect();
@@ -179,82 +213,65 @@ fn plausible(category: &str, text: &str) -> bool {
         }
         "medical" => {let lower=text.to_lowercase();["diagnostic","ordonnance","prescription","medical record","dossier médical"].iter().filter(|term|lower.contains(**term)).take(2).count()>=2}
         "ch_avs" => {
-            let d:Vec<u32>=compact.chars().filter_map(|c|c.to_digit(10)).collect();
+            let d=digits(&compact);
             d.len()==13&&compact.starts_with("756")&&d.iter().enumerate().map(|(i,v)|if i%2==1{v*3}else{*v}).sum::<u32>()%10==0
         }
-        "ca_sin" => {
-            let d:Vec<u32>=compact.chars().filter_map(|c|c.to_digit(10)).collect();
-            d.len()==9&&d[0]!=0&&d[0]!=8&&d.iter().rev().enumerate().map(|(i,v)|{let n=if i%2==1{v*2}else{*v};if n>9{n-9}else{n}}).sum::<u32>()%10==0
-        }
-        "card" => {
-            let d: Vec<u32> = compact.chars().filter_map(|c| c.to_digit(10)).collect();
-            (13..=19).contains(&d.len()) && !d.iter().all(|v| *v == d[0]) && d.iter().rev().enumerate().map(|(i,v)| { let n = if i % 2 == 1 { v * 2 } else { *v }; if n > 9 { n - 9 } else { n } }).sum::<u32>() % 10 == 0
-        }
-        "iban" => {
-            let value = compact.to_ascii_uppercase(); if !(15..=34).contains(&value.len()) || !value.is_ascii() { return false; }
-            let mut remainder = 0; for b in value.bytes().skip(4).chain(value.bytes().take(4)) {
-                if b.is_ascii_digit() { remainder = (remainder * 10 + u32::from(b - b'0')) % 97; }
-                else if b.is_ascii_uppercase() { remainder = (remainder * 100 + u32::from(b - b'A' + 10)) % 97; } else { return false; }
-            } remainder == 1
-        }
+        "ca_sin" => { let d=digits(&compact); d.len()==9&&d[0]!=0&&d[0]!=8&&luhn(&d) }
+        "card" => { let d = digits(&compact); (13..=19).contains(&d.len()) && !d.iter().all(|v| *v == d[0]) && luhn(&d) }
+        "iban" => iban(&compact),
         _ => true,
     }
 }
 
 fn ranges(detector: &Detector, text: &str) -> Result<Vec<(usize, usize)>, String> {
-    if let DetectorKind::Builtin{category}=&detector.definition {
-        if matches!(category.as_str(),"source_code"|"medical") {
-            return Ok(if plausible(category,text){vec![(0,text.len())]}else{vec![]});
-        }
-    }
-    let mut output = Vec::new();
-    let normalized;
-    let (source, re, map) = match &detector.definition {
-        DetectorKind::Literal { value, ignore_case, whole_word, unicode } => {
-            if *unicode { normalized = view(text, false, false); (normalized.text.as_str(), literal(value, *ignore_case, *whole_word)?, Some(&normalized)) }
-            else { (text, literal(value, *ignore_case, *whole_word)?, None) }
-        }
-        DetectorKind::Regex { pattern, ignore_case } => { normalized = view(text, false, false); (normalized.text.as_str(), regex(pattern, *ignore_case)?, Some(&normalized)) }
-        DetectorKind::Builtin { category } => { normalized = view(text, false, false); (normalized.text.as_str(), builtin(category)?, Some(&normalized)) }
-        DetectorKind::Keyword { value, tier, exceptions } => {
-            let key = view(value, true, false).text;
-            if exceptions.iter().any(|e| view(e, true, false).text == key) { return Ok(output); }
-            let lower=text.to_lowercase();let keyword=value.to_lowercase();
-            if *tier == "exact" {
-                return Ok(lower.match_indices(&keyword).take(MAX_MATCHES+1).map(|(at,_)|{
-                    if text.get(at..at+keyword.len()).is_some_and(|value|value.to_lowercase()==keyword){(at,at+keyword.len())}else{(0,text.len())}
-                }).collect());
-            }
-            if lower.contains(&keyword) { return Ok(output); }
-            let folded = view(text, true, false); let compact = view(text, true, true); let short = view(value, true, true).text;
-            let mapped = if folded.text.contains(&key) { Some((&folded, key.as_str())) } else if short.chars().count() >= 4 && compact.text.contains(&short) { Some((&compact, short.as_str())) } else { None };
-            if *tier == "unicode" {
-                if let Some((v, k)) = mapped { for (at, _) in v.text.match_indices(k) { if let Some(r) = v.range(at, at + k.len()) { output.push(r); } if output.len() > MAX_MATCHES { break; } } }
-            } else if mapped.is_none() {
-                for word in folded.text.split(|c: char| !c.is_alphanumeric()) { if distance_one(&key, word) { output.push((0, text.len())); break; } }
-            }
-            return Ok(output);
-        }
+    let (re, normalize) = match &detector.definition {
+        DetectorKind::Literal { value, ignore_case, whole_word, unicode } => (literal(value, *ignore_case, *whole_word)?, *unicode),
+        DetectorKind::Regex { pattern, ignore_case } => (regex(pattern, *ignore_case)?, true),
+        DetectorKind::Builtin { category } => return builtin_ranges(category, text),
+        DetectorKind::Keyword { value, tier, exceptions } => return Ok(keyword_ranges(value, tier, exceptions, text)),
         DetectorKind::Dictionary { .. } | DetectorKind::KeywordTier { .. } | DetectorKind::DictionaryContext { .. } => return Err("Dictionary requires policy context".into()),
     };
-    // Built-in candidates can greedily absorb following words; retry bounded prefixes.
-    if let DetectorKind::Builtin { category } = &detector.definition {
-        let whole = regex(&format!("^(?:{})$", re.as_str()), true)?;
-        let mut at = 0;
-        while at < source.len() {
-            let Some(m) = re.find_at(source, at) else { break; };
-            let mut ends: Vec<usize> = std::iter::once(m.end()).chain(source[m.start()..m.end()].char_indices().filter(|(i,c)| *i > 0 && !c.is_alphanumeric()).map(|(i,_)| m.start()+i).filter(|end| source[..*end].chars().next_back().is_some_and(char::is_alphanumeric))).collect();
-            if matches!(category.as_str(),"source_code"|"medical") {ends.truncate(1);} else {ends[1..].reverse();}
-            let candidate = ends.into_iter().find(|end| {
-                let boundary = !matches!(category.as_str(), "card" | "iban") || (!source[..m.start()].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric()) && !source[*end..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric()));
-                boundary && whole.is_match(&source[m.start()..*end]) && plausible(category, &source[m.start()..*end])
-            });
-            if let Some(end) = candidate { if let Some(range) = map.and_then(|v| v.range(m.start(), end)) { output.push(range); } at = end; }
-            else { at = m.start() + source[m.start()..].chars().next().map_or(1, char::len_utf8); }
-            if output.len() > MAX_MATCHES { break; }
-        }
-    } else {
-        for m in re.find_iter(source).take(MAX_MATCHES + 1) { if let Some(range) = map.map_or(Some((m.start(),m.end())), |v| v.range(m.start(),m.end())) { output.push(range); } }
+    if !normalize { return Ok(re.find_iter(text).take(MAX_MATCHES + 1).map(|m| (m.start(), m.end())).collect()); }
+    let normalized = view(text, false, false);
+    Ok(re.find_iter(&normalized.text).take(MAX_MATCHES + 1).filter_map(|m| normalized.range(m.start(), m.end())).collect())
+}
+
+fn keyword_ranges(value: &str, tier: &str, exceptions: &[String], text: &str) -> Vec<(usize, usize)> {
+    let key = view(value, true, false).text;
+    if exceptions.iter().any(|e| view(e, true, false).text == key) { return vec![]; }
+    let lower=text.to_lowercase();let keyword=value.to_lowercase();
+    if tier == "exact" {
+        return lower.match_indices(&keyword).take(MAX_MATCHES+1).map(|(at,_)|{
+            if text.get(at..at+keyword.len()).is_some_and(|value|value.to_lowercase()==keyword){(at,at+keyword.len())}else{(0,text.len())}
+        }).collect();
+    }
+    if lower.contains(&keyword) { return vec![]; }
+    let folded = view(text, true, false); let compact = view(text, true, true); let short = view(value, true, true).text;
+    let mapped = if folded.text.contains(&key) { Some((&folded, key.as_str())) } else if short.chars().count() >= 4 && compact.text.contains(&short) { Some((&compact, short.as_str())) } else { None };
+    if tier == "unicode" {
+        return mapped.map_or(vec![], |(v, k)| v.text.match_indices(k).filter_map(|(at, _)| v.range(at, at + k.len())).take(MAX_MATCHES + 1).collect());
+    }
+    if mapped.is_none() && folded.text.split(|c: char| !c.is_alphanumeric()).any(|word| distance_one(&key, word)) { vec![(0, text.len())] } else { vec![] }
+}
+
+// Built-in candidates can greedily absorb following words; retry bounded prefixes.
+fn builtin_ranges(category: &str, text: &str) -> Result<Vec<(usize, usize)>, String> {
+    if matches!(category,"source_code"|"medical") { return Ok(if plausible(category,text){vec![(0,text.len())]}else{vec![]}); }
+    let normalized = view(text, false, false); let source = normalized.text.as_str();
+    let re = builtin(category)?;
+    let whole = regex(&format!("^(?:{})$", re.as_str()), true)?;
+    let mut output = Vec::new(); let mut at = 0;
+    while at < source.len() {
+        let Some(m) = re.find_at(source, at) else { break; };
+        let mut ends: Vec<usize> = std::iter::once(m.end()).chain(source[m.start()..m.end()].char_indices().filter(|(i,c)| *i > 0 && !c.is_alphanumeric()).map(|(i,_)| m.start()+i).filter(|end| source[..*end].chars().next_back().is_some_and(char::is_alphanumeric))).collect();
+        ends[1..].reverse();
+        let candidate = ends.into_iter().find(|end| {
+            let boundary = !matches!(category, "card" | "iban") || (!source[..m.start()].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric()) && !source[*end..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric()));
+            boundary && whole.is_match(&source[m.start()..*end]) && plausible(category, &source[m.start()..*end])
+        });
+        if let Some(end) = candidate { if let Some(range) = normalized.range(m.start(), end) { output.push(range); } at = end; }
+        else { at = m.start() + source[m.start()..].chars().next().map_or(1, char::len_utf8); }
+        if output.len() > MAX_MATCHES { break; }
     }
     Ok(output)
 }
@@ -280,46 +297,50 @@ impl WorkBudget {
     }
 }
 struct Env<'a> { input: &'a Input, markers: &'a [Marker], budget: usize, work: Option<WorkBudget>, context_work: WorkBudget }
+fn dictionary<'a>(policy: &'a Policy, id: &str) -> Result<(&'a [String], &'a [String]), String> {
+    match policy.detectors.iter().find(|d| d.id == id) {
+        Some(Detector { definition:DetectorKind::Dictionary { values,exceptions }, .. }) => Ok((values,exceptions)),
+        _ => Err("Dictionary unavailable".into()),
+    }
+}
 impl Env<'_> {
+    fn charge(&mut self, bytes: usize) -> Result<(), String> { self.work.as_mut().map_or(Ok(()), |work| work.charge(bytes)) }
+    // Count distinct expressions within this one text value, never
+    // repetitions or expressions spread across independent values.
+    fn context_ranges(&mut self, values: &[String], exceptions: &[String], minimum: usize, text: &str) -> Result<Vec<(usize,usize)>, String> {
+        let lower=text.to_lowercase();
+        let excluded:BTreeSet<_>=exceptions.iter().map(|v|view(v,true,false).text).collect();
+        let terms:BTreeSet<_>=values.iter().filter(|v|!excluded.contains(&view(v,true,false).text)).map(|v|v.to_lowercase()).collect();
+        let mut hits=0;
+        for term in terms {
+            self.context_work.charge(lower.len())?;
+            self.charge(lower.len())?;
+            if lower.contains(&term) { hits+=1; if hits>=minimum {break;} }
+        }
+        Ok(if hits>=minimum {vec![(0,text.len())]} else {vec![]})
+    }
+    fn dictionary_ranges(&mut self, values: &[String], exceptions: &[String], tier: &str, text: &str) -> Result<Vec<(usize,usize)>, String> {
+        let mut found=Vec::new();
+        for value in values {
+            self.charge(text.len())?;
+            found.extend(keyword_ranges(value,tier,exceptions,text)); if found.len()>MAX_MATCHES{return Err("Detection budget exceeded".into());}
+        }
+        Ok(found)
+    }
+    fn detect(&mut self, detector: &Detector, text: &str) -> Result<Vec<(usize,usize)>, String> {
+        let policy = &self.input.policy;
+        match &detector.definition {
+            DetectorKind::DictionaryContext { dictionary:id,minimum } => { let (values,exceptions)=dictionary(policy,id)?; self.context_ranges(values,exceptions,*minimum,text) }
+            DetectorKind::KeywordTier { dictionary:id,tier } => { let (values,exceptions)=dictionary(policy,id)?; self.dictionary_ranges(values,exceptions,tier,text) }
+            DetectorKind::Dictionary { values,exceptions } => self.dictionary_ranges(values,exceptions,"exact",text),
+            _ => { self.charge(text.len())?; ranges(detector,text) }
+        }
+    }
     fn matches(&mut self, field: &str, detector: &Detector) -> Result<Option<Vec<(usize,usize,usize)>>, String> {
         let Some(texts) = self.input.texts.get(field) else { return Ok(None); };
         let mut found = Vec::new();
         for (index, text) in texts.iter().enumerate() {
-            let detected = if let DetectorKind::DictionaryContext { dictionary,minimum } = &detector.definition {
-                let Some(Detector { definition:DetectorKind::Dictionary { values,exceptions }, .. }) = self.input.policy.detectors.iter().find(|d| d.id == *dictionary) else { return Err("Dictionary unavailable".into()); };
-                // Count distinct expressions within this one text value, never
-                // repetitions or expressions spread across independent values.
-                let lower=text.to_lowercase();
-                let excluded:BTreeSet<_>=exceptions.iter().map(|v|view(v,true,false).text).collect();
-                let terms:BTreeSet<_>=values.iter().filter(|v|!excluded.contains(&view(v,true,false).text)).map(|v|v.to_lowercase()).collect();
-                let mut hits=0;
-                for term in terms {
-                    self.context_work.charge(lower.len())?;
-                    if let Some(work)=&mut self.work {work.charge(lower.len())?;}
-                    if lower.contains(&term) { hits+=1; if hits>=*minimum {break;} }
-                }
-                if hits>=*minimum {vec![(0,text.len())]} else {vec![]}
-            } else if let DetectorKind::KeywordTier { dictionary,tier } = &detector.definition {
-                let Some(Detector { definition:DetectorKind::Dictionary { values,exceptions }, .. }) = self.input.policy.detectors.iter().find(|d| d.id == *dictionary) else { return Err("Dictionary unavailable".into()); };
-                let mut found=Vec::new();
-                for value in values {
-                    if let Some(work)=&mut self.work {work.charge(text.len())?;}
-                    let definition=Detector { id:detector.id.clone(),name:detector.name.clone(),definition:DetectorKind::Keyword { value:value.clone(),tier:tier.clone(),exceptions:exceptions.clone() } };
-                    found.extend(ranges(&definition,text)?); if found.len()>MAX_MATCHES{return Err("Detection budget exceeded".into());}
-                }
-                found
-            } else if let DetectorKind::Dictionary { values,exceptions } = &detector.definition {
-                let mut found=Vec::new();
-                for value in values {
-                    if let Some(work)=&mut self.work {work.charge(text.len())?;}
-                    let definition=Detector { id:detector.id.clone(),name:detector.name.clone(),definition:DetectorKind::Keyword { value:value.clone(),tier:"exact".into(),exceptions:exceptions.clone() } };
-                    found.extend(ranges(&definition,text)?); if found.len()>MAX_MATCHES{return Err("Detection budget exceeded".into());}
-                }
-                found
-            } else {
-                if let Some(work)=&mut self.work {work.charge(text.len())?;}
-                ranges(detector,text)?
-            };
+            let detected = self.detect(detector,text)?;
             for (start,end) in detected {
                 if self.budget == 0 { return Err("Detection budget exceeded".into()); } self.budget -= 1;
                 if self.markers.iter().any(|m| m.field == field && m.index == index && m.detector == detector.id && start >= m.start && end <= m.end) { continue; }
@@ -336,12 +357,7 @@ impl Env<'_> {
             Expr::Not { child } => match self.expr(child)? { True => False, False => True, Unknown => Unknown },
             Expr::All { children } | Expr::Any { children } | Expr::One { children } => {
                 let values: Vec<Truth> = children.iter().map(|v| self.expr(v)).collect::<Result<_,_>>()?;
-                let yes = values.iter().filter(|v| **v == True).count(); let unknown = values.contains(&Unknown);
-                match value {
-                    Expr::All { .. } => if values.contains(&False) { False } else if unknown { Unknown } else { True },
-                    Expr::Any { .. } => if yes > 0 { True } else if unknown { Unknown } else { False },
-                    _ => if yes > 1 { False } else if unknown { Unknown } else if yes == 1 { True } else { False },
-                }
+                group_truth(value, &values)
             }
             Expr::Eq { field, value } => self.input.facts.get(field).map_or(Unknown, |actual| if actual == value { True } else { False }),
             Expr::In { field, values } => self.input.facts.get(field).map_or(Unknown, |actual| if values.contains(actual) { True } else { False }),
@@ -354,6 +370,15 @@ impl Env<'_> {
                 match self.matches(field, &d)? { None => Unknown, Some(v) if v.len() >= *minimum => True, _ => False }
             }
         })
+    }
+}
+
+fn group_truth(group: &Expr, values: &[Truth]) -> Truth {
+    let yes = values.iter().filter(|v| **v == Truth::True).count(); let unknown = values.contains(&Truth::Unknown);
+    match group {
+        Expr::All { .. } => if values.contains(&Truth::False) { Truth::False } else if unknown { Truth::Unknown } else { Truth::True },
+        Expr::Any { .. } => if yes > 0 { Truth::True } else if unknown { Truth::Unknown } else { Truth::False },
+        _ => if yes > 1 { Truth::False } else if unknown { Truth::Unknown } else if yes == 1 { Truth::True } else { Truth::False },
     }
 }
 
@@ -413,43 +438,46 @@ pub fn evaluate_native_review_unit(input:&Input)->Result<Output,String>{
     evaluate_bounded(input,MAX_LARGE_UNIT_TEXT,MAX_LARGE_UNIT_VALUES,Some(WorkBudget::new()),true)
 }
 
-fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<WorkBudget>,native_review:bool)->Result<Output,String> {
-    validate(&input.policy)?;
+fn validate_input(input:&Input,max_text:usize,max_values:usize)->Result<(),String> {
     if input.texts.len() > 2 || input.texts.keys().any(|k| !TEXT_FIELDS.contains(&k.as_str())) || input.texts.values().map(Vec::len).sum::<usize>() > max_values || input.texts.values().flatten().map(String::len).sum::<usize>() > max_text || input.facts.len() > FIELDS.len() || input.facts.iter().any(|(k,v)| !FIELDS.contains(&k.as_str()) || !bounded(v,256)) { return Err("Inspection input exceeds its limits or has unknown fields".into()); }
-    let mut output = Output { action: "observe".into(), texts: input.texts.clone(), decisions: vec![], reason: String::new(), transformed: false, confirmation:false };
-    let confirmation_available=input.facts.get("channel").is_some_and(|channel|channel=="browser"||native_review&&channel=="native");
-    if !input.policy.inspection || (input.policy.domain == Domain::Endpoint && input.facts.get("channel").is_some_and(|value| value == "native") && !input.policy.native_inspection) { return Ok(output); }
-    let mut env = Env { input, markers: &[], budget:8192, work, context_work:WorkBudget::new() };
-    let mut all = Vec::new(); let mut review = false;let mut notices:Vec<String>=vec![];
-    let mut ordered: Vec<&Rule> = input.policy.rules.iter().collect(); ordered.sort_by(|a,b| (a.priority,&a.id).cmp(&(b.priority,&b.id)));
-    for rule in &ordered {
-        if rule.mode == Mode::Disabled { continue; }
-        let mut scope = env.expr(&rule.scope)?;
-        let target=application_truth(&rule.application,&input.facts);
-        scope=if scope==Truth::False||target==Truth::False{Truth::False}else if scope==Truth::Unknown||target==Truth::Unknown{Truth::Unknown}else{Truth::True};
-        if scope == Truth::False { continue; }
-        let condition = env.expr(&rule.condition)?;
-        if condition == Truth::False { continue; }
-        let unknown = scope == Truth::Unknown || condition == Truth::Unknown;
-        let active = rule.mode == Mode::Active;
-        let unavailable=unknown || matches!(rule.consequence,Effect::Warn) && !confirmation_available;
-        let outcome = if unknown { "unavailable" } else if !active { "simulated" } else { "matched" };
-        let index = output.decisions.len();
-        output.decisions.push(Decision { rule_id:rule.id.clone(), rule_revision:rule.revision, rule_name:rule.name.clone(), mode:rule.mode.clone(), consequence:effect_name(&rule.consequence).into(), condition, scope, outcome:outcome.into(), occurrences:0 });
-        if active && ((unavailable && !matches!(rule.consequence,Effect::Observe)) || matches!(rule.consequence, Effect::Block)) {
-            output.action = "block".into(); output.reason = if unavailable { "control_unavailable".into() } else { rule.message.clone() }; output.decisions[index].outcome = if unavailable { "unavailable" } else { "blocked" }.into();
-        } else if !unknown {
-            if active && matches!(rule.consequence,Effect::Warn) {output.confirmation=true;review=true;if !notices.contains(&rule.message){notices.push(rule.message.clone());}output.decisions[index].outcome="prepared".into();}
-            let changes = patches(&mut env,rule,index)?; output.decisions[index].occurrences = changes.len();
-            if active { if !changes.is_empty() { review |= rule.review; } all.extend(changes); }
-            else { output.decisions[index].outcome = "simulated".into(); }
-        }
+    Ok(())
+}
+fn both(left:&Truth,right:&Truth)->Truth {
+    if *left==Truth::False||*right==Truth::False{Truth::False}else if *left==Truth::Unknown||*right==Truth::Unknown{Truth::Unknown}else{Truth::True}
+}
+fn rule_decision(rule:&Rule,condition:Truth,scope:Truth,outcome:&str)->Decision {
+    Decision { rule_id:rule.id.clone(), rule_revision:rule.revision, rule_name:rule.name.clone(), mode:rule.mode.clone(), consequence:effect_name(&rule.consequence).into(), condition, scope, outcome:outcome.into(), occurrences:0 }
+}
+/// What the matching rules ask for, before any transformation is applied.
+#[derive(Default)]
+struct Prepared { changes: Vec<Patch>, review: bool, notices: Vec<String> }
+impl Prepared {
+    fn notice(&mut self,message:&str) { if !self.notices.iter().any(|known|known==message){self.notices.push(message.into());} }
+}
+fn prepare_rule(env:&mut Env<'_>,rule:&Rule,confirmation_available:bool,prepared:&mut Prepared,output:&mut Output)->Result<(),String> {
+    if rule.mode == Mode::Disabled { return Ok(()); }
+    let scope = both(&env.expr(&rule.scope)?,&application_truth(&rule.application,&env.input.facts));
+    if scope == Truth::False { return Ok(()); }
+    let condition = env.expr(&rule.condition)?;
+    if condition == Truth::False { return Ok(()); }
+    let unknown = scope == Truth::Unknown || condition == Truth::Unknown;
+    let active = rule.mode == Mode::Active;
+    let warn = matches!(rule.consequence,Effect::Warn);
+    let unavailable=unknown || warn && !confirmation_available;
+    let outcome = if unknown { "unavailable" } else if !active { "simulated" } else { "matched" };
+    let index = output.decisions.len();
+    output.decisions.push(rule_decision(rule,condition,scope,outcome));
+    if active && ((unavailable && !matches!(rule.consequence,Effect::Observe)) || matches!(rule.consequence, Effect::Block)) {
+        output.action = "block".into(); output.reason = if unavailable { "control_unavailable".into() } else { rule.message.clone() }; output.decisions[index].outcome = if unavailable { "unavailable" } else { "blocked" }.into();
+        return Ok(());
     }
-    if output.action == "block" {
-        output.confirmation=false;
-        for d in &mut output.decisions { if d.outcome == "matched" || d.consequence=="warn"&&d.outcome=="prepared" { d.outcome = "overridden".into(); } }
-        return Ok(output);
-    }
+    if unknown { return Ok(()); }
+    if active && warn {output.confirmation=true;prepared.review=true;prepared.notice(&rule.message);output.decisions[index].outcome="prepared".into();}
+    let changes = patches(env,rule,index)?; output.decisions[index].occurrences = changes.len();
+    if active { prepared.review |= rule.review && !changes.is_empty(); prepared.changes.extend(changes); }
+    Ok(())
+}
+fn resolve_overlaps(mut all:Vec<Patch>)->Vec<Patch> {
     all.sort_by(|a,b| (!a.mask,a.priority,&a.id,&a.field,a.index,a.start).cmp(&(!b.mask,b.priority,&b.id,&b.field,b.index,b.start)));
     let mut chosen: Vec<Patch> = Vec::new();
     for mut change in all {
@@ -469,6 +497,10 @@ fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<Wor
         }
     }
     chosen.sort_by(|a,b| (&a.field,a.index,a.start).cmp(&(&b.field,b.index,b.start)));
+    chosen
+}
+/// Writes the transformed texts and returns where each mask landed in them.
+fn apply_patches(input:&Input,chosen:&[Patch],max_text:usize,output:&mut Output)->Result<Vec<Marker>,String> {
     let mut markers = Vec::new();
     for (field,texts) in &input.texts {
         for (index,text) in texts.iter().enumerate() {
@@ -486,37 +518,68 @@ fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<Wor
     }
     output.transformed = output.texts != input.texts;
     if output.texts.values().flatten().map(String::len).sum::<usize>() > max_text { return Err("Transformed content exceeds the limit".into()); }
+    Ok(markers)
+}
+fn block_original(output:&mut Output,original:&Input,reason:&str) {
+    output.action="block".into();output.reason=reason.into();output.texts=original.texts.clone();output.transformed=false;output.confirmation=false;
+}
+/// Checks one active rule against the transformed text. Returns true when the
+/// transformation is refused and the output already blocks the original text.
+fn recheck_rule(env:&mut Env<'_>,rule:&Rule,original:&Input,confirmation_available:bool,prepared:&mut Prepared,output:&mut Output)->Result<bool,String> {
+    if rule.mode != Mode::Active {return Ok(false);}
+    let scope=both(&application_truth(&rule.application,&original.facts),&env.expr(&rule.scope)?);
+    let condition=env.expr(&rule.condition)?;
+    if scope==Truth::False||condition==Truth::False{return Ok(false);}
+    if matches!(rule.consequence,Effect::Warn) {
+        if scope==Truth::Unknown||condition==Truth::Unknown{
+            block_original(output,original,"control_unavailable");
+            output.decisions.push(rule_decision(rule,condition,scope,"unavailable"));
+            return Ok(true);
+        }
+        if !confirmation_available{return Err("Confirmation is unavailable in this context".into());}
+        output.confirmation=true;
+        prepared.notice(&rule.message);
+        if !output.decisions.iter().any(|d|d.rule_id==rule.id){output.decisions.push(rule_decision(rule,Truth::True,Truth::True,"prepared"));}
+    }
+    if !matches!(rule.consequence,Effect::Block) && patches(env,rule,0)?.is_empty() {return Ok(false);}
+    block_original(output,original,"transformation_unsatisfied");
+    if let Some(d) = output.decisions.iter_mut().find(|d| d.rule_id == rule.id) { d.outcome = "final_blocked".into(); }
+    else { output.decisions.push(rule_decision(rule,Truth::True,Truth::True,"final_blocked")); }
+    Ok(true)
+}
+/// Asks for the pending confirmation and names the decisions which changed nothing.
+fn settle(notices:&[String],output:&mut Output)->Result<(),String> {
+    if output.confirmation {output.action="review".into();output.reason=notices.join("\n\n");if output.reason.len()>MAX_TEXT{return Err("Confirmation messages exceed the limit".into());}}
+    for decision in output.decisions.iter_mut().filter(|d| d.outcome == "matched") { decision.outcome = if decision.consequence == "observe" { "observed" } else { "overridden" }.into(); }
+    Ok(())
+}
+
+fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<WorkBudget>,native_review:bool)->Result<Output,String> {
+    validate(&input.policy)?;
+    validate_input(input,max_text,max_values)?;
+    let mut output = Output { action: "observe".into(), texts: input.texts.clone(), decisions: vec![], reason: String::new(), transformed: false, confirmation:false };
+    let confirmation_available=input.facts.get("channel").is_some_and(|channel|channel=="browser"||native_review&&channel=="native");
+    if !input.policy.inspection || (input.policy.domain == Domain::Endpoint && input.facts.get("channel").is_some_and(|value| value == "native") && !input.policy.native_inspection) { return Ok(output); }
+    let mut env = Env { input, markers: &[], budget:8192, work, context_work:WorkBudget::new() };
+    let mut prepared = Prepared::default();
+    let mut ordered: Vec<&Rule> = input.policy.rules.iter().collect(); ordered.sort_by(|a,b| (a.priority,&a.id).cmp(&(b.priority,&b.id)));
+    for rule in &ordered { prepare_rule(&mut env,rule,confirmation_available,&mut prepared,&mut output)?; }
+    if output.action == "block" {
+        output.confirmation=false;
+        for d in output.decisions.iter_mut().filter(|d| d.outcome == "matched" || d.consequence=="warn"&&d.outcome=="prepared") { d.outcome = "overridden".into(); }
+        return Ok(output);
+    }
+    let chosen = resolve_overlaps(std::mem::take(&mut prepared.changes));
+    let markers = apply_patches(input,&chosen,max_text,&mut output)?;
     if output.transformed {
         let final_input = Input { policy:input.policy.clone(),texts:output.texts.clone(),facts:input.facts.clone(),upload:input.upload };
         let mut final_env = Env { input:&final_input,markers:&markers,budget:8192,work:env.work,context_work:env.context_work };
         for rule in &ordered {
-            if rule.mode != Mode::Active {continue;}
-            let target=application_truth(&rule.application,&input.facts);
-            let scope=final_env.expr(&rule.scope)?;
-            let condition=final_env.expr(&rule.condition)?;
-            if target==Truth::False||scope==Truth::False||condition==Truth::False{continue;}
-            if matches!(rule.consequence,Effect::Warn) && (target==Truth::Unknown||scope==Truth::Unknown||condition==Truth::Unknown){
-                output.action="block".into();output.reason="control_unavailable".into();output.texts=input.texts.clone();output.transformed=false;output.confirmation=false;
-                output.decisions.push(Decision{rule_id:rule.id.clone(),rule_revision:rule.revision,rule_name:rule.name.clone(),mode:Mode::Active,consequence:"warn".into(),condition,scope:if target==Truth::Unknown{Truth::Unknown}else{scope},outcome:"unavailable".into(),occurrences:0});
-                return Ok(output);
-            }
-            if matches!(rule.consequence,Effect::Warn) {
-                if !confirmation_available{return Err("Confirmation is unavailable in this context".into());}
-                output.confirmation=true;
-                if !notices.contains(&rule.message){notices.push(rule.message.clone());}
-                if !output.decisions.iter().any(|d|d.rule_id==rule.id){output.decisions.push(Decision{rule_id:rule.id.clone(),rule_revision:rule.revision,rule_name:rule.name.clone(),mode:Mode::Active,consequence:"warn".into(),condition:Truth::True,scope:Truth::True,outcome:"prepared".into(),occurrences:0});}
-            }
-            if matches!(rule.consequence,Effect::Block) || !patches(&mut final_env,rule,0)?.is_empty() {
-                output.action = "block".into(); output.reason = "transformation_unsatisfied".into(); output.texts = input.texts.clone(); output.transformed = false;output.confirmation=false;
-                if let Some(d) = output.decisions.iter_mut().find(|d| d.rule_id == rule.id) { d.outcome = "final_blocked".into(); }
-                else { output.decisions.push(Decision { rule_id:rule.id.clone(),rule_revision:rule.revision,rule_name:rule.name.clone(),mode:Mode::Active,consequence:effect_name(&rule.consequence).into(),condition:Truth::True,scope:Truth::True,outcome:"final_blocked".into(),occurrences:0 }); }
-                return Ok(output);
-            }
+            if recheck_rule(&mut final_env,rule,input,confirmation_available,&mut prepared,&mut output)? { return Ok(output); }
         }
-        output.action = if review { "review" } else { "transform" }.into();
+        output.action = if prepared.review { "review" } else { "transform" }.into();
     }
-    if output.confirmation {output.action="review".into();output.reason=notices.join("\n\n");if output.reason.len()>MAX_TEXT{return Err("Confirmation messages exceed the limit".into());}}
-    for decision in &mut output.decisions { if decision.outcome == "matched" { decision.outcome = if decision.consequence == "observe" { "observed" } else { "overridden" }.into(); } }
+    settle(&prepared.notices,&mut output)?;
     Ok(output)
 }
 

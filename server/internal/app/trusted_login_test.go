@@ -81,65 +81,133 @@ func TestTrustedLoginIntegration(t *testing.T) {
 		t.Fatal(e)
 	}
 
-	request := func(path string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("GET", path, nil)
-		for _, c := range cookies {
-			if c != nil {
-				r.AddCookie(c)
-			}
+	b := trustedLoginBrowser{f}
+	trusted := enrollTrustedBrowser(t, b)
+	tokenHash, expiry := requireEnrolledTrustRecord(t, f, trusted)
+	p.acr = ""
+	sessionCookie := requireTrustedLoginIsNotMFA(t, b, trusted)
+
+	t.Run("explicit step-up still requires a code", func(t *testing.T) {
+		requireHTTP(t, b.trustedLogin(t, "/auth/login?mfa=1&trust_device=1", trusted), 403)
+	})
+	t.Run("profile actions cannot reuse trust", func(t *testing.T) {
+		login, state, _ := b.follow(t, b.request("/auth/login?action=configure_totp&trust_device=1", sessionCookie))
+		w := b.finish(login, state, trusted)
+		if b.responseCookie(w, "session") != nil {
+			t.Fatal("account action bypassed MFA using a trusted browser")
 		}
-		w := httptest.NewRecorder()
-		f.a.Handler().ServeHTTP(w, r)
-		return w
-	}
-	responseCookie := func(w *httptest.ResponseRecorder, kind string) *http.Cookie {
-		for _, c := range w.Result().Cookies() {
-			if c.Name == f.a.cookieName(kind) && c.MaxAge > 0 {
-				return c
-			}
+		_, _, u := b.follow(t, w)
+		if u.Query().Get("acr_values") != "2" {
+			t.Fatal("account action did not require MFA")
 		}
-		return nil
-	}
-	follow := func(w *httptest.ResponseRecorder) (*http.Cookie, string, *url.URL) {
-		t.Helper()
+	})
+	requireForgedTrustNeedsMFA(t, b, trusted)
+	requireStaleTrustNeedsMFA(t, b, trusted, otherUser, tokenHash, expiry)
+	t.Run("identity administration outage fails closed", func(t *testing.T) {
+		previous := f.a.config.AdminClientID
+		f.a.config.AdminClientID = ""
+		defer func() { f.a.config.AdminClientID = previous }()
+		requireHTTP(t, b.trustedLogin(t, "/auth/login", trusted), 503)
+	})
+	t.Run("remembered login does not extend expiration", func(t *testing.T) {
+		w := b.trustedLogin(t, "/auth/login?trust_device=1", trusted)
+		if b.responseCookie(w, "session") == nil || b.responseCookie(w, "trusted_device") != nil {
+			t.Fatal("remembered login renewed trust or failed to open a session")
+		}
+		var after time.Time
+		if e := f.admin.QueryRow(ctx, `SELECT expires_at FROM trusted_login_devices WHERE token_hash=$1`, tokenHash).Scan(&after); e != nil || !after.Equal(expiry) {
+			t.Fatal("ordinary login changed the six-month deadline", e)
+		}
+	})
+	t.Run("callback cannot opt in", func(t *testing.T) {
+		p.acr = "2"
+		login, state, _ := b.follow(t, b.request("/auth/login"))
+		w := b.request("/auth/callback?code=test-code&state="+url.QueryEscape(state)+"&trust_device=1", login)
 		requireHTTP(t, w, 302)
-		u, e := url.Parse(w.Header().Get("Location"))
-		if e != nil {
-			t.Fatal(e)
+		if b.responseCookie(w, "trusted_device") != nil {
+			t.Fatal("callback query enrolled a browser without bound opt-in")
 		}
-		p.nonce, p.challenge = u.Query().Get("nonce"), u.Query().Get("code_challenge")
-		c := responseCookie(w, "login")
-		if c == nil || u.Query().Get("state") == "" {
-			t.Fatalf("expected an OIDC login, got %s", w.Header().Get("Location"))
+	})
+}
+
+// Drives the console's sign-in routes the way one browser would.
+type trustedLoginBrowser struct{ f *securityFixture }
+
+func (b trustedLoginBrowser) request(path string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("GET", path, nil)
+	for _, c := range cookies {
+		if c != nil {
+			r.AddCookie(c)
 		}
-		return c, u.Query().Get("state"), u
 	}
-	finish := func(login *http.Cookie, state string, extra ...*http.Cookie) *httptest.ResponseRecorder {
-		return request("/auth/callback?code=test-code&state="+url.QueryEscape(state), append([]*http.Cookie{login}, extra...)...)
+	w := httptest.NewRecorder()
+	b.f.a.Handler().ServeHTTP(w, r)
+	return w
+}
+
+func (b trustedLoginBrowser) responseCookie(w *httptest.ResponseRecorder, kind string) *http.Cookie {
+	for _, c := range w.Result().Cookies() {
+		if c.Name == b.f.a.cookieName(kind) && c.MaxAge > 0 {
+			return c
+		}
 	}
-	login, state, _ := follow(request("/auth/login?trust_device=1"))
-	first := finish(login, state)
-	if responseCookie(first, "trusted_device") != nil || responseCookie(first, "session") != nil {
+	return nil
+}
+
+func (b trustedLoginBrowser) follow(t *testing.T, w *httptest.ResponseRecorder) (*http.Cookie, string, *url.URL) {
+	t.Helper()
+	requireHTTP(t, w, 302)
+	u, e := url.Parse(w.Header().Get("Location"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	b.f.p.nonce, b.f.p.challenge = u.Query().Get("nonce"), u.Query().Get("code_challenge")
+	c := b.responseCookie(w, "login")
+	if c == nil || u.Query().Get("state") == "" {
+		t.Fatalf("expected an OIDC login, got %s", w.Header().Get("Location"))
+	}
+	return c, u.Query().Get("state"), u
+}
+
+func (b trustedLoginBrowser) finish(login *http.Cookie, state string, extra ...*http.Cookie) *httptest.ResponseRecorder {
+	return b.request("/auth/callback?code=test-code&state="+url.QueryEscape(state), append([]*http.Cookie{login}, extra...)...)
+}
+
+func (b trustedLoginBrowser) preference(method, state, csrf, origin string, login *http.Cookie, remember bool) *httptest.ResponseRecorder {
+	body, _ := json.Marshal(map[string]bool{"remember": remember})
+	r := httptest.NewRequest(method, "/auth/login/device-trust?state="+url.QueryEscape(state), bytes.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Origin", origin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	if login != nil {
+		r.AddCookie(login)
+	}
+	w := httptest.NewRecorder()
+	b.f.a.Handler().ServeHTTP(w, r)
+	return w
+}
+
+func (b trustedLoginBrowser) trustedLogin(t *testing.T, path string, token *http.Cookie) *httptest.ResponseRecorder {
+	t.Helper()
+	login, state, _ := b.follow(t, b.request(path))
+	return b.finish(login, state, token)
+}
+
+// Walks the opt-in through password, OTP choice and MFA, and returns the trusted-device cookie.
+func enrollTrustedBrowser(t *testing.T, b trustedLoginBrowser) *http.Cookie {
+	t.Helper()
+	f := b.f
+	p := f.p
+	login, state, _ := b.follow(t, b.request("/auth/login?trust_device=1"))
+	first := b.finish(login, state)
+	if b.responseCookie(first, "trusted_device") != nil || b.responseCookie(first, "session") != nil {
 		t.Fatal("password alone enrolled a trusted browser or opened a session")
 	}
-	login, state, u := follow(first)
+	login, state, u := b.follow(t, first)
 	if u.Query().Get("acr_values") != "2" {
 		t.Fatal("initial enrollment did not require MFA")
 	}
-	preference := func(method, state, csrf, origin string, login *http.Cookie, remember bool) *httptest.ResponseRecorder {
-		body, _ := json.Marshal(map[string]bool{"remember": remember})
-		r := httptest.NewRequest(method, "/auth/login/device-trust?state="+url.QueryEscape(state), bytes.NewReader(body))
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("Origin", origin)
-		r.Header.Set("X-CSRF-Token", csrf)
-		if login != nil {
-			r.AddCookie(login)
-		}
-		w := httptest.NewRecorder()
-		f.a.Handler().ServeHTTP(w, r)
-		return w
-	}
-	get := preference("GET", state, "", "", login, false)
+	get := b.preference("GET", state, "", "", login, false)
 	requireHTTP(t, get, 200)
 	var choice struct {
 		CSRF     string `json:"csrf_token"`
@@ -148,30 +216,56 @@ func TestTrustedLoginIntegration(t *testing.T) {
 	if e := json.Unmarshal(get.Body.Bytes(), &choice); e != nil || choice.CSRF == "" || choice.Remember {
 		t.Fatal("OTP choice must start off, ignoring the old login query", e)
 	}
+	requireOnlyBoundAttemptRecordsTrust(t, b, state, choice.CSRF, login)
+	requireTrustChoiceIsOnlyStored(t, b, state, choice.CSRF, login)
+	p.acr = "2"
+	enrolled := b.finish(login, state)
+	requireHTTP(t, enrolled, 302)
+	trusted := b.responseCookie(enrolled, "trusted_device")
+	if trusted == nil || b.responseCookie(enrolled, "session") == nil {
+		t.Fatalf("successful MFA did not remember the opted-in browser: %s", enrolled.Body.String())
+	}
+	requireHTTP(t, b.preference("POST", state, choice.CSRF, f.a.browserOrigin(), login, true), 401)
+	t.Run("sensitive step-up cannot record trust", func(t *testing.T) {
+		binding, state, _ := b.follow(t, b.request("/auth/login?mfa=1"))
+		requireHTTP(t, b.preference("GET", state, "", "", binding, false), 403)
+	})
+	return trusted
+}
+
+func requireOnlyBoundAttemptRecordsTrust(t *testing.T, b trustedLoginBrowser, state, csrf string, login *http.Cookie) {
+	t.Helper()
+	f := b.f
 	t.Run("read-only demo hides the choice without blocking OTP", func(t *testing.T) {
 		f.a.config.DemoReadOnly = true
 		defer func() { f.a.config.DemoReadOnly = false }()
-		requireHTTP(t, preference("GET", state, "", "", login, false), 403)
+		requireHTTP(t, b.preference("GET", state, "", "", login, false), 403)
 	})
 	for _, attack := range []struct {
 		name, state, csrf, origin string
 		cookie                    *http.Cookie
 		status                    int
 	}{
-		{"no browser binding", state, choice.CSRF, f.a.browserOrigin(), nil, 401},
-		{"another attempt", randomToken(), choice.CSRF, f.a.browserOrigin(), login, 401},
+		{"no browser binding", state, csrf, f.a.browserOrigin(), nil, 401},
+		{"another attempt", randomToken(), csrf, f.a.browserOrigin(), login, 401},
 		{"wrong CSRF", state, "wrong", f.a.browserOrigin(), login, 403},
-		{"no origin", state, choice.CSRF, "", login, 403},
-		{"foreign origin", state, choice.CSRF, "https://foreign.example.test", login, 403},
+		{"no origin", state, csrf, "", login, 403},
+		{"foreign origin", state, csrf, "https://foreign.example.test", login, 403},
 	} {
 		t.Run(attack.name+" cannot record trust", func(t *testing.T) {
-			requireHTTP(t, preference("POST", attack.state, attack.csrf, attack.origin, attack.cookie, true), attack.status)
+			requireHTTP(t, b.preference("POST", attack.state, attack.csrf, attack.origin, attack.cookie, true), attack.status)
 		})
 	}
+}
+
+func requireTrustChoiceIsOnlyStored(t *testing.T, b trustedLoginBrowser, state, csrf string, login *http.Cookie) {
+	t.Helper()
+	f := b.f
+	ctx := context.Background()
 	for _, remember := range []bool{true, false, true} {
-		w := preference("POST", state, choice.CSRF, f.a.browserOrigin(), login, remember)
+		w := b.preference("POST", state, csrf, f.a.browserOrigin(), login, remember)
 		requireHTTP(t, w, 200)
-		if responseCookie(w, "trusted_device") != nil || responseCookie(w, "session") != nil {
+		if b.responseCookie(w, "trusted_device") != nil || b.responseCookie(w, "session") != nil {
 			t.Fatal("preference alone created trust or a session before OTP validation")
 		}
 		var stored bool
@@ -179,36 +273,18 @@ func TestTrustedLoginIntegration(t *testing.T) {
 			t.Fatal("OTP choice was not saved against its login attempt", e)
 		}
 	}
-	p.acr = "2"
-	enrolled := finish(login, state)
-	requireHTTP(t, enrolled, 302)
-	trusted := responseCookie(enrolled, "trusted_device")
-	if trusted == nil || responseCookie(enrolled, "session") == nil {
-		t.Fatalf("successful MFA did not remember the opted-in browser: %s", enrolled.Body.String())
-	}
-	requireHTTP(t, preference("POST", state, choice.CSRF, f.a.browserOrigin(), login, true), 401)
-	t.Run("sensitive step-up cannot record trust", func(t *testing.T) {
-		binding, state, _ := follow(request("/auth/login?mfa=1"))
-		requireHTTP(t, preference("GET", state, "", "", binding, false), 403)
-	})
-	var expiry time.Time
-	var tokenHash []byte
-	if e := f.admin.QueryRow(ctx, `SELECT token_hash,expires_at FROM trusted_login_devices WHERE user_id=$1`, f.session.User.ID).Scan(&tokenHash, &expiry); e != nil {
-		t.Fatal(e)
-	}
-	if !bytes.Equal(tokenHash, hash(trusted.Value)) || time.Until(expiry) < 180*24*time.Hour || time.Until(expiry) > 185*24*time.Hour {
-		t.Fatal("trust must store only a hash and expire six months after enrollment")
-	}
-	p.acr = ""
+}
 
-	trustedLogin := func(path string, token *http.Cookie) *httptest.ResponseRecorder {
-		login, state, _ := follow(request(path))
-		return finish(login, state, token)
-	}
-	w := trustedLogin("/auth/login", trusted)
+// A remembered login opens a session but never counts as second-factor evidence.
+func requireTrustedLoginIsNotMFA(t *testing.T, b trustedLoginBrowser, trusted *http.Cookie) *http.Cookie {
+	t.Helper()
+	f := b.f
+	p := f.p
+	ctx := context.Background()
+	w := b.trustedLogin(t, "/auth/login", trusted)
 	requireHTTP(t, w, 302)
-	sessionCookie := responseCookie(w, "session")
-	if sessionCookie == nil || responseCookie(w, "trusted_device") != nil {
+	sessionCookie := b.responseCookie(w, "session")
+	if sessionCookie == nil || b.responseCookie(w, "trusted_device") != nil {
 		t.Fatal("trusted login must open a session without renewing trust")
 	}
 	s, e := f.a.loadSession(httptest.NewRequest("GET", "/api/session", nil), sessionCookie.Value)
@@ -218,12 +294,12 @@ func TestTrustedLoginIntegration(t *testing.T) {
 	if _, e := f.admin.Exec(ctx, `UPDATE settings SET require_mfa=true WHERE organization_id=$1`, f.session.Organization.ID); e != nil {
 		t.Fatal(e)
 	}
-	requireHTTP(t, request("/api/session", sessionCookie), 200)
+	requireHTTP(t, b.request("/api/session", sessionCookie), 200)
 	tx, e := tenantTx(ctx, f.db, s.OrganizationID)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e := f.a.requireFreshMFA(httptest.NewRequest("GET", "/", nil), tx, s); e == nil {
+	if f.a.requireFreshMFA(httptest.NewRequest("GET", "/", nil), tx, s) == nil {
 		t.Fatal("trusted login authorized a sensitive action")
 	}
 	_ = tx.Rollback(ctx)
@@ -242,34 +318,30 @@ func TestTrustedLoginIntegration(t *testing.T) {
 		t.Fatal("token refresh promoted trusted login into MFA", e)
 	}
 	p.acr = ""
+	return sessionCookie
+}
 
-	t.Run("explicit step-up still requires a code", func(t *testing.T) {
-		requireHTTP(t, trustedLogin("/auth/login?mfa=1&trust_device=1", trusted), 403)
-	})
-	t.Run("profile actions cannot reuse trust", func(t *testing.T) {
-		login, state, _ := follow(request("/auth/login?action=configure_totp&trust_device=1", sessionCookie))
-		w := finish(login, state, trusted)
-		if responseCookie(w, "session") != nil {
-			t.Fatal("account action bypassed MFA using a trusted browser")
-		}
-		_, _, u := follow(w)
-		if u.Query().Get("acr_values") != "2" {
-			t.Fatal("account action did not require MFA")
-		}
-	})
+func requireForgedTrustNeedsMFA(t *testing.T, b trustedLoginBrowser, trusted *http.Cookie) {
+	t.Helper()
 	for name, token := range map[string]*http.Cookie{
 		"missing":   nil,
 		"forged":    {Name: trusted.Name, Value: randomToken()},
 		"malformed": {Name: trusted.Name, Value: "invalid"},
 	} {
 		t.Run(name+" trust requires MFA", func(t *testing.T) {
-			w := trustedLogin("/auth/login", token)
-			if responseCookie(w, "session") != nil {
+			w := b.trustedLogin(t, "/auth/login", token)
+			if b.responseCookie(w, "session") != nil {
 				t.Fatal("invalid browser credential bypassed MFA")
 			}
-			follow(w)
+			b.follow(t, w)
 		})
 	}
+}
+
+func requireStaleTrustNeedsMFA(t *testing.T, b trustedLoginBrowser, trusted *http.Cookie, otherUser string, tokenHash []byte, expiry time.Time) {
+	t.Helper()
+	f := b.f
+	ctx := context.Background()
 	for _, mutation := range []struct{ name, sql string }{
 		{"expired", `UPDATE trusted_login_devices SET expires_at=now()-interval '1 second'`},
 		{"another realm", `UPDATE trusted_login_devices SET realm='synthetic-other-realm'`},
@@ -289,36 +361,25 @@ func TestTrustedLoginIntegration(t *testing.T) {
 			if _, e := f.admin.Exec(ctx, mutation.sql); e != nil {
 				t.Fatal(e)
 			}
-			w := trustedLogin("/auth/login", trusted)
-			if responseCookie(w, "session") != nil {
+			w := b.trustedLogin(t, "/auth/login", trusted)
+			if b.responseCookie(w, "session") != nil {
 				t.Fatal("invalid trust bypassed MFA")
 			}
-			follow(w)
+			b.follow(t, w)
 		})
 	}
-	t.Run("identity administration outage fails closed", func(t *testing.T) {
-		previous := f.a.config.AdminClientID
-		f.a.config.AdminClientID = ""
-		defer func() { f.a.config.AdminClientID = previous }()
-		requireHTTP(t, trustedLogin("/auth/login", trusted), 503)
-	})
-	t.Run("remembered login does not extend expiration", func(t *testing.T) {
-		w := trustedLogin("/auth/login?trust_device=1", trusted)
-		if responseCookie(w, "session") == nil || responseCookie(w, "trusted_device") != nil {
-			t.Fatal("remembered login renewed trust or failed to open a session")
-		}
-		var after time.Time
-		if e := f.admin.QueryRow(ctx, `SELECT expires_at FROM trusted_login_devices WHERE token_hash=$1`, tokenHash).Scan(&after); e != nil || !after.Equal(expiry) {
-			t.Fatal("ordinary login changed the six-month deadline", e)
-		}
-	})
-	t.Run("callback cannot opt in", func(t *testing.T) {
-		p.acr = "2"
-		login, state, _ := follow(request("/auth/login"))
-		w := request("/auth/callback?code=test-code&state="+url.QueryEscape(state)+"&trust_device=1", login)
-		requireHTTP(t, w, 302)
-		if responseCookie(w, "trusted_device") != nil {
-			t.Fatal("callback query enrolled a browser without bound opt-in")
-		}
-	})
+}
+
+func requireEnrolledTrustRecord(t testing.TB, f *securityFixture, trusted *http.Cookie) ([]byte, time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	var expiry time.Time
+	var tokenHash []byte
+	if e := f.admin.QueryRow(ctx, `SELECT token_hash,expires_at FROM trusted_login_devices WHERE user_id=$1`, f.session.User.ID).Scan(&tokenHash, &expiry); e != nil {
+		t.Fatal(e)
+	}
+	if !bytes.Equal(tokenHash, hash(trusted.Value)) || time.Until(expiry) < 180*24*time.Hour || time.Until(expiry) > 185*24*time.Hour {
+		t.Fatal("trust must store only a hash and expire six months after enrollment")
+	}
+	return tokenHash, expiry
 }

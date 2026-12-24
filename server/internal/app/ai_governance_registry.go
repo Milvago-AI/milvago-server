@@ -64,6 +64,47 @@ func (d *AIDeclaredSystems) normalize() {
 		}
 	}
 }
+
+// The registry checks identifiers, whose uniqueness spans every declaration.
+func (system AIDeclaredSystem) validate(now time.Time) error {
+	if !validAIGovernanceText(system.Name, 1, 160) || !validAIGovernanceText(system.Owner, 1, 200) || !validAIGovernanceText(system.Purpose, 8, 1000) || !validAIGovernanceText(system.RiskSummary, 0, 2000) || !validAIGovernanceText(system.Safeguards, 0, 2000) {
+		return bad("A system name, responsible owner and purpose are required; text limits apply.")
+	}
+	if !system.validScope() {
+		return bad("Invalid declared system scope.")
+	}
+	if !declaredChoice(system.Status, "planned", "review", "active", "retired") || !declaredChoice(system.RiskLevel, "unassessed", "low", "moderate", "high") || system.ReviewDue.IsZero() || system.ReviewDue.After(now.AddDate(2, 0, 0)) {
+		return bad("A declared lifecycle, risk level and review date are required.")
+	}
+	return system.validateLists()
+}
+
+func (system AIDeclaredSystem) validScope() bool {
+	switch system.Scope {
+	case "organization":
+		return system.Target == ""
+	case "group", "device":
+		return uuidPattern.MatchString(system.Target)
+	}
+	return false
+}
+
+func (system AIDeclaredSystem) validateLists() error {
+	for index, list := range [][]string{system.Applications, system.Providers, system.Models, system.DataCategories} {
+		if len(list) > 16 {
+			return bad("At most 16 values are accepted for each declared system list.")
+		}
+		seen := map[string]bool{}
+		for _, value := range list {
+			if seen[value] || !validAIGovernanceText(value, 1, 160) || index < 2 && !discoveryID(value) || index == 3 && !declaredChoice(value, "public", "internal", "confidential", "personal", "sensitive_personal") {
+				return bad("Invalid or duplicate declared system list value.")
+			}
+			seen[value] = true
+		}
+	}
+	return nil
+}
+
 func (d AIDeclaredSystems) validate(now time.Time) error {
 	if d.Version != 1 || d.Systems == nil || len(d.Systems) > 128 {
 		return bad("A version 1 registry with at most 128 declared systems is required.")
@@ -74,26 +115,8 @@ func (d AIDeclaredSystems) validate(now time.Time) error {
 			return bad("Duplicate or invalid declared system identifier.")
 		}
 		ids[system.ID] = true
-		if !validAIGovernanceText(system.Name, 1, 160) || !validAIGovernanceText(system.Owner, 1, 200) || !validAIGovernanceText(system.Purpose, 8, 1000) || !validAIGovernanceText(system.RiskSummary, 0, 2000) || !validAIGovernanceText(system.Safeguards, 0, 2000) {
-			return bad("A system name, responsible owner and purpose are required; text limits apply.")
-		}
-		if system.Scope != "organization" && system.Scope != "group" && system.Scope != "device" || system.Scope == "organization" && system.Target != "" || system.Scope != "organization" && !uuidPattern.MatchString(system.Target) {
-			return bad("Invalid declared system scope.")
-		}
-		if !declaredChoice(system.Status, "planned", "review", "active", "retired") || !declaredChoice(system.RiskLevel, "unassessed", "low", "moderate", "high") || system.ReviewDue.IsZero() || system.ReviewDue.After(now.AddDate(2, 0, 0)) {
-			return bad("A declared lifecycle, risk level and review date are required.")
-		}
-		for index, list := range [][]string{system.Applications, system.Providers, system.Models, system.DataCategories} {
-			if len(list) > 16 {
-				return bad("At most 16 values are accepted for each declared system list.")
-			}
-			seen := map[string]bool{}
-			for _, value := range list {
-				if seen[value] || !validAIGovernanceText(value, 1, 160) || index < 2 && !discoveryID(value) || index == 3 && !declaredChoice(value, "public", "internal", "confidential", "personal", "sensitive_personal") {
-					return bad("Invalid or duplicate declared system list value.")
-				}
-				seen[value] = true
-			}
+		if err := system.validate(now); err != nil {
+			return err
 		}
 	}
 	raw, err := json.Marshal(d)
@@ -152,6 +175,26 @@ func (a *App) validateAIGovernanceSystems(w http.ResponseWriter, r *http.Request
 	return nil
 }
 
+func requireDeclaredTargets(r *http.Request, tx pgx.Tx, organization string, systems []AIDeclaredSystem) error {
+	for _, system := range systems {
+		if system.Scope == "organization" {
+			continue
+		}
+		query := `SELECT EXISTS(SELECT 1 FROM devices WHERE organization_id=$1 AND id=$2)`
+		if system.Scope == "group" {
+			query = `SELECT EXISTS(SELECT 1 FROM device_groups WHERE organization_id=$1 AND id=$2)`
+		}
+		var exists bool
+		if err := tx.QueryRow(r.Context(), query, organization, system.Target).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return bad("Declared system target not found in this organization.")
+		}
+	}
+	return nil
+}
+
 func (a *App) putAIGovernanceSystems(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	if err := requireIndividual(r); err != nil {
 		return err
@@ -174,21 +217,8 @@ func (a *App) putAIGovernanceSystems(w http.ResponseWriter, r *http.Request, tx 
 	if err := a.requireFreshMFA(r, tx, s); err != nil {
 		return err
 	}
-	for _, system := range body.Document.Systems {
-		if system.Scope == "organization" {
-			continue
-		}
-		query := `SELECT EXISTS(SELECT 1 FROM devices WHERE organization_id=$1 AND id=$2)`
-		if system.Scope == "group" {
-			query = `SELECT EXISTS(SELECT 1 FROM device_groups WHERE organization_id=$1 AND id=$2)`
-		}
-		var exists bool
-		if err := tx.QueryRow(r.Context(), query, s.OrganizationID, system.Target).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			return bad("Declared system target not found in this organization.")
-		}
+	if err := requireDeclaredTargets(r, tx, s.OrganizationID, body.Document.Systems); err != nil {
+		return err
 	}
 	tag, err := tx.Exec(r.Context(), `INSERT INTO ai_governance_registry(organization_id) VALUES($1) ON CONFLICT DO NOTHING`, s.OrganizationID)
 	if err != nil {

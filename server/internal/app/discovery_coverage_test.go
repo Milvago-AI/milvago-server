@@ -11,18 +11,7 @@ func TestDiscoveryMissingAgentsAndReportsRemainVisibleAndPageWithoutInventingCov
 	f := newObservabilityFixture(t)
 	ctx := context.Background()
 	ids := []string{"00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003", "00000000-0000-4000-8000-000000000004"}
-	for n, id := range ids {
-		capabilities, status := "[]", "approved"
-		if n == 1 || n == 2 {
-			capabilities = `["discovery-v1"]`
-		}
-		if n == 3 {
-			status = "pending"
-		}
-		if _, err := f.admin.Exec(ctx, `INSERT INTO devices(organization_id,id,credential_hash,hostname,platform,version,status,capabilities) VALUES($1,$2,$3,'Synthetic visibility host','test','0.7.0',$4,$5)`, f.org, id, hash(randomToken()), status, capabilities); err != nil {
-			t.Fatal(err)
-		}
-	}
+	seedDiscoveryCoverageDevices(t, f, ids)
 	if _, err := f.admin.Exec(ctx, `INSERT INTO discovery_coverage(organization_id,device_id,scope,adapter,status,complete,checked_at,sequence) VALUES($1,$2,'endpoint','host-processes','available',true,now(),1)`, f.org, ids[2]); err != nil {
 		t.Fatal(err)
 	}
@@ -65,5 +54,23 @@ func TestDiscoveryMissingAgentsAndReportsRemainVisibleAndPageWithoutInventingCov
 	second, _ = read(cursor)
 	if len(second) != 1 || second[0].Status != "unavailable" || !second[0].Server || second[0].Complete {
 		t.Fatalf("expired collection still claimed visibility: %+v", second)
+	}
+}
+
+// Two capable devices among approved ones, and one still pending.
+func seedDiscoveryCoverageDevices(t testing.TB, f *observabilityFixture, ids []string) {
+	t.Helper()
+	ctx := context.Background()
+	for n, id := range ids {
+		capabilities, status := "[]", "approved"
+		if n == 1 || n == 2 {
+			capabilities = `["discovery-v1"]`
+		}
+		if n == 3 {
+			status = "pending"
+		}
+		if _, err := f.admin.Exec(ctx, `INSERT INTO devices(organization_id,id,credential_hash,hostname,platform,version,status,capabilities) VALUES($1,$2,$3,'Synthetic visibility host','test','0.7.0',$4,$5)`, f.org, id, hash(randomToken()), status, capabilities); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

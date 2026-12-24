@@ -83,11 +83,11 @@ it('refreshes after a review change without dropping the query and releases its 
   await screen.findByText('Cursor');
   const count = fetcher.mock.calls.length;
   fireEvent(window, new Event('milvago:inventory-changed'));
-  await waitFor(() => expect(fetcher.mock.calls.length).toBe(count + 1));
+  await waitFor(() => expect(fetcher.mock.calls).toHaveLength(count + 1));
   expect(String(fetcher.mock.calls.at(-1)?.[0])).toContain('app=cursor&regex=app');
   view.unmount();
   fireEvent(window, new Event('milvago:inventory-changed'));
-  expect(fetcher.mock.calls.length).toBe(count + 1);
+  expect(fetcher.mock.calls).toHaveLength(count + 1);
 });
 
 it('contains malformed web counters instead of rendering server objects', async () => {

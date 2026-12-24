@@ -55,6 +55,37 @@ func (a *App) effectiveDeviceShadow(ctx context.Context, tx pgx.Tx, org, device 
 	return out, err
 }
 
+// isolatedShadowSettings overlays one device's stored overrides on its own copy of
+// the organization settings.
+func isolatedShadowSettings(base ShadowSettings, group, name *string, groupRaw, deviceRaw map[string]json.RawMessage) (ShadowSettings, error) {
+	v := base
+	v.Capabilities = maps.Clone(base.Capabilities)
+	v.ModelCatalog = slices.Clone(base.ModelCatalog)
+	for i := range v.ModelCatalog {
+		v.ModelCatalog[i].Models = slices.Clone(v.ModelCatalog[i].Models)
+	}
+	v.InheritedFrom = map[string]InheritedFrom{}
+	for section, origin := range base.InheritedFrom {
+		v.InheritedFrom[section] = origin
+	}
+	// A fresh decode also isolates every nested slice/map from the organization
+	// and the other devices, even when neither level has a stored override.
+	var err error
+	v.Config, err = overlayShadow(base.Config, groupRaw)
+	if err != nil {
+		return v, err
+	}
+	if group != nil && groupRaw != nil {
+		for section := range groupRaw {
+			v.InheritedFrom[section] = InheritedFrom{GroupID: *group, Name: *name}
+		}
+	}
+	if deviceRaw != nil {
+		v.Config, err = overlayShadow(v.Config, deviceRaw)
+	}
+	return v, err
+}
+
 // effectiveShadowBatch resolves a bounded page on the caller's tenant transaction.
 // The organization is read once; joins retrieve all group/device overrides in one
 // round trip. There is no cross-request cache or additional pooled connection.
@@ -94,32 +125,9 @@ func (a *App) effectiveShadowBatch(ctx context.Context, tx pgx.Tx, org string, i
 		if groupRaw == nil {
 			groupRev = 0
 		}
-		v := base
-		v.Capabilities = maps.Clone(base.Capabilities)
-		v.ModelCatalog = slices.Clone(base.ModelCatalog)
-		for i := range v.ModelCatalog {
-			v.ModelCatalog[i].Models = slices.Clone(v.ModelCatalog[i].Models)
-		}
-		v.InheritedFrom = map[string]InheritedFrom{}
-		for section, origin := range base.InheritedFrom {
-			v.InheritedFrom[section] = origin
-		}
-		// A fresh decode also isolates every nested slice/map from the organization
-		// and the other devices, even when neither level has a stored override.
-		v.Config, err = overlayShadow(base.Config, groupRaw)
+		v, err := isolatedShadowSettings(base, group, name, groupRaw, deviceRaw)
 		if err != nil {
 			return nil, err
-		}
-		if group != nil && groupRaw != nil {
-			for section := range groupRaw {
-				v.InheritedFrom[section] = InheritedFrom{GroupID: *group, Name: *name}
-			}
-		}
-		if deviceRaw != nil {
-			v.Config, err = overlayShadow(v.Config, deviceRaw)
-			if err != nil {
-				return nil, err
-			}
 		}
 		v.Revision += max(assigned, groupRev) + deviceRev
 		v.InheritSections = inheritedSections(deviceRaw)

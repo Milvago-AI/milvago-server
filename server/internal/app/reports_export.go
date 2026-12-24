@@ -40,36 +40,8 @@ func (a *App) exportReports(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s
 		if err = rows.Scan(&week, &raw); err != nil {
 			return err
 		}
-		var report map[string]json.RawMessage
-		if err = json.Unmarshal(raw, &report); err != nil {
+		if err = writeReportCells(out, &buf, week, breakdown, raw); err != nil {
 			return err
-		}
-		field, name := "cells", "team"
-		if breakdown == "groups" {
-			field, name = "group_cells", "group"
-		}
-		var cells []map[string]any
-		if report[field] == nil {
-			continue
-		}
-		if err = json.Unmarshal(report[field], &cells); err != nil {
-			return err
-		}
-		for _, cell := range cells {
-			line := []string{week}
-			for _, k := range []string{name, "tool", "provider", "model", "prompts", "responses", "subjects"} {
-				v := ""
-				if cell[k] != nil {
-					v = csvSafe(fmt.Sprint(cell[k]))
-				}
-				line = append(line, v)
-			}
-			if err = out.Write(line); err != nil {
-				return err
-			}
-			if buf.Len() > 16<<20 {
-				return bad("Report export too large.")
-			}
 		}
 	}
 	if err = rows.Err(); err != nil {
@@ -89,4 +61,39 @@ func (a *App) exportReports(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s
 	w.Header().Set("Content-Disposition", "attachment; filename=reports.csv")
 	_, err = w.Write(buf.Bytes())
 	return err
+}
+
+func writeReportCells(out *csv.Writer, buf *bytes.Buffer, week, breakdown string, raw []byte) error {
+	var report map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &report); err != nil {
+		return err
+	}
+	field, name := "cells", "team"
+	if breakdown == "groups" {
+		field, name = "group_cells", "group"
+	}
+	if report[field] == nil {
+		return nil
+	}
+	var cells []map[string]any
+	if err := json.Unmarshal(report[field], &cells); err != nil {
+		return err
+	}
+	for _, cell := range cells {
+		line := []string{week}
+		for _, k := range []string{name, "tool", "provider", "model", "prompts", "responses", "subjects"} {
+			v := ""
+			if cell[k] != nil {
+				v = csvSafe(fmt.Sprint(cell[k]))
+			}
+			line = append(line, v)
+		}
+		if err := out.Write(line); err != nil {
+			return err
+		}
+		if buf.Len() > 16<<20 {
+			return bad("Report export too large.")
+		}
+	}
+	return nil
 }

@@ -145,18 +145,24 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	}
 	stepUp := r.URL.Query().Get("mfa") == "1"
 	trust := loginTrustOptions{allowed: !stepUp && kcAction == "" && r.URL.Query().Get("action") == ""}
-	if _, e := a.startOIDCLogin(w, r, language, kcAction, stepUp, true, target, trust); e != nil {
+	if _, e := a.startOIDCLogin(w, r, oidcLoginStart{language: language, kcAction: kcAction, stepUp: stepUp, fresh: true, target: target, trust: trust}); e != nil {
 		a.fail(w, e)
 	}
 }
 
-// startOIDCLogin returns the attempt's browser binding, which ties anything carried
-// alongside the attempt to that attempt alone.
-func (a *App) startOIDCLogin(w http.ResponseWriter, r *http.Request, language, kcAction string, stepUp, fresh bool, target loginTarget, trust loginTrustOptions) (string, error) {
-	return a.startOIDCLoginWithOutcome(w, r, language, kcAction, stepUp, fresh, target, trust, "", "")
+type oidcLoginStart struct {
+	language, kcAction string
+	stepUp, fresh      bool
+	target             loginTarget
+	trust              loginTrustOptions
+	// The outcome of an account action, kept until this attempt completes.
+	action, status string
 }
 
-func (a *App) startOIDCLoginWithOutcome(w http.ResponseWriter, r *http.Request, language, kcAction string, stepUp, fresh bool, target loginTarget, trust loginTrustOptions, action, status string) (string, error) {
+// startOIDCLogin returns the attempt's browser binding, which ties anything carried
+// alongside the attempt to that attempt alone.
+func (a *App) startOIDCLogin(w http.ResponseWriter, r *http.Request, start oidcLoginStart) (string, error) {
+	stepUp, kcAction, target, trust := start.stepUp, start.kcAction, start.target, start.trust
 	identity, err := a.currentOIDCFor(r.Context(), target.realm)
 	if err != nil {
 		return "", err
@@ -168,10 +174,10 @@ func (a *App) startOIDCLoginWithOutcome(w http.ResponseWriter, r *http.Request, 
 	}
 	a.cookie(w, a.cookieName("login"), binding, 600)
 	// Cookies must precede Redirect, which commits the response headers.
-	if status != "" {
-		a.cookie(w, a.cookieName("return"), keptActionOutcome(binding, action, status), 600)
+	if start.status != "" {
+		a.cookie(w, a.cookieName("return"), keptActionOutcome(binding, start.action, start.status), 600)
 	}
-	opts := []oauth2.AuthCodeOption{oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("ui_locales", language)}
+	opts := []oauth2.AuthCodeOption{oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("ui_locales", start.language)}
 	if target.hint != "" {
 		opts = append(opts, oauth2.SetAuthURLParam("login_hint", target.hint))
 	}
@@ -182,7 +188,7 @@ func (a *App) startOIDCLoginWithOutcome(w http.ResponseWriter, r *http.Request, 
 		// A login continuation reuses the password already proved at level one.
 		// Explicit step-up for a sensitive action also forces fresh credentials.
 		opts = append(opts, oauth2.SetAuthURLParam("acr_values", "2"))
-		if fresh {
+		if start.fresh {
 			opts = append(opts, oauth2.SetAuthURLParam("max_age", "0"), oauth2.SetAuthURLParam("prompt", "login"))
 		}
 	}
@@ -494,11 +500,8 @@ func (a *App) completeLogin(w http.ResponseWriter, r *http.Request, ctx context.
 	// A step-up replaces this browser's session only. Retire it in the
 	// same transaction so a failed login leaves the old session intact.
 	if flow.attempt.stepUp && mfa {
-		if previous, err := r.Cookie(a.cookieName("session")); err == nil && previous.Value != "" {
-			if _, err = tx.Exec(ctx, `DELETE FROM sessions WHERE token_hash=$1 AND user_id=$2 AND organization_id=$3`,
-				hash(previous.Value), user, org); err != nil {
-				return err
-			}
+		if e = a.retireReplacedSession(ctx, tx, r, org, user); e != nil {
+			return e
 		}
 	}
 	session, expiry, e := a.createLoginSession(ctx, tx, org, user, flow, mfa)
@@ -512,6 +515,16 @@ func (a *App) completeLogin(w http.ResponseWriter, r *http.Request, ctx context.
 	action, status = a.restoreKeptAction(w, r, flow, action, status)
 	http.Redirect(w, r, profileReturn(action, status), http.StatusFound)
 	return nil
+}
+
+func (a *App) retireReplacedSession(ctx context.Context, tx pgx.Tx, r *http.Request, org, user string) error {
+	previous, err := r.Cookie(a.cookieName("session"))
+	if err != nil || previous.Value == "" {
+		return nil
+	}
+	_, err = tx.Exec(ctx, `DELETE FROM sessions WHERE token_hash=$1 AND user_id=$2 AND organization_id=$3`,
+		hash(previous.Value), user, org)
+	return err
 }
 
 // continueWithMFA ends a sign-in that still lacks the second factor: a step-up is refused,
@@ -535,7 +548,7 @@ func (a *App) continueWithMFA(w http.ResponseWriter, r *http.Request, ctx contex
 	if action != "" || status != "" {
 		trust = loginTrustOptions{}
 	}
-	_, e := a.startOIDCLoginWithOutcome(w, r, language, "", true, false, loginTarget{realm: flow.attempt.realm}, trust, action, status)
+	_, e := a.startOIDCLogin(w, r, oidcLoginStart{language: language, stepUp: true, target: loginTarget{realm: flow.attempt.realm}, trust: trust, action: action, status: status})
 	return e
 }
 

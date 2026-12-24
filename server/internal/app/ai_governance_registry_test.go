@@ -88,21 +88,7 @@ func TestAIGovernanceRegistryAPIAndIndependentRevision(t *testing.T) {
 	if _, err := f.admin.Exec(ctx, `INSERT INTO devices(organization_id,id,credential_hash,hostname,platform,version,status) VALUES($1,$2,$3,'Synthetic','test','0.7.0','approved')`, f.org, device, hash(randomToken())); err != nil {
 		t.Fatal(err)
 	}
-	rule := AIGovernanceRule{ID: "execution", Application: "ollama", Activity: "execution", Scope: "organization", Decision: "deny", AllowExceptions: true, Owner: "Engineering", Purpose: "Synthetic governance qualification", ReviewDue: time.Now().Add(time.Hour)}
-	policy := f.call("PUT", "/api/ai-governance/policy", map[string]any{"revision": 0, "document": AIGovernanceDocument{Version: 1, Rules: []AIGovernanceRule{rule}}, "reason": "Synthetic authorization baseline"}, f.csrf)
-	requireHTTP(t, policy, 200)
-	var policyReply struct {
-		Revision int64 `json:"revision"`
-	}
-	if err := json.Unmarshal(policy.Body.Bytes(), &policyReply); err != nil {
-		t.Fatal(err)
-	}
-	exception := f.call("POST", "/api/ai-governance/exceptions", map[string]any{"device_id": device, "rule_id": rule.ID, "revision": policyReply.Revision, "reason": "Temporary synthetic work", "expires_at": time.Now().Add(time.Hour)}, f.csrf)
-	requireHTTP(t, exception, 201)
-	var approved struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(exception.Body.Bytes(), &approved)
+	revision, exceptionID := approveRegistryException(t, f, device)
 	system.Scope = "device"
 	system.Target = strings.ToUpper(device)
 	document.Systems[0] = system
@@ -126,12 +112,12 @@ func TestAIGovernanceRegistryAPIAndIndependentRevision(t *testing.T) {
 		t.Fatal("saved declaration missing")
 	}
 	var unchanged int64
-	if err := f.admin.QueryRow(ctx, `SELECT revision FROM ai_governance_policies WHERE organization_id=$1`, f.org).Scan(&unchanged); err != nil || unchanged != policyReply.Revision {
+	if err := f.admin.QueryRow(ctx, `SELECT revision FROM ai_governance_policies WHERE organization_id=$1`, f.org).Scan(&unchanged); err != nil || unchanged != revision {
 		t.Fatal("business context changed authorization revision", err)
 	}
 	exceptions := f.call("GET", "/api/ai-governance/exceptions?device_id="+device, nil, "")
 	requireHTTP(t, exceptions, 200)
-	if approved.ID == "" || !strings.Contains(exceptions.Body.String(), approved.ID) {
+	if exceptionID == "" || !strings.Contains(exceptions.Body.String(), exceptionID) {
 		t.Fatal("declaration invalidated an authorization exception")
 	}
 	body["revision"] = result.Revision
@@ -146,6 +132,43 @@ func TestAIGovernanceRegistryAPIAndIndependentRevision(t *testing.T) {
 		requireHTTP(t, f.call("POST", "/api/ai-governance/systems/validate", map[string]any{"source": value}, f.csrf), 400)
 	}
 	requireHTTP(t, f.call("POST", "/api/ai-governance/systems/validate", map[string]string{"source": "version: 1\nsystems: []"}, f.csrf), 200)
+	requireRegistryRLS(t, f)
+	if _, err := f.admin.Exec(ctx, `INSERT INTO roles(organization_id,name,permissions) VALUES($1,'discovery-reader',ARRAY['discovery.read','devices.read'])`, f.org); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.admin.Exec(ctx, `UPDATE memberships SET role='discovery-reader' WHERE organization_id=$1 AND user_id=$2`, f.org, f.user); err != nil {
+		t.Fatal(err)
+	}
+	requireHTTP(t, f.call("GET", "/api/ai-governance/systems", nil, ""), 403)
+	requireHTTP(t, f.call("PUT", "/api/ai-governance/systems", body, f.csrf), 403)
+	requireHTTP(t, f.call("POST", "/api/ai-governance/systems/validate", map[string]string{"source": "version: 1\nsystems: []"}, f.csrf), 403)
+}
+
+// Grants one temporary exception against a fresh baseline policy, so a later
+// change of the authorization revision would be observable.
+func approveRegistryException(t *testing.T, f *observabilityFixture, device string) (int64, string) {
+	t.Helper()
+	rule := AIGovernanceRule{ID: "execution", Application: "ollama", Activity: "execution", Scope: "organization", Decision: "deny", AllowExceptions: true, Owner: "Engineering", Purpose: "Synthetic governance qualification", ReviewDue: time.Now().Add(time.Hour)}
+	policy := f.call("PUT", "/api/ai-governance/policy", map[string]any{"revision": 0, "document": AIGovernanceDocument{Version: 1, Rules: []AIGovernanceRule{rule}}, "reason": "Synthetic authorization baseline"}, f.csrf)
+	requireHTTP(t, policy, 200)
+	var policyReply struct {
+		Revision int64 `json:"revision"`
+	}
+	if err := json.Unmarshal(policy.Body.Bytes(), &policyReply); err != nil {
+		t.Fatal(err)
+	}
+	exception := f.call("POST", "/api/ai-governance/exceptions", map[string]any{"device_id": device, "rule_id": rule.ID, "revision": policyReply.Revision, "reason": "Temporary synthetic work", "expires_at": time.Now().Add(time.Hour)}, f.csrf)
+	requireHTTP(t, exception, 201)
+	var approved struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(exception.Body.Bytes(), &approved)
+	return policyReply.Revision, approved.ID
+}
+
+func requireRegistryRLS(t testing.TB, f *observabilityFixture) {
+	t.Helper()
+	ctx := context.Background()
 	// RLS must protect the registry even when the runtime omits a WHERE clause.
 	tx, err := f.a.db.Begin(ctx)
 	if err != nil {
@@ -165,13 +188,4 @@ func TestAIGovernanceRegistryAPIAndIndependentRevision(t *testing.T) {
 		t.Fatal("cross-tenant registry write not rejected by RLS", err)
 	}
 	_ = tx.Rollback(ctx)
-	if _, err := f.admin.Exec(ctx, `INSERT INTO roles(organization_id,name,permissions) VALUES($1,'discovery-reader',ARRAY['discovery.read','devices.read'])`, f.org); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.admin.Exec(ctx, `UPDATE memberships SET role='discovery-reader' WHERE organization_id=$1 AND user_id=$2`, f.org, f.user); err != nil {
-		t.Fatal(err)
-	}
-	requireHTTP(t, f.call("GET", "/api/ai-governance/systems", nil, ""), 403)
-	requireHTTP(t, f.call("PUT", "/api/ai-governance/systems", body, f.csrf), 403)
-	requireHTTP(t, f.call("POST", "/api/ai-governance/systems/validate", map[string]string{"source": "version: 1\nsystems: []"}, f.csrf), 403)
 }

@@ -119,7 +119,7 @@ describe('Unified discovery hub',()=>{
     expect(fetcher.mock.calls.some(([path])=>String(path).includes('/instances?limit=50&device_id=fixture-device'))).toBe(true);
     expect(dialog.querySelector('img')).toBeNull();
     fireEvent.click(within(dialog).getByRole('button',{name:'Voir les preuves de tous les postes'}));
-    await waitFor(()=>expect(fetcher.mock.calls.filter(([path])=>String(path).endsWith('/instances?limit=50')).length).toBe(1));
+    await waitFor(()=>expect(fetcher.mock.calls.filter(([path])=>String(path).endsWith('/instances?limit=50'))).toHaveLength(1));
   });
   it('does not request device locations without the existing device permission',async()=>{
     const fetcher=serve();show({...session,permissions:['discovery.read']});

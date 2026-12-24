@@ -52,11 +52,11 @@ type ssoView struct {
 }
 
 func (a *App) registerSSORoutes() {
-	a.console("GET /api/settings/sso", "sso.manage", a.ssoSettings)
+	a.console("GET /api/settings/sso", permSSOManage, a.ssoSettings)
 	// Fresh second factor on both, so session-only: a provider decides who can sign in
 	// to the organization, and removing one locks its accounts out.
-	a.sessionOnly("PUT /api/settings/sso/{provider}", "sso.manage", a.licensed(a.putSSO))
-	a.sessionOnly("DELETE /api/settings/sso/{provider}", "sso.manage", a.deleteSSO)
+	a.sessionOnly("PUT /api/settings/sso/{provider}", permSSOManage, a.licensed(a.putSSO))
+	a.sessionOnly("DELETE /api/settings/sso/{provider}", permSSOManage, a.deleteSSO)
 }
 
 // publicIssuer is the root realm URL browsers reach, which the confirmed public URL may
@@ -138,7 +138,7 @@ func (a *App) ssoViewOf(realm, alias string, current map[string]any) ssoView {
 }
 
 func (a *App) ssoSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	editable, e := identityConfiguratorFor(r.Context(), tx, s, "sso.manage")
+	editable, e := identityConfiguratorFor(r.Context(), tx, s, permSSOManage)
 	if e != nil {
 		return e
 	}
@@ -237,7 +237,7 @@ func (a *App) putSSO(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessi
 	if err != nil {
 		return err
 	}
-	if err = requireIdentityConfiguratorFor(r.Context(), tx, s, "sso.manage"); err != nil {
+	if err = requireIdentityConfiguratorFor(r.Context(), tx, s, permSSOManage); err != nil {
 		return err
 	}
 	var body ssoBody
@@ -372,7 +372,7 @@ func (a *App) deleteSSO(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Se
 	if err != nil {
 		return err
 	}
-	if err = requireIdentityConfiguratorFor(r.Context(), tx, s, "sso.manage"); err != nil {
+	if err = requireIdentityConfiguratorFor(r.Context(), tx, s, permSSOManage); err != nil {
 		return err
 	}
 	if err = a.requireFreshMFA(r, tx, s); err != nil {

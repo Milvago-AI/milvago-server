@@ -433,15 +433,13 @@ func (w macOSCommitWriter) Write(data []byte) (int, error) {
 	return w.ResponseRecorder.Write(data)
 }
 func TestMacOSProvisionRequiresDeploymentKeyRead(t *testing.T) {
-	s := &Session{Permissions: []string{"installers.download"}}
-	if err := (&App{}).authorizeMacOSDownload(httptest.NewRequest("POST", "/api/installer/macos/package", nil), nil, s); err != forbidden() {
+	if err := (&App{}).authorizeMacOSDownload(httptest.NewRequest("POST", "/api/installer/macos/package", nil), nil, &Session{Permissions: []string{"installers.download"}}); err != forbidden() {
 		t.Fatal("package provisioning must check deployment key access first")
 	}
 }
 
 func TestCertificateRecoveryRequiresRevocation(t *testing.T) {
-	s := &Session{Permissions: []string{"devices.approve"}}
-	if err := (&App{}).recoverCertificate(httptest.NewRecorder(), httptest.NewRequest("POST", "/api/devices/test/certificate/recover", nil), nil, s); err != forbidden() {
+	if err := (&App{}).recoverCertificate(httptest.NewRecorder(), httptest.NewRequest("POST", "/api/devices/test/certificate/recover", nil), nil, &Session{Permissions: []string{"devices.approve"}}); err != forbidden() {
 		t.Fatal("approval alone must not replace an existing device certificate")
 	}
 }
@@ -466,39 +464,9 @@ func TestMacOSProvisionRouteSessionAndCoverage(t *testing.T) {
 	app := &App{mux: http.NewServeMux()}
 	app.registerInstallerRoutes()
 	for _, path := range []string{"/api/installer/macos/provision", "/api/installer/macos/package"} {
-		count := 0
-		for _, route := range app.routes {
-			if route.Pattern == "POST "+path {
-				count++
-				if route.Mode != accessSession || route.Permission != "installers.download" {
-					t.Fatal("route admission widened")
-				}
-			}
-		}
-		if count != 1 {
-			t.Fatal("route missing or duplicated")
-		}
-		covered := false
-		for _, route := range (&projectionFixture{observabilityFixture: &observabilityFixture{a: app}}).routes() {
-			if route.pattern == "POST "+path && route.exempt == "mutation" {
-				covered = true
-			}
-		}
-		if !covered {
-			t.Fatal("privacy coverage missing")
-		}
-		for _, cookie := range []bool{false, true} {
-			r := httptest.NewRequest("POST", path, nil)
-			r.Header.Set("Authorization", "Bearer synthetic")
-			if cookie {
-				r.AddCookie(&http.Cookie{Name: "session", Value: "synthetic"})
-			}
-			w := httptest.NewRecorder()
-			app.mux.ServeHTTP(w, r)
-			if w.Code != 403 || !strings.Contains(w.Body.String(), "session_required") {
-				t.Fatal("bearer fell through to session or DB")
-			}
-		}
+		requireMacOSProvisionRoute(t, app, path)
+		requireMacOSProvisionCoverage(t, app, path)
+		requireMacOSBearerRefusal(t, app, path)
 	}
 }
 func TestMacOSProvisionSuccessWaitsForCommit(t *testing.T) {
@@ -1015,6 +983,51 @@ func TestMacOSCampaignRequiresUnambiguousWireFields(t *testing.T) {
 		}
 		if _, _, err := f.app.readUpdateManifest(Edition, "macos"); err == nil {
 			t.Fatal("ambiguous signed campaign accepted")
+		}
+	}
+}
+
+func requireMacOSProvisionRoute(t testing.TB, app *App, path string) {
+	t.Helper()
+	count := 0
+	for _, route := range app.routes {
+		if route.Pattern == "POST "+path {
+			count++
+			if route.Mode != accessSession || route.Permission != "installers.download" {
+				t.Fatal("route admission widened")
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatal("route missing or duplicated")
+	}
+}
+
+func requireMacOSProvisionCoverage(t testing.TB, app *App, path string) {
+	t.Helper()
+	covered := false
+	for _, route := range (&projectionFixture{observabilityFixture: &observabilityFixture{a: app}}).routes() {
+		if route.pattern == "POST "+path && route.exempt == "mutation" {
+			covered = true
+		}
+	}
+	if !covered {
+		t.Fatal("privacy coverage missing")
+	}
+}
+
+func requireMacOSBearerRefusal(t testing.TB, app *App, path string) {
+	t.Helper()
+	for _, cookie := range []bool{false, true} {
+		r := httptest.NewRequest("POST", path, nil)
+		r.Header.Set("Authorization", "Bearer synthetic")
+		if cookie {
+			r.AddCookie(&http.Cookie{Name: "session", Value: "synthetic"})
+		}
+		w := httptest.NewRecorder()
+		app.mux.ServeHTTP(w, r)
+		if w.Code != 403 || !strings.Contains(w.Body.String(), "session_required") {
+			t.Fatal("bearer fell through to session or DB")
 		}
 	}
 }

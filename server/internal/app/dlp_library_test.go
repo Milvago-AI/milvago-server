@@ -52,16 +52,7 @@ func TestDLPRuleApplicationRESTAndEditionBoundary(t *testing.T) {
 	if err := f.admin.QueryRow(ctx, `INSERT INTO devices(organization_id,credential_hash,hostname,platform,version,status,kind,capabilities) VALUES($1,$2,'Application fixture','test','0','approved','browser','["dlp-v1"]') RETURNING id`, f.org, hash(randomToken())).Scan(&device); err != nil {
 		t.Fatal(err)
 	}
-	get := func() DLPSettings {
-		t.Helper()
-		w := f.call("GET", "/api/dlp/settings", nil, "")
-		requireHTTP(t, w, 200)
-		var s DLPSettings
-		if err := json.Unmarshal(w.Body.Bytes(), &s); err != nil {
-			t.Fatal(err)
-		}
-		return s
-	}
+	get := func() DLPSettings { return readDLPSettings(t, f) }
 	s := get()
 	if Edition != "commercial" && len(s.Policy.Detectors) != 0 {
 		t.Fatal("Community API exposed predefined detectors")
@@ -70,22 +61,7 @@ func TestDLPRuleApplicationRESTAndEditionBoundary(t *testing.T) {
 		t.Fatal("Enterprise API omitted predefined detectors")
 	}
 	for _, target := range []*DLPApplication{{Kind: "group", ID: strings.ToUpper(group)}, {Kind: "device", ID: strings.ToUpper(device)}, {Kind: "organization"}} {
-		var parsed struct {
-			Rule DLPRule `json:"rule"`
-		}
-		if err := dlpEngine(ctx, map[string]any{"op": "parse", "source": `WHEN prompt CONTAINS "fixture" SCOPE TRUE THEN BLOCK`}, &parsed); err != nil {
-			t.Fatal(err)
-		}
-		if len(s.Policy.Rules) > 0 {
-			parsed.Rule.Revision = s.Policy.Rules[0].Revision
-		}
-		parsed.Rule.Application = target
-		s.Policy.Rules = []DLPRule{parsed.Rule}
-		requireHTTP(t, f.call("PUT", "/api/dlp/settings", map[string]any{"revision": s.Revision, "policy": s.Policy, "inherited": false}, f.csrf), 200)
-		s = get()
-		if s.Policy.Rules[0].Application == nil || s.Policy.Rules[0].Application.Kind != target.Kind || s.Policy.Rules[0].Application.ID != strings.ToLower(target.ID) {
-			t.Fatal("rule application lost")
-		}
+		s = applyDLPRuleTarget(t, f, s, target)
 	}
 	before := s.Fingerprint
 	s.Policy.Rules[0].Application = &DLPApplication{Kind: "device", ID: "00000000-0000-4000-8000-000000000001"}
@@ -181,4 +157,38 @@ func TestDLPNativeQualificationUsesOnlyRelevantRuleApplications(t *testing.T) {
 	if err != nil || required {
 		t.Fatal("unrelated device inherited native qualification requirement", err)
 	}
+}
+
+func readDLPSettings(t *testing.T, f *observabilityFixture) DLPSettings {
+	t.Helper()
+	w := f.call("GET", "/api/dlp/settings", nil, "")
+	requireHTTP(t, w, 200)
+	var s DLPSettings
+	if err := json.Unmarshal(w.Body.Bytes(), &s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// Saves one rule aimed at the target and returns the settings read back.
+func applyDLPRuleTarget(t *testing.T, f *observabilityFixture, s DLPSettings, target *DLPApplication) DLPSettings {
+	t.Helper()
+	ctx := context.Background()
+	var parsed struct {
+		Rule DLPRule `json:"rule"`
+	}
+	if err := dlpEngine(ctx, map[string]any{"op": "parse", "source": `WHEN prompt CONTAINS "fixture" SCOPE TRUE THEN BLOCK`}, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Policy.Rules) > 0 {
+		parsed.Rule.Revision = s.Policy.Rules[0].Revision
+	}
+	parsed.Rule.Application = target
+	s.Policy.Rules = []DLPRule{parsed.Rule}
+	requireHTTP(t, f.call("PUT", "/api/dlp/settings", map[string]any{"revision": s.Revision, "policy": s.Policy, "inherited": false}, f.csrf), 200)
+	s = readDLPSettings(t, f)
+	if s.Policy.Rules[0].Application == nil || s.Policy.Rules[0].Application.Kind != target.Kind || s.Policy.Rules[0].Application.ID != strings.ToLower(target.ID) {
+		t.Fatal("rule application lost")
+	}
+	return s
 }

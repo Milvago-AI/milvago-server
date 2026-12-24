@@ -32,6 +32,11 @@ function validPage(data: Page) {
     (row.promotable === undefined || typeof row.promotable === 'boolean') && typeof row.status === 'string' && typeof row.last_seen === 'string' && Array.isArray(row.states) && row.states.every(value => typeof value === 'string'));
 }
 
+function emptyHint(enabled?: boolean) {
+  if (enabled === false) return 'discoveryDisabledHint';
+  return enabled === true ? 'discoveryEnabledEmptyHint' : 'discoveryEmptyHint';
+}
+
 export function InventorySearch({ select, nativeDetail }: Readonly<{ select: (value: Selection) => void; nativeDetail?: (id: string, close: () => void) => ReactNode }>) {
   const t = useText(); const { session } = useContext(Context);
   const [criteria, setCriteria] = useState<Criteria>(inventoryFromHash);
@@ -70,12 +75,12 @@ export function InventorySearch({ select, nativeDetail }: Readonly<{ select: (va
   ];
   return <>
     <EventFilters criteria={criteria} change={change} configuration={{ fields, operators: inventoryOperators, label: t('inventorySearch'), placeholder: t('inventorySearchPlaceholder'), help: t('inventorySearchHelp'), example: 'app:(claude|cursor) device:^LT-COM environment:host|wsl', period: false }}/>
-    <Card title={t('discoverySoftwareServices')} description={t('inventorySearchScope')} actions={resource.data && validPage(resource.data) ? <span className="muted" role="status">{t('resultsCount', [resource.data.total])}</span> : undefined}>
+    <Card title={t('discoverySoftwareServices')} description={t('inventorySearchScope')} actions={resource.data && validPage(resource.data) ? <output className="muted">{t('resultsCount', [resource.data.total])}</output> : undefined}>
       <ErrorNotice error={mutation.error}/>
       {resource.preparing && <PreparationNotice/>}
       <ResourceView resource={resource}>{data => !validPage(data) ? <ErrorNotice error={new Error('Invalid inventory response')} retry={resource.reload}/> : <>
         <CurrentPresenceNotice days={data.window_days}/>
-        {!data.items.length ? <Empty title={t('discoveryNoObservation')}>{t('inventoryNoMatch')}{manage && <p><a className="text-link" href="#shadow?area=platforms">{t(data.discovery_enabled === false ? 'discoveryDisabledHint' : data.discovery_enabled === true ? 'discoveryEnabledEmptyHint' : 'discoveryEmptyHint')}</a></p>}</Empty> : <div className="table-scroll discovery-table"><table><thead><tr>
+        {!data.items.length ? <Empty title={t('discoveryNoObservation')}>{t('inventoryNoMatch')}{manage && <p><a className="text-link" href="#shadow?area=platforms">{t(emptyHint(data.discovery_enabled))}</a></p>}</Empty> : <div className="table-scroll discovery-table"><table><thead><tr>
           <th>{t('application')}</th><th>{t('type')}</th><th>{t('vendor')}</th><th>{t('discoveryEvidence')}</th><th>{t('devices')}</th><th>{t('aiGovTechnicalReview')}</th><th>{t('lastObservation')}</th>{manage && <th>{t('actions')}</th>}
         </tr></thead><tbody>{data.items.map(row => {
           const actionable = row.family === 'application' ? can(session, 'discovery.read') && can(session, 'devices.read') || !!nativeDetail : row.family === 'platform' || session.edition === 'commercial';

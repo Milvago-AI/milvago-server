@@ -443,7 +443,7 @@ output.notice{margin-top:1em}
 .entry{min-height:100vh;display:grid;grid-template-columns:minmax(0,3fr) minmax(0,1fr);grid-template-rows:72px minmax(0,1fr) 64px;padding:0 72px;background:var(--bg)}
 .entry-header{grid-column:1/3;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--border)}
 .entry-header .brand{padding:0}
-.entry-header .brand img{width:32px;height:32px}
+.entry-header .brand img{width:109px;height:32px}
 .entry-header .brand-name{font-size:16px}
 .entry-header .preferences{display:flex;align-items:center;gap:8px}
 .entry-header .language-picker{width:auto}
@@ -601,7 +601,6 @@ output.notice{margin-top:1em}
 
 /* A horizontal logo is clipped to its symbol in the optional icon rail. */
 @media(min-width:901px){.collapsed .brand{width:28px;overflow:hidden}.collapsed .brand img{max-width:none}}
-.entry-header .brand img{width:109px;height:32px}
 :is(button,a,input,select,textarea){transition:background-color var(--mv-dur-fast) var(--mv-ease-out),border-color var(--mv-dur-fast) var(--mv-ease-out),color var(--mv-dur-fast) var(--mv-ease-out)}
 :is(.shadow-nav-caption,.dlp-eyebrow,.fd-head,.fd-facet legend,.report-meta dt){font-family:var(--mono)}
 :is(.discovery-identifier,.catalog-identifier){font-family:var(--mono);font-size:13px}

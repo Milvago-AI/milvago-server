@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 import { ApiError, request } from './api';
 import { InventorySearch } from './InventorySearch';
 import { ObjectDrawer, ObjectDrawerClose } from './ObjectDrawer';
-import { DiscoveryEvidence, DiscoverySimulation, DiscoverySignature, discoveryCatalogDiff } from './DiscoveryEditors';
+import { DiscoveryEvidence, DiscoverySimulation, DiscoverySignature, discoveryCatalogDiff, plainText } from './DiscoveryEditors';
 import { Context, can, Card, DateValue, Empty, ErrorNotice, Icon, PageBar, ResourceView, Tabs, useMutation, useResource, useText } from './ui';
 import type { Translate } from './ui';
 import type { TranslationKey } from './locales/en';
@@ -37,11 +37,11 @@ const adapterLabels: Record<string, TranslationKey> = {
   'guest-http': 'discoveryAdapterGuestHttp', 'guest-tools': 'discoveryAdapterGuestTools', http: 'discoveryAdapterHttp', network: 'discoveryAdapterNetwork', 'windows-dns': 'discoveryAdapterWindowsDns',
   'vm-network-attribution': 'discoveryAdapterVmNetwork', 'system-collector': 'discoveryAdapterSystemCollector',
 };
-function label(t: Translate, value: unknown) { const text = String(value ?? ''); return Object.hasOwn(labels, text) ? t(labels[text]) : text; }
-function adapterLabel(t: Translate, value: unknown) {const text=String(value??'');return Object.hasOwn(adapterLabels,text)?t(adapterLabels[text]):label(t,value);}
+function label(t: Translate, value: unknown) { const text = plainText(value ?? ''); return Object.hasOwn(labels, text) ? t(labels[text]) : text; }
+function adapterLabel(t: Translate, value: unknown) {const text=plainText(value??'');return Object.hasOwn(adapterLabels,text)?t(adapterLabels[text]):label(t,value);}
 function display(row: Row): Row { const value=row.display; return value&&typeof value==='object'&&!Array.isArray(value)?value as Row:{}; }
-function entityTitle(row: Row) { const details=display(row);return String(details.name??details.address??row.id??row.entity_id??''); }
-function EntityDescription({row}:{readonly row:Row}) {const t=useText();const details=display(row);return <><strong>{entityTitle(row)}</strong>{typeof details.address==='string'&&<p className="discovery-identifier">{details.address}</p>}{typeof details.image==='string'&&<p>{t('discoveryImage')}: <code>{details.image}</code></p>}<details><summary>{t('discoveryProofReference')}</summary><code className="discovery-identifier">{String(row.id??row.entity_id??'')}</code></details></>;}
+function entityTitle(row: Row) { const details=display(row);return plainText(details.name??details.address??row.id??row.entity_id??''); }
+function EntityDescription({row}:{readonly row:Row}) {const t=useText();const details=display(row);return <><strong>{entityTitle(row)}</strong>{typeof details.address==='string'&&<p className="discovery-identifier">{details.address}</p>}{typeof details.image==='string'&&<p>{t('discoveryImage')}: <code>{details.image}</code></p>}<details><summary>{t('discoveryProofReference')}</summary><code className="discovery-identifier">{plainText(row.id??row.entity_id??'')}</code></details></>;}
 
 export function DiscoveryHub({ legacy, nativeDetail }: Readonly<{ legacy?: ReactNode; nativeDetail?: (id: string, close: () => void) => ReactNode }>) {
   const { session } = useContext(Context); const t = useText();
@@ -74,27 +74,55 @@ export function DiscoveryHub({ legacy, nativeDetail }: Readonly<{ legacy?: React
 }
 
 const columnLabels: Record<string, TranslationKey> = { first_seen:'firstObservation',observations:'discoveryObservationCount',governance:'aiGovTitle',reason:'discoveryCoverageReason',created_at:'date', expires_at:'discoveryRunExpires', entity_label:'discoveryLocation',id: 'application', kind: 'type', states: 'discoveryEvidence', devices: 'devices', review: 'aiGovTechnicalReview', last_seen: 'lastObservation', device_id: 'device', application_id: 'application', occurred_at: 'date', adapter: 'discoverySource', status: 'status', checked_at: 'discoveryLastCheck', state: 'status', entity_id: 'discoveryLocation' };
-function DiscoveryList({ path, columns, select, names, actions }: Readonly<{ path: string; columns: string[]; select?: (row: Row) => void; names?: Map<string, string>; actions?: (row:Row)=>ReactNode }>) {
+type Cell = Readonly<{ t: Translate; row: Row; column: string; names?: Map<string, string> }>;
+function cellName({ t, row, column, names }: Cell) { return names?.get(String(row[column])) ?? (column==='id'&&typeof row.name==='string'?row.name:label(t, row[column])); }
+function selectText(cell: Cell) {
+  const { row, column } = cell;
+  if (column==='device_id') return String(row.device_name??row.device_id);
+  if (column==='entity_label') return entityTitle(row);
+  return cellName(cell);
+}
+function cellValue(cell: Cell) {
+  const { t, row, column } = cell;
+  if (column==='governance') return <GovernanceLocation value={row.governance}/>;
+  if (column==='adapter') return adapterLabel(t,row[column]);
+  if (column.endsWith('_at') || column.endsWith('_seen')) return <DateValue value={String(row[column] ?? '')} />;
+  if (Array.isArray(row[column])) return (row[column] as unknown[]).map(value => label(t, value)).join(', ');
+  if (column === 'device_id') return <a className="text-link" href={`#devices?id=${encodeURIComponent(String(row[column]))}`}>{String(row.device_name??row[column])}</a>;
+  return cellName(cell);
+}
+type ListProps = Readonly<{ columns: string[]; select?: (row: Row) => void; names?: Map<string, string>; renderActions?: (row:Row)=>ReactNode }>;
+function DiscoveryTable({ rows, columns, select, names, renderActions }: ListProps & Readonly<{ rows: Row[] }>) {
+  const t = useText();
+  return <div className="table-scroll discovery-table"><table><thead><tr>{columns.map(column => <th key={column}>{t(columnLabels[column] ?? 'discoveryDetails')}</th>)}{renderActions&&<th>{t('actions')}</th>}</tr></thead><tbody>{rows.map((row, index) => <tr key={`${String(row.id ?? row.entity_id)}:${String(row.scope)}:${String(row.device_id)}:${String(row.adapter ?? index)}`}>
+      {columns.map((column, cell) => <td key={column}>{cell === 0 && select ? <button className="text-link" onClick={() => select(row)}>{selectText({t,row,column,names})}</button> : cellValue({t,row,column,names})}</td>)}{renderActions&&<td>{renderActions(row)}</td>}
+    </tr>)}</tbody></table></div>;
+}
+function DiscoveryList({ path, columns, select, names, renderActions }: ListProps & Readonly<{ path: string }>) {
   const t = useText(); const [cursors, setCursors] = useState<string[]>(['']);
   const cursor = cursors[cursors.length - 1];
-  const resource = useResource<Page>(`${path}${path.includes('?') ? '&' : '?'}limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+  const after = cursor ? `&cursor=${encodeURIComponent(cursor)}` : '';
+  const resource = useResource<Page>(`${path}${path.includes('?') ? '&' : '?'}limit=50${after}`);
   useGovernanceRefresh(resource.data,resource.reload,path.split('?')[0].endsWith('/locations'));
   return <ResourceView resource={resource}>{data => !validPage(data)?<InvalidPage retry={resource.reload}/>:<>
-    {data.items.length === 0 ? <Empty title={t('discoveryNoObservation')}>{t('discoveryNoObservationDescription')}</Empty> : <div className="table-scroll discovery-table"><table><thead><tr>{columns.map(column => <th key={column}>{t(columnLabels[column] ?? 'discoveryDetails')}</th>)}{actions&&<th>{t('actions')}</th>}</tr></thead><tbody>{data.items.map((row, index) => <tr key={`${String(row.id ?? row.entity_id)}:${String(row.scope)}:${String(row.device_id)}:${String(row.adapter ?? index)}`}>
-      {columns.map((column, cell) => <td key={column}>{cell === 0 && select ? <button className="text-link" onClick={() => select(row)}>{column==='device_id'?String(row.device_name??row.device_id):column==='entity_label'?entityTitle(row):names?.get(String(row[column])) ?? (column==='id'&&typeof row.name==='string'?row.name:label(t, row[column]))}</button> : column==='governance' ? <GovernanceLocation value={row.governance}/> : column==='adapter' ? adapterLabel(t,row[column]) : column.endsWith('_at') || column.endsWith('_seen') ? <DateValue value={String(row[column] ?? '')} /> : Array.isArray(row[column]) ? (row[column] as unknown[]).map(value => label(t, value)).join(', ') : column === 'device_id' ? <a className="text-link" href={`#devices?id=${encodeURIComponent(String(row[column]))}`}>{String(row.device_name??row[column])}</a> : names?.get(String(row[column])) ?? (column==='id'&&typeof row.name==='string'?row.name:label(t, row[column]))}</td>)}{actions&&<td>{actions(row)}</td>}
-    </tr>)}</tbody></table></div>}
+    {data.items.length === 0 ? <Empty title={t('discoveryNoObservation')}>{t('discoveryNoObservationDescription')}</Empty> : <DiscoveryTable rows={data.items} columns={columns} select={select} names={names} renderActions={renderActions}/>}
     <nav className="discovery-pagination" aria-label={t('pagination')}><button type="button" className="button secondary" disabled={cursors.length === 1} onClick={() => setCursors(value => value.slice(0, -1))}>{t('discoveryPrevious')}</button><button type="button" className="button secondary" disabled={!data.next_cursor || cursors.length >= 256} onClick={() => setCursors(value => [...value, data.next_cursor])}>{t('discoveryNext')}</button></nav>
   </>}</ResourceView>;
 }
 
 function DiscoveryRuns() {
   const t=useText();const {session}=useContext(Context);const mutation=useMutation();const [revision,setRevision]=useState(0);
-  return <><DiscoveryList key={revision} path="/api/discovery/runs" columns={['device_id','status','created_at','expires_at']} actions={can(session,'discovery.run')?row=>['pending','running'].includes(String(row.status))?<button className="button secondary" disabled={mutation.pending} onClick={()=>{void mutation.run(`/api/discovery/runs/${encodeURIComponent(String(row.id))}/cancel`,'POST',{}).then(()=>setRevision(value=>value+1)).catch(()=>undefined);}}>{t('discoveryCancelRun')}</button>:null:undefined}/><ErrorNotice error={mutation.error}/></>;
+  return <><DiscoveryList key={revision} path="/api/discovery/runs" columns={['device_id','status','created_at','expires_at']} renderActions={can(session,'discovery.run')?row=>['pending','running'].includes(String(row.status))&&<button className="button secondary" disabled={mutation.pending} onClick={()=>{void mutation.run(`/api/discovery/runs/${encodeURIComponent(String(row.id))}/cancel`,'POST',{}).then(()=>setRevision(value=>value+1)).catch(()=>undefined);}}>{t('discoveryCancelRun')}</button>:undefined}/><ErrorNotice error={mutation.error}/></>;
 }
 
+function detailPath(selection: Selection) {
+  if (selection.type === 'application') return `/api/discovery/applications/${encodeURIComponent(selection.id)}`;
+  if (selection.type === 'environment') return `/api/discovery/environments/${encodeURIComponent(selection.id)}?device_id=${encodeURIComponent(selection.device ?? '')}&scope=${encodeURIComponent(selection.scope??'')}`;
+  return `/api/discovery/evidence/${encodeURIComponent(selection.id)}`;
+}
 function DiscoveryDetail({ selection }: Readonly<{ selection: Selection }>) {
   const t = useText(); const { session } = useContext(Context); const mutation = useMutation();
-  const path = selection.type === 'application' ? `/api/discovery/applications/${encodeURIComponent(selection.id)}` : selection.type === 'environment' ? `/api/discovery/environments/${encodeURIComponent(selection.id)}?device_id=${encodeURIComponent(selection.device ?? '')}&scope=${encodeURIComponent(selection.scope??'')}` : `/api/discovery/evidence/${encodeURIComponent(selection.id)}`;
+  const path = detailPath(selection);
   const resource = useResource<Row>(path);
   const [tab, setTab] = useState(selection.type === 'evidence' ? 'evidence' : 'summary');
   const [location,setLocation]=useState<{device:string;name:string}>();
@@ -148,7 +176,7 @@ function SystemBinding({device,platform}:Readonly<{device:string;platform:'linux
       const url=URL.createObjectURL(new Blob([JSON.stringify(value,null,2)+'\n'],{type:'application/json'}));
       try {const link=document.createElement('a');link.href=url;link.download=platform==='windows'?'milvago-windows-binding.json':'milvago-linux-binding.json';link.click();}
       finally {setTimeout(()=>URL.revokeObjectURL(url),0);}
-    } catch(failure) {if(!controller.signal.aborted)setError(failure);}
+    } catch(error_) {if(!controller.signal.aborted)setError(error_);}
     finally {if(!controller.signal.aborted)setPending(false);}
   };
   return <div><p className="muted">{t(platform==='windows'?'discoveryWindowsBindingDescription':'discoveryLinuxBindingDescription')}</p><button className="button secondary" disabled={pending} onClick={()=>{void download();}}>{t(platform==='windows'?'discoveryWindowsBinding':'discoveryLinuxBinding')}</button><ErrorNotice error={error}/></div>;
@@ -196,12 +224,14 @@ function EnvironmentEvidence({selection}:Readonly<{selection:Selection}>) {
 }
 function EnvironmentRelations({path}:Readonly<{path:string}>) {
   const t=useText();const [cursors,setCursors]=useState<string[]>(['']);const cursor=cursors[cursors.length-1];
-  const resource=useResource<{relations:unknown[];relations_next_cursor:string}>(`${path}&limit=50${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`);
+  const after=cursor?`&cursor=${encodeURIComponent(cursor)}`:'';
+  const resource=useResource<{relations:unknown[];relations_next_cursor:string}>(`${path}&limit=50${after}`);
   return <ResourceView resource={resource}>{data=><><Evidence value={data.relations}/><nav className="discovery-pagination" aria-label={t('pagination')}><button className="button secondary" disabled={cursors.length===1} onClick={()=>setCursors(value=>value.slice(0,-1))}>{t('discoveryPrevious')}</button><button className="button secondary" disabled={!data.relations_next_cursor||cursors.length>=256} onClick={()=>setCursors(value=>[...value,data.relations_next_cursor])}>{t('discoveryNext')}</button></nav></>}</ResourceView>;
 }
 function ApplicationEvidence({ id,device }: Readonly<{ id: string;device?:string }>) {
   const [cursors,setCursors]=useState<string[]>(['']);const cursor=cursors[cursors.length-1];
-  const resource = useResource<Page>(`/api/discovery/applications/${encodeURIComponent(id)}/instances?limit=50${device?`&device_id=${encodeURIComponent(device)}`:''}${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`);
+  const onDevice=device?`&device_id=${encodeURIComponent(device)}`:'';const after=cursor?`&cursor=${encodeURIComponent(cursor)}`:'';
+  const resource = useResource<Page>(`/api/discovery/applications/${encodeURIComponent(id)}/instances?limit=50${onDevice}${after}`);
   const t = useText();
   return <ResourceView resource={resource}>{data => !validPage(data)?<InvalidPage retry={resource.reload}/>:<>{data.items.map(row => <section key={`${String(row.scope)}:${String(row.entity_id)}:${String(row.signature_id)}`}><h3>{label(t, row.state)}</h3><EntityDescription row={row}/><a href={`#devices?id=${encodeURIComponent(String(row.device_id))}`}>{t('device')} · {String(row.device_name??row.device_id)}</a><Evidence value={row.evidence} /></section>)}<nav className="discovery-pagination" aria-label={t('pagination')}><button className="button secondary" disabled={cursors.length===1} onClick={()=>setCursors(value=>value.slice(0,-1))}>{t('discoveryPrevious')}</button><button className="button secondary" disabled={!data.next_cursor||cursors.length>=256} onClick={()=>setCursors(value=>[...value,data.next_cursor])}>{t('discoveryNext')}</button></nav></>}</ResourceView>;
 }
@@ -249,7 +279,7 @@ function CatalogEditor({ initial, close }: Readonly<{ initial: { source: string;
   const oldPaths=initial.published?.http_paths??['/'];const nextPaths=definition?.http_paths??['/'];const pathsChanged=JSON.stringify(oldPaths)!==JSON.stringify(nextPaths);
   useEffect(() => {
     const controller = new AbortController();setError(undefined);setResult(undefined);
-    const timer = window.setTimeout(() => { void request<{ catalog: Definition }>('/api/discovery/catalog/compile', { method: 'POST', body: { source }, csrf: session.csrf_token, signal: controller.signal }).then(value => { if (!controller.signal.aborted) {setDefinition(value.catalog);setValidatedSource(source);setVisualUsable(true);} }).catch(value => { if (!controller.signal.aborted) setError(value); }); }, 300);
+    const timer = window.setTimeout(() => { void request<{ catalog: Definition }>('/api/discovery/catalog/compile', { method: 'POST', body: { source }, csrf: session.csrf_token, signal: controller.signal }).then(value => { if (!controller.signal.aborted) {setDefinition(value.catalog);setValidatedSource(source);setVisualUsable(true);} }).catch(error_ => { if (!controller.signal.aborted) setError(error_); }); }, 300);
     return () => { resultEpoch.current++;clearTimeout(timer); controller.abort(); };
   }, [source, session.csrf_token]);
   return <ObjectDrawer title={t('discoveryCatalog')} dirty={source !== saved} close={close}><div className="dialog-body discovery-drawer-body"><p>{t('discoveryCatalogDescription')}</p><fieldset className="discovery-editor-controls" disabled={mutation.pending}>
@@ -265,6 +295,9 @@ function CatalogEditor({ initial, close }: Readonly<{ initial: { source: string;
     {definition&&initial.published&&portsChanged&&<section aria-label={t('discoveryHttpCandidatePorts')}><h3>{t('discoveryHttpCandidatePorts')}</h3><p>{oldPorts.join(', ')} → {nextPorts.join(', ')}</p></section>}
     {definition&&initial.published&&pathsChanged&&<section aria-label={t('discoveryHttpProbePaths')}><h3>{t('discoveryHttpProbePaths')}</h3><p>{oldPaths.join(', ')} → {nextPaths.join(', ')}</p></section>}
     <fieldset><legend>{t('discoveryPublish')}</legend><p>{t('discoveryPublishDescription')}</p><label>{t('discoveryReason')}<textarea minLength={8} maxLength={1000} value={reason} onChange={event => setReason(event.target.value)} /></label><button className="button" disabled={source !== saved || validatedSource !== source || revision === 0 || reason.trim().length < 8 || mutation.pending} onClick={() => { void mutation.run('/api/discovery/catalog/publish', 'POST', { revision, reason }).then(close).catch(() => undefined); }}>{t('discoveryPublish')}</button></fieldset>
-    </fieldset>{signature&&definition&&<DiscoverySignature key={signature.index} initial={signature.value} close={()=>setSignature(undefined)} save={value=>{changeDefinition({...definition,signatures:signature.index<0?[...definition.signatures,value]:definition.signatures.map((item,index)=>index===signature.index?value:item)});setSignature(undefined);}} remove={()=>{if(signature.index>=0)changeDefinition({...definition,signatures:definition.signatures.filter((_,index)=>index!==signature.index)});setSignature(undefined);}}/>}
+    </fieldset>{signature&&definition&&<DiscoverySignature key={signature.index} initial={signature.value} close={()=>setSignature(undefined)} save={value=>{changeDefinition({...definition,signatures:signature.index<0?[...definition.signatures,value]:definition.signatures.map((item,index)=>index===signature.index?value:item)});setSignature(undefined);}} remove={()=>{
+      if(signature.index>=0)changeDefinition({...definition,signatures:definition.signatures.filter((_,index)=>index!==signature.index)});
+      setSignature(undefined);
+    }}/>}
   </div></ObjectDrawer>;
 }

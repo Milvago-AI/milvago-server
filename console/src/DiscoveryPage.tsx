@@ -28,6 +28,12 @@ type CandidateDevices = { items: { device_id: string; hostname: string; observat
 // rather than through the editor's full shape.
 type PublishedCatalog = { content: { providers: { domains: string[]; aliases: string[] }[] } };
 
+// Missing data never implies that discovery is disabled; older servers may omit its state.
+function emptyHint(enabled: boolean | undefined) {
+  if (enabled === false) return 'discoveryDisabledHint';
+  return enabled === true ? 'discoveryEnabledEmptyHint' : 'discoveryEmptyHint';
+}
+
 // What the fleet reached that the catalogue does not cover. The one screen here that
 // answers a question a customer actually asks — which AI are my people using that I do
 // not watch — so it lives in Monitoring rather than under Administration.
@@ -97,8 +103,7 @@ export function DiscoveryPage() {
         </tr>)}</tbody>
       </table></div>
       <PageNumbers page={domains.page} pages={domains.pages} go={domains.go} label={t("pagination")} /></>
-      // Missing data never implies that discovery is disabled; older servers may omit its state.
-      : <Empty title={t("discoveryNoCandidates")}><a className="text-link" href="#shadow?area=platforms">{t(data.discovery_enabled === false ? 'discoveryDisabledHint' : data.discovery_enabled === true ? 'discoveryEnabledEmptyHint' : 'discoveryEmptyHint')}</a></Empty>}
+      : <Empty title={t("discoveryNoCandidates")}><a className="text-link" href="#shadow?area=platforms">{t(emptyHint(data.discovery_enabled))}</a></Empty>}
     </Card>
     {inspected && <ReachedByDialog title={inspected.title} path={inspected.path} platform={inspected.platform} close={() => setInspected(null)} />}
   </>}</ResourceView></>;

@@ -13,6 +13,8 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+const msgUnsupportedDiscoveryYAML = "Unsupported discovery YAML value."
+
 // Inspect syntax nodes before constructing values: aliases cannot expand and
 // quoted strings remain ordinary strings, even when they contain YAML markers.
 func discoveryJSON(source string) (json.RawMessage, error) {
@@ -33,70 +35,7 @@ func discoveryJSON(source string) (json.RawMessage, error) {
 	if decoder.Decode(&document) != nil || len(document.Content) != 1 || decoder.Decode(&extra) != io.EOF {
 		return nil, bad("Use one valid discovery YAML document.")
 	}
-	count := 0
-	var normalize func(*yaml.Node, int) (any, error)
-	normalize = func(node *yaml.Node, depth int) (any, error) {
-		count++
-		if depth > 40 || count > 20000 {
-			return nil, bad("Discovery YAML exceeds its complexity limit.")
-		}
-		if node.Anchor != "" || node.Alias != nil || node.Kind == yaml.AliasNode || node.Style&yaml.TaggedStyle != 0 {
-			return nil, bad("YAML aliases, anchors and explicit tags are unsupported.")
-		}
-		switch node.Kind {
-		case yaml.MappingNode:
-			if node.Tag != "!!map" || len(node.Content)%2 != 0 {
-				return nil, bad("Invalid discovery YAML mapping.")
-			}
-			value := map[string]any{}
-			for index := 0; index < len(node.Content); index += 2 {
-				key := node.Content[index]
-				if key.Kind != yaml.ScalarNode || key.Tag != "!!str" || len(key.Value) > 160 || key.Value == "<<" {
-					return nil, bad("Discovery YAML keys must be unique strings; merge keys are unsupported.")
-				}
-				if _, exists := value[key.Value]; exists {
-					return nil, bad("Duplicate discovery YAML key.")
-				}
-				if _, err := normalize(key, depth+1); err != nil {
-					return nil, err
-				}
-				child, err := normalize(node.Content[index+1], depth+1)
-				if err != nil {
-					return nil, err
-				}
-				value[key.Value] = child
-			}
-			return value, nil
-		case yaml.SequenceNode:
-			if node.Tag != "!!seq" {
-				return nil, bad("Unsupported discovery YAML tag.")
-			}
-			value := make([]any, 0, len(node.Content))
-			for _, item := range node.Content {
-				child, err := normalize(item, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				value = append(value, child)
-			}
-			return value, nil
-		case yaml.ScalarNode:
-			switch node.Tag {
-			case "!!str":
-				return node.Value, nil
-			case "!!null":
-				return nil, nil
-			case "!!int", "!!float", "!!bool":
-				var value any
-				if err := node.Decode(&value); err != nil {
-					return nil, bad("Invalid discovery YAML scalar.")
-				}
-				return value, nil
-			}
-		}
-		return nil, bad("Unsupported discovery YAML value.")
-	}
-	value, err := normalize(document.Content[0], 0)
+	value, err := new(discoveryYAML).normalize(document.Content[0], 0)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +47,86 @@ func discoveryJSON(source string) (json.RawMessage, error) {
 		return nil, bad("Discovery catalog exceeds its serialized limit.")
 	}
 	return raw, nil
+}
+
+// discoveryYAML counts the nodes of one document while converting them.
+type discoveryYAML struct{ count int }
+
+func (y *discoveryYAML) normalize(node *yaml.Node, depth int) (any, error) {
+	y.count++
+	if depth > 40 || y.count > 20000 {
+		return nil, bad("Discovery YAML exceeds its complexity limit.")
+	}
+	if node.Anchor != "" || node.Alias != nil || node.Kind == yaml.AliasNode || node.Style&yaml.TaggedStyle != 0 {
+		return nil, bad("YAML aliases, anchors and explicit tags are unsupported.")
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		return y.mapping(node, depth)
+	case yaml.SequenceNode:
+		return y.sequence(node, depth)
+	case yaml.ScalarNode:
+		return discoveryYAMLScalar(node)
+	default:
+		return nil, bad(msgUnsupportedDiscoveryYAML)
+	}
+}
+
+func (y *discoveryYAML) mapping(node *yaml.Node, depth int) (any, error) {
+	if node.Tag != "!!map" || len(node.Content)%2 != 0 {
+		return nil, bad("Invalid discovery YAML mapping.")
+	}
+	value := map[string]any{}
+	for index := 0; index < len(node.Content); index += 2 {
+		key := node.Content[index]
+		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" || len(key.Value) > 160 || key.Value == "<<" {
+			return nil, bad("Discovery YAML keys must be unique strings; merge keys are unsupported.")
+		}
+		if _, exists := value[key.Value]; exists {
+			return nil, bad("Duplicate discovery YAML key.")
+		}
+		if _, err := y.normalize(key, depth+1); err != nil {
+			return nil, err
+		}
+		child, err := y.normalize(node.Content[index+1], depth+1)
+		if err != nil {
+			return nil, err
+		}
+		value[key.Value] = child
+	}
+	return value, nil
+}
+
+func (y *discoveryYAML) sequence(node *yaml.Node, depth int) (any, error) {
+	if node.Tag != "!!seq" {
+		return nil, bad("Unsupported discovery YAML tag.")
+	}
+	value := make([]any, 0, len(node.Content))
+	for _, item := range node.Content {
+		child, err := y.normalize(item, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		value = append(value, child)
+	}
+	return value, nil
+}
+
+func discoveryYAMLScalar(node *yaml.Node) (any, error) {
+	switch node.Tag {
+	case "!!str":
+		return node.Value, nil
+	case "!!null":
+		return nil, nil
+	case "!!int", "!!float", "!!bool":
+		var value any
+		if err := node.Decode(&value); err != nil {
+			return nil, bad("Invalid discovery YAML scalar.")
+		}
+		return value, nil
+	default:
+		return nil, bad(msgUnsupportedDiscoveryYAML)
+	}
 }
 
 func currentDiscoveryCatalog(ctx context.Context, tx pgx.Tx, org string) (json.RawMessage, error) {

@@ -72,16 +72,8 @@ func dataReadDifference(a, b reflect.Value, path string) string {
 			}
 		}
 	case reflect.Slice, reflect.Array:
-		if a.Kind() == reflect.Slice && a.IsNil() != b.IsNil() {
-			return fmt.Sprintf("%s: nil=%v/%v len=%d/%d", path, a.IsNil(), b.IsNil(), a.Len(), b.Len())
-		}
-		if a.Len() != b.Len() {
-			return fmt.Sprintf("%s: len=%d/%d", path, a.Len(), b.Len())
-		}
-		for i := 0; i < a.Len(); i++ {
-			if d := dataReadDifference(a.Index(i), b.Index(i), fmt.Sprintf("%s[%d]", path, i)); d != "" {
-				return d
-			}
+		if d := dataReadSliceDifference(a, b, path); d != "" {
+			return d
 		}
 	case reflect.Pointer:
 		if a.IsNil() || b.IsNil() {
@@ -89,11 +81,33 @@ func dataReadDifference(a, b reflect.Value, path string) string {
 		}
 		return dataReadDifference(a.Elem(), b.Elem(), path)
 	case reflect.Map:
-		for _, key := range a.MapKeys() {
-			if d := dataReadDifference(a.MapIndex(key), b.MapIndex(key), path+"."+fmt.Sprint(key.Interface())); d != "" {
-				return d
-			}
+		if d := dataReadMapDifference(a, b, path); d != "" {
+			return d
 		}
 	}
 	return path + ": values differ"
+}
+
+func dataReadSliceDifference(a, b reflect.Value, path string) string {
+	if a.Kind() == reflect.Slice && a.IsNil() != b.IsNil() {
+		return fmt.Sprintf("%s: nil=%v/%v len=%d/%d", path, a.IsNil(), b.IsNil(), a.Len(), b.Len())
+	}
+	if a.Len() != b.Len() {
+		return fmt.Sprintf("%s: len=%d/%d", path, a.Len(), b.Len())
+	}
+	for i := 0; i < a.Len(); i++ {
+		if d := dataReadDifference(a.Index(i), b.Index(i), fmt.Sprintf("%s[%d]", path, i)); d != "" {
+			return d
+		}
+	}
+	return ""
+}
+
+func dataReadMapDifference(a, b reflect.Value, path string) string {
+	for _, key := range a.MapKeys() {
+		if d := dataReadDifference(a.MapIndex(key), b.MapIndex(key), path+"."+fmt.Sprint(key.Interface())); d != "" {
+			return d
+		}
+	}
+	return ""
 }
