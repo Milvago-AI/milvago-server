@@ -1098,7 +1098,11 @@ func (a *App) candidateDomains(w http.ResponseWriter, r *http.Request, tx pgx.Tx
 			return readmodelJSONQuery(w, r, tx, candidateDomainsReadmodelsQuery, floor, hidden, covered, p.Config.DiscoveryEnabled, s.OrganizationID, p.Config.IdentityDays)
 		}
 	}
-	return jsonQuery(w, r, tx, candidateDomainsQuery, floor, hidden, covered, p.Config.DiscoveryEnabled)
+	query, e := pinWindow(r.Context(), tx, candidateDomainsQuery, "statement_timestamp()-interval '31 days'")
+	if e != nil {
+		return e
+	}
+	return jsonQuery(w, r, tx, query, pgx.QueryExecModeDescribeExec, floor, hidden, covered, p.Config.DiscoveryEnabled)
 }
 
 // discoveryExclusions returns the hosts Discovery must not name: those the organization

@@ -200,14 +200,22 @@ func (a *App) shadowMetrics(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s
 	}
 	if r.URL.Query().Get("format") == "prometheus" {
 		var prompts, responses, navigations, blocked int64
-		if e := tx.QueryRow(r.Context(), `SELECT count(*) FILTER(WHERE kind='prompt'),count(*) FILTER(WHERE kind='response'),count(*) FILTER(WHERE kind='navigation'),count(*) FILTER(WHERE action='blocked') FROM shadow_event_metadata e WHERE occurred_at>=now()-interval '24 hours' AND NOT `+attachmentOnly("e")).Scan(&prompts, &responses, &navigations, &blocked); e != nil {
+		query, e := pinWindow(r.Context(), tx, `SELECT count(*) FILTER(WHERE kind='prompt'),count(*) FILTER(WHERE kind='response'),count(*) FILTER(WHERE kind='navigation'),count(*) FILTER(WHERE action='blocked') FROM shadow_event_metadata e WHERE occurred_at>=now()-interval '24 hours' AND NOT `+attachmentOnly("e"), "now()-interval '24 hours'")
+		if e != nil {
+			return e
+		}
+		if e := tx.QueryRow(r.Context(), query, pgx.QueryExecModeDescribeExec).Scan(&prompts, &responses, &navigations, &blocked); e != nil {
 			return e
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		_, e := fmt.Fprintf(w, "# HELP milvago_shadow_events_24h Events in this organization over the last 24 hours.\n# TYPE milvago_shadow_events_24h gauge\nmilvago_shadow_events_24h{kind=\"prompt\"} %d\nmilvago_shadow_events_24h{kind=\"response\"} %d\nmilvago_shadow_events_24h{kind=\"navigation\"} %d\n# TYPE milvago_shadow_blocked_24h gauge\nmilvago_shadow_blocked_24h %d\n", prompts, responses, navigations, blocked)
+		_, e = fmt.Fprintf(w, "# HELP milvago_shadow_events_24h Events in this organization over the last 24 hours.\n# TYPE milvago_shadow_events_24h gauge\nmilvago_shadow_events_24h{kind=\"prompt\"} %d\nmilvago_shadow_events_24h{kind=\"response\"} %d\nmilvago_shadow_events_24h{kind=\"navigation\"} %d\n# TYPE milvago_shadow_blocked_24h gauge\nmilvago_shadow_blocked_24h %d\n", prompts, responses, navigations, blocked)
 		return e
 	}
-	return jsonQuery(w, r, tx, `SELECT jsonb_build_object('events',count(*),'prompts',count(*) FILTER(WHERE kind='prompt'),'responses',count(*) FILTER(WHERE kind='response'),'navigations',count(*) FILTER(WHERE kind='navigation'),'blocked',count(*) FILTER(WHERE action='blocked')) FROM shadow_event_metadata e WHERE occurred_at>=now()-interval '24 hours' AND NOT `+attachmentOnly("e"))
+	query, e := pinWindow(r.Context(), tx, `SELECT jsonb_build_object('events',count(*),'prompts',count(*) FILTER(WHERE kind='prompt'),'responses',count(*) FILTER(WHERE kind='response'),'navigations',count(*) FILTER(WHERE kind='navigation'),'blocked',count(*) FILTER(WHERE action='blocked')) FROM shadow_event_metadata e WHERE occurred_at>=now()-interval '24 hours' AND NOT `+attachmentOnly("e"), "now()-interval '24 hours'")
+	if e != nil {
+		return e
+	}
+	return jsonQuery(w, r, tx, query, pgx.QueryExecModeDescribeExec)
 }
 func (a *App) registerShadowRoutes() {
 	a.mux.HandleFunc("GET /v4/policy", a.v4Policy)

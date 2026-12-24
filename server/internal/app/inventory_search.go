@@ -407,7 +407,16 @@ func (a *App) inventorySearch(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 		HasMore   bool             `json:"has_more"`
 	}
 	var result []byte
-	if err := tx.QueryRow(ctx, query, args...).Scan(&result); err != nil {
+	days := fmt.Sprintf("now()-make_interval(days=>%d)", retention)
+	query, err = pinWindow(ctx, tx, strings.ReplaceAll(query, "now()-make_interval(days=>$4)", days), days)
+	if err != nil {
+		return err
+	}
+	query, err = pinWindow(ctx, tx, query, "now()-interval '30 days'")
+	if err != nil {
+		return err
+	}
+	if err := tx.QueryRow(ctx, query, append([]any{pgx.QueryExecModeDescribeExec}, args...)...).Scan(&result); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(result, &out); err != nil {
