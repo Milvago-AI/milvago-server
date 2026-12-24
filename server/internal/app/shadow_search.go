@@ -169,6 +169,13 @@ func compileShadowNamePatterns(names []string, regex bool, globalPattern string)
 	return devicePatterns, global, nil
 }
 
+func (a *App) boundedMachineName(r *http.Request, s *Session, id, cipher string, bounded bool) (string, error) {
+	if !bounded && hasPermission(s.Permissions, permDevicesRead) && r.URL.Query().Get("identity") != "aliases" {
+		return "", errors.New("device name ciphertext exceeds its storage limit")
+	}
+	return a.machineName(r, s.OrganizationID, id, cipher)
+}
+
 func (a *App) resolveShadowDeviceNames(r *http.Request, tx pgx.Tx, s *Session, names []string, regex bool, globalPattern string) ([]string, []string, error) {
 	if r == nil || tx == nil || s == nil {
 		return nil, nil, errors.New(msgPrivacyContextMissing)
@@ -202,10 +209,7 @@ func (a *App) resolveShadowDeviceNames(r *http.Request, tx pgx.Tx, s *Session, n
 		if err := rows.Scan(&id, &bounded, &cipher); err != nil {
 			return nil, nil, err
 		}
-		if !bounded && hasPermission(s.Permissions, permDevicesRead) && r.URL.Query().Get("identity") != "aliases" {
-			return nil, nil, errors.New("device name ciphertext exceeds its storage limit")
-		}
-		name, err := a.machineName(r, s.OrganizationID, id, cipher)
+		name, err := a.boundedMachineName(r, s, id, cipher, bounded)
 		if err != nil {
 			return nil, nil, err
 		}

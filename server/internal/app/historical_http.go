@@ -90,6 +90,21 @@ func historicalDisclosures(r *http.Request, tx pgx.Tx, session *Session) (identi
 	return identity, content, nil
 }
 
+// activityFamilies lists the readable families that can disclose identity or content.
+func (h *historicalAuditHTTP) activityFamilies(r *http.Request, session *Session) []string {
+	families := []string{}
+	if requireIndividual(r) != nil {
+		return families
+	}
+	if h.families.events && hasPermission(session.Permissions, permEventsRead) {
+		families = append(families, "events")
+	}
+	if h.families.conversations && hasPermission(session.Permissions, permConversationsRead) {
+		families = append(families, "conversations")
+	}
+	return families
+}
+
 func (h *historicalAuditHTTP) capabilities(w http.ResponseWriter, r *http.Request, tx pgx.Tx, session *Session) error {
 	if !hasPermission(session.Permissions, permHistoryQuery) {
 		return forbidden()
@@ -104,30 +119,18 @@ func (h *historicalAuditHTTP) capabilities(w http.ResponseWriter, r *http.Reques
 	if hasPermission(session.Permissions, permAuditRead) {
 		families = append(families, "audit")
 	}
-	if h.families.events && hasPermission(session.Permissions, permEventsRead) && requireIndividual(r) == nil {
-		families = append(families, "events")
+	activity := h.activityFamilies(r, session)
+	families = append(families, activity...)
+	if len(activity) > 0 {
 		identity, content, err := historicalDisclosures(r, tx, session)
 		if err != nil {
 			return err
 		}
 		if identity {
-			identityFamilies = append(identityFamilies, "events")
+			identityFamilies = activity
 		}
 		if content {
-			contentFamilies = append(contentFamilies, "events")
-		}
-	}
-	if h.families.conversations && hasPermission(session.Permissions, permConversationsRead) && requireIndividual(r) == nil {
-		families = append(families, "conversations")
-		identity, content, err := historicalDisclosures(r, tx, session)
-		if err != nil {
-			return err
-		}
-		if identity {
-			identityFamilies = append(identityFamilies, "conversations")
-		}
-		if content {
-			contentFamilies = append(contentFamilies, "conversations")
+			contentFamilies = activity
 		}
 	}
 	if h.families.health && hasPermission(session.Permissions, permPolicyManage) && requireIndividual(r) == nil {

@@ -86,7 +86,7 @@ function cellValue(cell: Cell) {
   const { t, row, column } = cell;
   if (column==='governance') return <GovernanceLocation value={row.governance}/>;
   if (column==='adapter') return adapterLabel(t,row[column]);
-  if (column.endsWith('_at') || column.endsWith('_seen')) return <DateValue value={String(row[column] ?? '')} />;
+  if (column.endsWith('_at') || column.endsWith('_seen')) return <DateValue value={plainText(row[column] ?? '')} />;
   if (Array.isArray(row[column])) return (row[column] as unknown[]).map(value => label(t, value)).join(', ');
   if (column === 'device_id') return <a className="text-link" href={`#devices?id=${encodeURIComponent(String(row[column]))}`}>{String(row.device_name??row[column])}</a>;
   return cellName(cell);
@@ -94,7 +94,7 @@ function cellValue(cell: Cell) {
 type ListProps = Readonly<{ columns: string[]; select?: (row: Row) => void; names?: Map<string, string>; renderActions?: (row:Row)=>ReactNode }>;
 function DiscoveryTable({ rows, columns, select, names, renderActions }: ListProps & Readonly<{ rows: Row[] }>) {
   const t = useText();
-  return <div className="table-scroll discovery-table"><table><thead><tr>{columns.map(column => <th key={column}>{t(columnLabels[column] ?? 'discoveryDetails')}</th>)}{renderActions&&<th>{t('actions')}</th>}</tr></thead><tbody>{rows.map((row, index) => <tr key={`${String(row.id ?? row.entity_id)}:${String(row.scope)}:${String(row.device_id)}:${String(row.adapter ?? index)}`}>
+  return <div className="table-scroll discovery-table"><table><thead><tr>{columns.map(column => <th key={column}>{t(columnLabels[column] ?? 'discoveryDetails')}</th>)}{renderActions&&<th>{t('actions')}</th>}</tr></thead><tbody>{rows.map((row, index) => <tr key={`${String(row.id ?? row.entity_id)}:${String(row.scope)}:${String(row.device_id)}:${plainText(row.adapter ?? index)}`}>
       {columns.map((column, cell) => <td key={column}>{cell === 0 && select ? <button className="text-link" onClick={() => select(row)}>{selectText({t,row,column,names})}</button> : cellValue({t,row,column,names})}</td>)}{renderActions&&<td>{renderActions(row)}</td>}
     </tr>)}</tbody></table></div>;
 }

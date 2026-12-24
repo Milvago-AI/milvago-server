@@ -52,7 +52,7 @@ func TestHistoricalDiscoveryActivationMigrationServingAndWorkerCompleteHTTPJobs(
 	wire, _ := json.Marshal(query)
 	setRights := func(rights []string) {
 		t.Helper()
-		if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=$2::text[] WHERE organization_id=$1 AND name='admin'`, p.org, rights); err != nil {
+		if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=$2::text[] WHERE organization_id=$1 AND name='admin'`, p.org, append([]string{"history.query"}, rights...)); err != nil {
 			t.Fatal(err)
 		}
 	}

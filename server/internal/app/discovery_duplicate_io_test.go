@@ -90,21 +90,25 @@ func exerciseDiscoveryDuplicate(t *testing.T, onDemand bool) {
 	before := snapshot()
 	requireDiscoveryReportPersisted(t, f, device, before)
 	requireDiscoveryReplayOutsideTransaction(t, f, request)
-	for table, after := range snapshot() {
-		if after != before[table] {
-			t.Fatal("exact replay changed persisted report data", table)
+	unchanged := func(failure string) {
+		t.Helper()
+		for table, after := range snapshot() {
+			if after != before[table] {
+				t.Fatal(failure, table)
+			}
 		}
 	}
+	unchanged("exact replay changed persisted report data")
 	requireDiscoveryReplayCharged(t, f, device, initialQuotaWindow)
 	if onDemand {
-		requireDiscoveryReplaysDenied(t, f, device, *runID, &raw, request, snapshot, before)
+		requireDiscoveryReplaysDenied(t, f, device, *runID, &raw, request, unchanged)
 		requireDiscoveryReceiptNeedsConsent(t, f, request)
 	}
 	requireDiscoveryFailedCommitSurfaced(t, f, request, snapshot, before)
 }
 
 // Every replay that differs from the committed receipt, or names a dead run, is refused.
-func requireDiscoveryReplaysDenied(t *testing.T, f *observabilityFixture, device, runID string, raw *[]byte, request func() *http.Request, snapshot func() map[string]string, before map[string]string) {
+func requireDiscoveryReplaysDenied(t *testing.T, f *observabilityFixture, device, runID string, raw *[]byte, request func() *http.Request, unchanged func(string)) {
 	t.Helper()
 	ctx := context.Background()
 	original := *raw
@@ -119,11 +123,7 @@ func requireDiscoveryReplaysDenied(t *testing.T, f *observabilityFixture, device
 		if json.Unmarshal(response.Body.Bytes(), &reply) != nil || reply.Code != "run_not_active" {
 			t.Fatal("unexpected run rejection", reply.Code)
 		}
-		for table, after := range snapshot() {
-			if after != before[table] {
-				t.Fatal("rejected replay modified stored data", table)
-			}
-		}
+		unchanged("rejected replay modified stored data")
 	}
 	*raw = append(bytes.Clone(original), ' ')
 	deny()
