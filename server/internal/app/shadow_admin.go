@@ -35,6 +35,19 @@ func criteriaValues(criteria map[string]json.RawMessage) (url.Values, error) {
 func (a *App) savedShadowFilters(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	return jsonQuery(w, r, tx, `SELECT jsonb_build_object('items',coalesce(jsonb_agg(x ORDER BY x.name,x.id),'[]'::jsonb)) FROM (SELECT id,name,shared,user_id AS owner_id,filters AS criteria FROM shadow_saved_filters WHERE user_id=$1 OR shared=true) x`, s.UserID)
 }
+func requireNoPendingErasure(r *http.Request, tx pgx.Tx, subjects []string) error {
+	for _, subject := range subjects {
+		pending, err := identityErasurePending(r, tx, subject)
+		if err != nil {
+			return err
+		}
+		if pending {
+			return apiError{409, "identity_erasure_pending", "Identity erasure is still in progress."}
+		}
+	}
+	return nil
+}
+
 func (a *App) saveShadowFilter(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	var body struct {
 		Name     string                     `json:"name"`
@@ -59,14 +72,8 @@ func (a *App) saveShadowFilter(w http.ResponseWriter, r *http.Request, tx pgx.Tx
 		return e
 	}
 	if actors, ok := f.Criteria["actor_id"].([]string); ok {
-		for _, subject := range actors {
-			pending, err := identityErasurePending(r, tx, subject)
-			if err != nil {
-				return err
-			}
-			if pending {
-				return apiError{409, "identity_erasure_pending", "Identity erasure is still in progress."}
-			}
+		if e = requireNoPendingErasure(r, tx, actors); e != nil {
+			return e
 		}
 	}
 	raw, _ := json.Marshal(f.Criteria)
@@ -235,11 +242,11 @@ func (a *App) registerShadowRoutes() {
 	a.console("PUT /api/devices/{id}/shadow", permPolicyManage, a.putDeviceShadow)
 	a.console("GET /api/shadow/events", permEventsRead, a.shadowEvents)
 	a.console("GET /api/shadow/events/{id}", permEventsRead, a.shadowEventDetail)
-	a.console("GET /api/shadow/conversations", "conversations.read", a.shadowConversations)
+	a.console("GET /api/shadow/conversations", permConversationsRead, a.shadowConversations)
 	// The thread key is a query parameter, not a path segment: a conversation
 	// identifier comes from the AI platform, is not a UUID, and can hold
 	// characters a path would have to escape.
-	a.console("GET /api/shadow/conversation", "conversations.read", a.shadowConversation)
+	a.console("GET /api/shadow/conversation", permConversationsRead, a.shadowConversation)
 	a.console("GET /api/shadow/cartography", "cartography.read", a.cartography)
 	a.console("GET /api/shadow/filters", permEventsRead, a.savedShadowFilters)
 	a.console("POST /api/shadow/filters", permEventsRead, a.saveShadowFilter)

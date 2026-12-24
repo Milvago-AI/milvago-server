@@ -60,12 +60,11 @@ func TestDLPContextHeartbeatIsDeviceBoundAndDowngradeClearsSupport(t *testing.T)
 	credential := randomToken()
 	var device, other string
 	insert := "INSERT INTO devices(organization_id,credential_hash,hostname,platform,version,status,capabilities) VALUES($1,$2,'fixture','windows','0.7.0','approved','[\"browser.navigation\"]') RETURNING id"
-	for _, target := range []*string{&device, &other} {
-		token := randomToken()
-		if target == &device {
-			token = credential
-		}
-		if err := f.admin.QueryRow(ctx, insert, f.org, hash(token)).Scan(target); err != nil {
+	for _, enrolled := range []struct {
+		target *string
+		token  string
+	}{{&device, credential}, {&other, randomToken()}} {
+		if err := f.admin.QueryRow(ctx, insert, f.org, hash(enrolled.token)).Scan(enrolled.target); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -111,14 +111,14 @@ try{
  const helpersStart=template.indexOf('valid_public_origin() {');
  const helpersEnd=template.indexOf('\nselect_public_origin\n',helpersStart);
  assert.ok(helpersStart>0&&helpersEnd>helpersStart);
- const readExistingOrigin=()=>execFileSync('/usr/bin/bash',['-c',`set -euo pipefail
-fail(){ printf '%s\\n' "$*" >&2; exit 1; }
+ const readExistingOrigin=()=>execFileSync('/usr/bin/bash',['-c',String.raw`set -euo pipefail
+fail(){ printf '%s\n' "$*" >&2; exit 1; }
 run_docker(){ /usr/bin/docker "$@"; }
 ${template.slice(helpersStart,helpersEnd)}
 read_stored_public_origin "$TEST_EXISTING_DATABASE"
 `],{cwd:root,env:{...process.env,TEST_EXISTING_DATABASE:database},encoding:'utf8',stdio:['ignore','pipe','pipe']});
- const resolveExistingDatabase=()=>execFileSync('/usr/bin/bash',['-c',`set -euo pipefail
-fail(){ printf '%s\\n' "$*" >&2; exit 1; }
+ const resolveExistingDatabase=()=>execFileSync('/usr/bin/bash',['-c',String.raw`set -euo pipefail
+fail(){ printf '%s\n' "$*" >&2; exit 1; }
 run_docker(){
  if [[ "$1" == compose ]]; then shift; /usr/bin/docker compose -p "$TEST_INSTALLER_PROJECT" "$@";
  else /usr/bin/docker "$@"; fi

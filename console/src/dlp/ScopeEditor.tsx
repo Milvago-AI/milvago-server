@@ -3,32 +3,49 @@ import type { DlpExpr, DlpScopeOptions } from './types';
 
 type Selection = { web: boolean; local: boolean; browsers?: string[]; services?: string[]; applications?: string[] };
 const defaults: DlpScopeOptions = { browsers: [{ id: 'chrome', label: 'Chrome' }, { id: 'edge', label: 'Edge' }, { id: 'firefox', label: 'Firefox' }], services: [{ id: 'chatgpt', label: 'ChatGPT' }, { id: 'claude', label: 'Claude' }], applications: [] };
-const leafValues = (value: DlpExpr, field: string): string[] | undefined => value.op === 'eq' && value.field === field ? [value.value] : value.op === 'in' && value.field === field ? value.values : undefined;
+const leafValues = (value: DlpExpr, field: string): string[] | undefined => {
+  if (value.op === 'eq' && value.field === field) return [value.value];
+  return value.op === 'in' && value.field === field ? value.values : undefined;
+};
 
 /** Only lossless, recognized scopes use the simple editor. Advanced ASTs stay intact. */
 function readScope(value: DlpExpr, native: boolean): Selection | null {
   if (value.op === 'true') return { web: true, local: native, browsers: undefined, services: undefined, applications: undefined };
   const result: Selection = { web: false, local: false, browsers: undefined, services: undefined, applications: undefined };
   const branches = value.op === 'any' ? value.children : [value];
-  for (const branch of branches) {
-    const clauses = branch.op === 'all' ? branch.children : [branch];
-    const channels = clauses.map(c => leafValues(c, 'channel')).filter((v): v is string[] => !!v);
-    if (channels.length !== 1 || channels[0].length !== 1) return null;
-    const channel = channels[0][0];
-    if (!['browser', 'native'].includes(channel) || channel === 'native' && !native || channel === 'browser' && result.web || channel === 'native' && result.local) return null;
-    const seen = new Set<string>();
-    for (const clause of clauses) {
-      if (clause.op !== 'eq' && clause.op !== 'in' || seen.has(clause.field)) return null;
-      seen.add(clause.field);
-      const values = clause.op === 'eq' ? [clause.value] : clause.values;
-      if (clause.field === 'channel') continue;
-      if (channel === 'browser' && clause.field === 'provider') result.services = values;
-      else if (clause.field === 'tool') { if (channel === 'browser') result.browsers = values; else result.applications = values; }
-      else return null;
-    }
-    if (channel === 'browser') result.web = true; else result.local = true;
-  }
+  for (const branch of branches) if (!readBranch(branch, native, result)) return null;
   return result.web || result.local ? result : null;
+}
+
+/** Folds one surface into the selection; false when the simple editor cannot hold it. */
+function readBranch(branch: DlpExpr, native: boolean, result: Selection): boolean {
+  const clauses = branch.op === 'all' ? branch.children : [branch];
+  const channels = clauses.map(c => leafValues(c, 'channel')).filter((v): v is string[] => !!v);
+  if (channels.length !== 1 || channels[0].length !== 1) return false;
+  const channel = channels[0][0];
+  if (!surfaceAvailable(channel, native, result)) return false;
+  const seen = new Set<string>();
+  for (const clause of clauses) {
+    if (clause.op !== 'eq' && clause.op !== 'in' || seen.has(clause.field)) return false;
+    seen.add(clause.field);
+    const values = clause.op === 'eq' ? [clause.value] : clause.values;
+    if (clause.field !== 'channel' && !readFilter(channel, clause.field, values, result)) return false;
+  }
+  if (channel === 'browser') result.web = true; else result.local = true;
+  return true;
+}
+
+function surfaceAvailable(channel: string, native: boolean, result: Selection): boolean {
+  if (channel === 'browser') return !result.web;
+  return channel === 'native' && native && !result.local;
+}
+
+function readFilter(channel: string, field: string, values: string[], result: Selection): boolean {
+  if (channel === 'browser' && field === 'provider') result.services = values;
+  else if (field !== 'tool') return false;
+  else if (channel === 'browser') result.browsers = values;
+  else result.applications = values;
+  return true;
 }
 
 function writeScope(value: Selection): DlpExpr {

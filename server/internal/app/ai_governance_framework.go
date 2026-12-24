@@ -1,7 +1,7 @@
 package app
 
 import (
-	_ "embed"
+	_ "embed" // Required by the go:embed directives.
 	"github.com/jackc/pgx/v5"
 	"go.yaml.in/yaml/v3"
 	"net/http"

@@ -18,6 +18,8 @@ import (
 var deviceGroupsMigration string
 
 const (
+	permGroupsManage = "groups.manage"
+
 	msgInvalidGroupID = "Invalid group ID."
 )
 
@@ -35,9 +37,9 @@ func initializeDeviceGroups(ctx context.Context, tx pgx.Tx, role string) error {
 
 func (a *App) registerDeviceGroupRoutes() {
 	a.console("GET /api/groups", "groups.read", a.deviceGroups)
-	a.console("POST /api/groups", "groups.manage", a.createDeviceGroup)
-	a.console("PUT /api/groups/{id}", "groups.manage", a.updateDeviceGroup)
-	a.console("DELETE /api/groups/{id}", "groups.manage", a.deleteDeviceGroup)
+	a.console("POST /api/groups", permGroupsManage, a.createDeviceGroup)
+	a.console("PUT /api/groups/{id}", permGroupsManage, a.updateDeviceGroup)
+	a.console("DELETE /api/groups/{id}", permGroupsManage, a.deleteDeviceGroup)
 	a.console("PUT /api/devices/{id}/group", "devices.assign_group", a.assignDeviceGroup)
 	a.console("GET /api/groups/{id}/shadow", "policy.read", a.groupShadowSettings)
 	a.console("PUT /api/groups/{id}/shadow", permPolicyManage, a.putGroupShadow)

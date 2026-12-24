@@ -40,11 +40,15 @@ function SystemDrawer({original,initial,close,reload,changed,frozen}:Readonly<{o
  const [lists,setLists]=useState(start);const existing=initial.document.systems.some(system=>system.id===original.id);
  const dirty=JSON.stringify(value)!==JSON.stringify(original)||JSON.stringify(lists)!==JSON.stringify(start)||reason!=='';
  const set=<K extends keyof System>(key:K,next:System[K])=>setValue(current=>({...current,[key]:next}));
- useEffect(()=>{if(!dirty)return;const warn=(event:BeforeUnloadEvent)=>event.preventDefault();window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);},[dirty]);
+ useEffect(()=>{
+  if(!dirty)return;
+  const warn=(event:BeforeUnloadEvent)=>event.preventDefault();window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);
+ },[dirty]);
  const save=(remove=false)=>{
   if(frozen||mutation.pending||reason.trim().length<8)return;
   const record={...value,application_ids:split(lists.applications),providers:split(lists.providers),models:split(lists.models)};
-  const systems=remove?initial.document.systems.filter(system=>system.id!==value.id):existing?initial.document.systems.map(system=>system.id===value.id?record:system):[...initial.document.systems,record];
+  const saved=existing?initial.document.systems.map(system=>system.id===value.id?record:system):[...initial.document.systems,record];
+  const systems=remove?initial.document.systems.filter(system=>system.id!==value.id):saved;
   void mutation.run('/api/ai-governance/systems','PUT',{revision:initial.revision,document:{version:1,systems},reason}).then(()=>{close();reload();changed?.();}).catch(()=>undefined);
  };
  return <><ObjectDrawer title={existing?original.name:t('aiSystemsAdd')} dirty={dirty} close={close}><form className="ai-systems-form" onSubmit={event=>{event.preventDefault();save();}}><fieldset disabled={frozen||mutation.pending}>

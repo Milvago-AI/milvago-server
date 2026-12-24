@@ -12,7 +12,8 @@
   const valid = value => value === 'light' || value === 'dark';
   const media = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: light)') : null;
   let choice = saved();
-  let theme = valid(choice) ? choice : media?.matches ? 'light' : 'dark';
+  const systemTheme = () => media?.matches ? 'light' : 'dark';
+  let theme = valid(choice) ? choice : systemTheme();
   const labels = [];
   const applyTheme = () => {
     if (theme === 'light') root.dataset.theme = 'light';
@@ -139,7 +140,7 @@
     try {
       // Keycloak carries the OIDC state in client_data on its login action URL.
       const encoded = new URL(form.action).searchParams.get('client_data');
-      const data = JSON.parse(atob(encoded.replace(/-/g, '+').replace(/_/g, '/')));
+      const data = JSON.parse(atob(encoded.replaceAll('-', '+').replaceAll('_', '/')));
       if (typeof data.st !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(data.st)) return;
       endpoint = '/auth/login/device-trust?state=' + encodeURIComponent(data.st);
     } catch { return; }

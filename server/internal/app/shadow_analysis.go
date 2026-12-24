@@ -112,18 +112,177 @@ func shadowFilterValues(key string, values []string) ([]string, error) {
 	return out, nil
 }
 
+func (f *shadowFilter) add(expr string, value any) {
+	f.Args = append(f.Args, value)
+	f.Where += " AND " + fmt.Sprintf(expr, len(f.Args))
+}
+
+func selectedRegexFields(fields map[string]bool) []string {
+	selected := []string{}
+	for _, key := range shadowRegexFields {
+		if fields[key] {
+			selected = append(selected, key)
+		}
+	}
+	return selected
+}
+
+func shadowSelection(key string, values []string, regex bool) ([]string, error) {
+	if !regex {
+		return shadowFilterValues(key, values)
+	}
+	if key == "sensitivity" && Edition != "commercial" {
+		return nil, apiError{409, "capability_unavailable", "Usage sensitivity requires the Enterprise edition."}
+	}
+	return shadowRegexValues(values)
+}
+
+func (f *shadowFilter) addColumn(key, column string, values []string, regex bool) error {
+	out, err := shadowSelection(key, values, regex)
+	if err != nil || len(out) == 0 {
+		return err
+	}
+	switch {
+	case regex:
+		f.add(column+" ~* ANY($%d::text[])", out)
+	case key == "device_id":
+		f.add("e.device_id = ANY($%d::uuid[])", out)
+	default:
+		f.add(column+" = ANY($%d::text[])", out)
+	}
+	f.Criteria[key] = out
+	return nil
+}
+
+// addDeviceName reserves the argument that the matching device identifiers fill once
+// their encrypted names are opened.
+func (f *shadowFilter) addDeviceName(names []string, regex bool) error {
+	if len(names) == 0 {
+		return nil
+	}
+	values, err := shadowSelection("device_name", names, regex)
+	if err != nil {
+		return err
+	}
+	f.add("e.device_id = ANY($%d::uuid[])", []string{})
+	f.DeviceNameArg = len(f.Args)
+	f.Criteria["device_name"] = values
+	return nil
+}
+
+func (f *shadowFilter) addAttachment(values []string, regex bool) error {
+	if len(values) == 0 || values[0] == "" {
+		return nil
+	}
+	if len(values) != 1 {
+		return bad("Invalid attachment filter.")
+	}
+	attachment := values[0]
+	if regex {
+		patterns, err := shadowRegexValues(values)
+		if err != nil {
+			return err
+		}
+		f.add("(CASE WHEN jsonb_array_length(e.files)>0 THEN 'yes' ELSE 'no' END) ~* ANY($%d::text[])", patterns)
+		f.Criteria["attachment"] = attachment
+		return nil
+	}
+	// Whether the record carries attached file names. A plain predicate rather than a
+	// value list: the question is "are there any", and `files` is a jsonb array whose
+	// empty state is `[]`, not NULL, so an emptiness test is the only correct form.
+	//
+	// It applies per record, like every other filter here, which is what makes it
+	// behave the same way `kind` already does on the conversations listing: asking for
+	// attachments narrows a thread to the messages that carry one.
+	switch attachment {
+	case "yes":
+		f.Where += " AND jsonb_array_length(e.files)>0"
+	case "no":
+		f.Where += " AND jsonb_array_length(e.files)=0"
+	default:
+		return bad("Invalid attachment filter.")
+	}
+	f.Criteria["attachment"] = attachment
+	return nil
+}
+
+func validateShadowDLPValue(key, value string) error {
+	if key == "dlp_rule" && !dlpIdentifier(value) {
+		return bad("Invalid DLP rule ID.")
+	}
+	if key == "dlp_mode" && !slices.Contains([]string{"active", "simulation"}, value) {
+		return bad("Invalid DLP mode.")
+	}
+	if key == "dlp_consequence" && !slices.Contains([]string{"observe", "warn", "block", "mask", "replace"}, value) {
+		return bad("Invalid DLP consequence.")
+	}
+	if key == "dlp_outcome" && !slices.Contains([]string{"unavailable", "simulated", "blocked", "overridden", "prepared", "final_blocked", "observed", "cancelled", "observed_after_send", "matched"}, value) {
+		return bad("Invalid DLP outcome.")
+	}
+	return nil
+}
+
+func (f *shadowFilter) addDLP(q url.Values) error {
+	dlpFilter := map[string]string{}
+	for _, item := range []struct{ key, field string }{{"dlp_rule", "rule_id"}, {"dlp_mode", "mode"}, {"dlp_consequence", "consequence"}, {"dlp_outcome", "outcome"}} {
+		value := q.Get(item.key)
+		if value == "" {
+			continue
+		}
+		if len(q[item.key]) != 1 || len(value) > 100 {
+			return bad("Invalid DLP filter.")
+		}
+		if err := validateShadowDLPValue(item.key, value); err != nil {
+			return err
+		}
+		dlpFilter[item.field] = value
+		f.Criteria[item.key] = value
+	}
+	if len(dlpFilter) > 0 {
+		f.Args = append(f.Args, dlpJSON(dlpFilter))
+		f.Where += fmt.Sprintf(` AND public.retained_dlp_matches(e.organization_id,e.device_id,e.id,$%d::jsonb,'{}'::text[],false)`, len(f.Args))
+	}
+	return nil
+}
+
+func (f *shadowFilter) addQuery(values []string, regex bool) error {
+	if len(values) == 0 {
+		return nil
+	}
+	query := values[0]
+	if len(query) > 100 || len(values) > 1 {
+		return bad("Search is limited to one hundred characters.")
+	}
+	if query == "" {
+		return nil
+	}
+	if regex {
+		if err := validateShadowRegex(query); err != nil {
+			return err
+		}
+	}
+	f.Args = append(f.Args, query)
+	n := len(f.Args)
+	searchWhere := fmt.Sprintf(" AND (e.provider ILIKE '%%'||$%d||'%%' OR e.tool ILIKE '%%'||$%d||'%%' OR e.model ILIKE '%%'||$%d||'%%' OR d.hostname ILIKE '%%'||$%d||'%%' OR c.alias ILIKE '%%'||$%d||'%%')", n, n, n, n, n)
+	if regex {
+		f.Args = append(f.Args, []string{})
+		f.QueryNameArg = len(f.Args)
+		searchWhere = shadowGlobalRegexWhere(n, f.QueryNameArg)
+	}
+	f.Where += searchWhere
+	f.JoinWhere += searchWhere
+	f.Criteria["query"] = query
+	return nil
+}
+
 func parseShadowFilter(q url.Values) (shadowFilter, error) {
 	f := shadowFilter{Where: "TRUE", Args: []any{}, Criteria: map[string]any{}}
-	add := func(expr string, value any) {
-		f.Args = append(f.Args, value)
-		f.Where += " AND " + fmt.Sprintf(expr, len(f.Args))
-	}
 	from, to, err := shadowPeriod(q)
 	if err != nil {
 		return f, err
 	}
-	add("e.occurred_at >= $%d", from)
-	add("e.occurred_at <= $%d", to)
+	f.add("e.occurred_at >= $%d", from)
+	f.add("e.occurred_at <= $%d", to)
 	f.From, f.To = from, to
 	f.Criteria["from"] = from.Format(time.RFC3339Nano)
 	f.Criteria["to"] = to.Format(time.RFC3339Nano)
@@ -132,142 +291,31 @@ func parseShadowFilter(q url.Values) (shadowFilter, error) {
 		return f, err
 	}
 	if len(regexFields) > 0 {
-		selected := []string{}
-		for _, key := range shadowRegexFields {
-			if regexFields[key] {
-				selected = append(selected, key)
-			}
-		}
-		f.Criteria["regex"] = selected
+		f.Criteria["regex"] = selectedRegexFields(regexFields)
 	}
 	columns := map[string]string{"actor_id": actorBucket, "device_id": "e.device_id::text", "tool": "e.tool", "provider": "e.provider", "model": "coalesce(nullif(e.model,''),'unknown')", "sensitivity": "e.sensitivity", "action": "e.action", "kind": "e.kind"}
 	for key, col := range columns {
-		var out []string
-		var err error
-		if regexFields[key] {
-			if key == "sensitivity" && Edition != "commercial" {
-				return f, apiError{409, "capability_unavailable", "Usage sensitivity requires the Enterprise edition."}
-			}
-			out, err = shadowRegexValues(q[key])
-		} else {
-			out, err = shadowFilterValues(key, q[key])
-		}
-		if err != nil {
+		if err := f.addColumn(key, col, q[key], regexFields[key]); err != nil {
 			return f, err
-		}
-		if len(out) > 0 {
-			if regexFields[key] {
-				add(col+" ~* ANY($%d::text[])", out)
-			} else if key == "device_id" {
-				add("e.device_id = ANY($%d::uuid[])", out)
-			} else {
-				add(col+" = ANY($%d::text[])", out)
-			}
-			f.Criteria[key] = out
 		}
 	}
-	if names := q["device_name"]; len(names) > 0 {
-		var values []string
-		var err error
-		if regexFields["device_name"] {
-			values, err = shadowRegexValues(names)
-		} else {
-			values, err = shadowFilterValues("device_name", names)
-		}
-		if err != nil {
-			return f, err
-		}
-		add("e.device_id = ANY($%d::uuid[])", []string{})
-		f.DeviceNameArg = len(f.Args)
-		f.Criteria["device_name"] = values
+	if err := f.addDeviceName(q["device_name"], regexFields["device_name"]); err != nil {
+		return f, err
 	}
-	if attachment := q.Get("attachment"); attachment != "" && regexFields["attachment"] {
-		if len(q["attachment"]) != 1 {
-			return f, bad("Invalid attachment filter.")
-		}
-		patterns, err := shadowRegexValues(q["attachment"])
-		if err != nil {
-			return f, err
-		}
-		add("(CASE WHEN jsonb_array_length(e.files)>0 THEN 'yes' ELSE 'no' END) ~* ANY($%d::text[])", patterns)
-		f.Criteria["attachment"] = attachment
-	} else {
-		// Whether the record carries attached file names. A plain predicate rather than a
-		// value list: the question is "are there any", and `files` is a jsonb array whose
-		// empty state is `[]`, not NULL, so an emptiness test is the only correct form.
-		//
-		// It applies per record, like every other filter here, which is what makes it
-		// behave the same way `kind` already does on the conversations listing: asking for
-		// attachments narrows a thread to the messages that carry one.
-		if attachment := q.Get("attachment"); attachment != "" {
-			if len(q["attachment"]) > 1 || !slices.Contains([]string{"yes", "no"}, attachment) {
-				return f, bad("Invalid attachment filter.")
-			}
-			if attachment == "yes" {
-				f.Where += " AND jsonb_array_length(e.files)>0"
-			} else {
-				f.Where += " AND jsonb_array_length(e.files)=0"
-			}
-			f.Criteria["attachment"] = attachment
-		}
+	if err := f.addAttachment(q["attachment"], regexFields["attachment"]); err != nil {
+		return f, err
 	}
 	if regexFields["dlp_rule"] || regexFields["dlp_mode"] || regexFields["dlp_consequence"] || regexFields["dlp_outcome"] {
-		if err := shadowRegexDLP(&f, q, regexFields); err != nil {
-			return f, err
-		}
+		err = shadowRegexDLP(&f, q, regexFields)
 	} else {
-		dlpFilter := map[string]string{}
-		for _, key := range []string{"dlp_rule", "dlp_mode", "dlp_consequence", "dlp_outcome"} {
-			if value := q.Get(key); value != "" {
-				if len(q[key]) != 1 || len(value) > 100 {
-					return f, bad("Invalid DLP filter.")
-				}
-				field := map[string]string{"dlp_rule": "rule_id", "dlp_mode": "mode", "dlp_consequence": "consequence", "dlp_outcome": "outcome"}[key]
-				if key == "dlp_rule" && !dlpIdentifier(value) {
-					return f, bad("Invalid DLP rule ID.")
-				}
-				if key == "dlp_mode" && !slices.Contains([]string{"active", "simulation"}, value) {
-					return f, bad("Invalid DLP mode.")
-				}
-				if key == "dlp_consequence" && !slices.Contains([]string{"observe", "warn", "block", "mask", "replace"}, value) {
-					return f, bad("Invalid DLP consequence.")
-				}
-				if key == "dlp_outcome" && !slices.Contains([]string{"unavailable", "simulated", "blocked", "overridden", "prepared", "final_blocked", "observed", "cancelled", "observed_after_send", "matched"}, value) {
-					return f, bad("Invalid DLP outcome.")
-				}
-				dlpFilter[field] = value
-				f.Criteria[key] = value
-			}
-		}
-		if len(dlpFilter) > 0 {
-			f.Args = append(f.Args, dlpJSON(dlpFilter))
-			f.Where += fmt.Sprintf(` AND public.retained_dlp_matches(e.organization_id,e.device_id,e.id,$%d::jsonb,'{}'::text[],false)`, len(f.Args))
-		}
+		err = f.addDLP(q)
+	}
+	if err != nil {
+		return f, err
 	}
 	f.EventWhere, f.JoinWhere = f.Where, "TRUE"
-	query := q.Get("query")
-	if len(query) > 100 || len(q["query"]) > 1 {
-		return f, bad("Search is limited to one hundred characters.")
-	}
-	if query != "" {
-		if regexFields["query"] {
-			if err := validateShadowRegex(query); err != nil {
-				return f, err
-			}
-		}
-		f.Args = append(f.Args, query)
-		n := len(f.Args)
-		searchWhere := fmt.Sprintf(" AND (e.provider ILIKE '%%'||$%d||'%%' OR e.tool ILIKE '%%'||$%d||'%%' OR e.model ILIKE '%%'||$%d||'%%' OR d.hostname ILIKE '%%'||$%d||'%%' OR c.alias ILIKE '%%'||$%d||'%%')", n, n, n, n, n)
-		if regexFields["query"] {
-			f.Args = append(f.Args, []string{})
-			f.QueryNameArg = len(f.Args)
-			searchWhere = shadowGlobalRegexWhere(n, f.QueryNameArg)
-		}
-		f.Where += searchWhere
-		f.JoinWhere += searchWhere
-		f.Criteria["query"] = query
-	}
-	return f, nil
+	err = f.addQuery(q["query"], regexFields["query"])
+	return f, err
 }
 
 const shadowJoins = ` FROM shadow_event_metadata e JOIN devices d ON d.organization_id=e.organization_id AND d.id=e.device_id LEFT JOIN collaborators c ON c.organization_id=e.organization_id AND c.id=e.collaborator_id `

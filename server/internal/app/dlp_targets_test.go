@@ -13,26 +13,7 @@ import (
 func TestDLPMultipleTargetsPersistAndSignCompatiblePolicy(t *testing.T) {
 	f := newDLPFixtureWithoutDefaultRules(t)
 	ctx := context.Background()
-	groups := []string{}
-	devices := []string{}
-	credentials := []string{}
-	for index := 0; index < 3; index++ {
-		var group, device string
-		if err := f.admin.QueryRow(ctx, `INSERT INTO device_groups(organization_id,name) VALUES($1,$2) RETURNING id`, f.org, "Multiple target fixture "+string(rune('A'+index))).Scan(&group); err != nil {
-			t.Fatal(err)
-		}
-		caps := `["dlp-v1"]`
-		if index == 2 {
-			caps = `[]`
-		}
-		credential := randomToken()
-		if err := f.admin.QueryRow(ctx, `INSERT INTO devices(organization_id,credential_hash,hostname,platform,version,status,kind,capabilities,group_id) VALUES($1,$2,'Multiple target fixture','test','0','approved','browser',$3,$4) RETURNING id`, f.org, hash(credential), caps, group).Scan(&device); err != nil {
-			t.Fatal(err)
-		}
-		groups = append(groups, group)
-		devices = append(devices, device)
-		credentials = append(credentials, credential)
-	}
+	groups, devices, credentials := seedDLPTargetDevices(t, f)
 	callDevice := func(index int, method, path string, body any) *httptest.ResponseRecorder {
 		t.Helper()
 		raw, _ := json.Marshal(body)
@@ -104,22 +85,7 @@ func TestDLPMultipleTargetsPersistAndSignCompatiblePolicy(t *testing.T) {
 	if err = dlpEngine(ctx, map[string]any{"op": "validate", "policy": wire}, nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, group := range groups {
-		input := DLPInput{Policy: wire, Texts: map[string][]string{"prompt": {"fixture"}}, Facts: map[string]string{"channel": "browser", "group_id": group}}
-		var result struct {
-			Result DLPOutput `json:"result"`
-		}
-		if err = dlpEngine(ctx, map[string]any{"op": "evaluate", "input": input}, &result); err != nil {
-			t.Fatal(err)
-		}
-		expected := "block"
-		if group == groups[2] {
-			expected = "observe"
-		}
-		if result.Result.Action != expected || len(result.Result.Decisions) > 1 {
-			t.Fatal("target union or single-evaluation invariant failed")
-		}
-	}
+	requireDLPTargetUnion(t, wire, groups)
 	report := map[string]string{"fingerprint": fingerprint, "channel": "browser", "tool": "chrome", "mechanism": "browser-engine", "status": "applied"}
 	requireHTTP(t, callDevice(0, "POST", "/v4/dlp/enforcement", report), 200)
 	report["fingerprint"] = settings.Fingerprint
@@ -142,5 +108,52 @@ func TestDLPMultipleTargetsPersistAndSignCompatiblePolicy(t *testing.T) {
 	var count int
 	if err = f.admin.QueryRow(ctx, `SELECT count(*) FROM dlp_device_policy_history WHERE device_id=$1 AND fingerprint=$2 AND revision=$3`, devices[0], fingerprint, delivered.Revision).Scan(&count); err != nil || count != 1 {
 		t.Fatal("missing delivered custody history", err)
+	}
+}
+
+func seedDLPTargetDevices(t testing.TB, f *observabilityFixture) ([]string, []string, []string) {
+	t.Helper()
+	ctx := context.Background()
+	groups := []string{}
+	devices := []string{}
+	credentials := []string{}
+	for index := 0; index < 3; index++ {
+		var group, device string
+		if err := f.admin.QueryRow(ctx, `INSERT INTO device_groups(organization_id,name) VALUES($1,$2) RETURNING id`, f.org, "Multiple target fixture "+string(rune('A'+index))).Scan(&group); err != nil {
+			t.Fatal(err)
+		}
+		caps := `["dlp-v1"]`
+		if index == 2 {
+			caps = `[]`
+		}
+		credential := randomToken()
+		if err := f.admin.QueryRow(ctx, `INSERT INTO devices(organization_id,credential_hash,hostname,platform,version,status,kind,capabilities,group_id) VALUES($1,$2,'Multiple target fixture','test','0','approved','browser',$3,$4) RETURNING id`, f.org, hash(credential), caps, group).Scan(&device); err != nil {
+			t.Fatal(err)
+		}
+		groups = append(groups, group)
+		devices = append(devices, device)
+		credentials = append(credentials, credential)
+	}
+	return groups, devices, credentials
+}
+
+func requireDLPTargetUnion(t testing.TB, wire DLPPolicy, groups []string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, group := range groups {
+		input := DLPInput{Policy: wire, Texts: map[string][]string{"prompt": {"fixture"}}, Facts: map[string]string{"channel": "browser", "group_id": group}}
+		var result struct {
+			Result DLPOutput `json:"result"`
+		}
+		if err := dlpEngine(ctx, map[string]any{"op": "evaluate", "input": input}, &result); err != nil {
+			t.Fatal(err)
+		}
+		expected := "block"
+		if group == groups[2] {
+			expected = "observe"
+		}
+		if result.Result.Action != expected || len(result.Result.Decisions) > 1 {
+			t.Fatal("target union or single-evaluation invariant failed")
+		}
 	}
 }

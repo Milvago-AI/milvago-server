@@ -196,6 +196,20 @@ func (a *App) discoveryCoverage(w http.ResponseWriter, r *http.Request, tx pgx.T
 	reply(w, 200, map[string]any{"items": items, "next_cursor": next})
 	return nil
 }
+func discoveryEventCursor(cursor []string) (*time.Time, string, error) {
+	if len(cursor) == 0 {
+		return nil, "", nil
+	}
+	if len(cursor) != 2 || !uuidPattern.MatchString(cursor[1]) {
+		return nil, "", bad("Invalid event cursor.")
+	}
+	after, err := time.Parse(time.RFC3339Nano, cursor[0])
+	if err != nil {
+		return nil, "", bad("Invalid event cursor.")
+	}
+	return &after, cursor[1], nil
+}
+
 func (a *App) discoveryEvents(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	if err := discoveryDetails(r, s); err != nil {
 		return err
@@ -204,18 +218,9 @@ func (a *App) discoveryEvents(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 	if err != nil {
 		return err
 	}
-	var after *time.Time
-	afterID := ""
-	if len(cursor) > 0 {
-		if len(cursor) != 2 || !uuidPattern.MatchString(cursor[1]) {
-			return bad("Invalid event cursor.")
-		}
-		parsed, e := time.Parse(time.RFC3339Nano, cursor[0])
-		if e != nil {
-			return bad("Invalid event cursor.")
-		}
-		after = &parsed
-		afterID = cursor[1]
+	after, afterID, err := discoveryEventCursor(cursor)
+	if err != nil {
+		return err
 	}
 	application := r.URL.Query().Get("application_id")
 	if application != "" && !discoveryID(application) {

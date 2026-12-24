@@ -1,4 +1,4 @@
-use crate::model::*;
+use crate::model::{DetectorKind,Effect,Expr,Policy,Rule};
 use serde::Serialize;
 use std::collections::BTreeSet;
 

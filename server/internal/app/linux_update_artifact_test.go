@@ -70,47 +70,7 @@ func TestLinuxUpdateArtifactRejectsInvalidFiles(t *testing.T) {
 		t.Run(problem, func(t *testing.T) {
 			a, directory, m, executable := linuxUpdateArtifactFixture(t)
 			path := filepath.Join(directory, "milvago-community-0.7.44-linux")
-			var err error
-			switch problem {
-			case "missing":
-				err = os.Remove(path)
-			case "tamper":
-				err = os.WriteFile(path, bytes.Repeat([]byte{'x'}, len(executable)), 0600)
-			case "truncated":
-				err = os.WriteFile(path, executable[:len(executable)-1], 0600)
-			case "size":
-				m.Size++
-			case "digest":
-				m.SHA256 = strings.Repeat("a", 64)
-			case "directory", "symlink_inside", "symlink_outside":
-				if err = os.Remove(path); err != nil {
-					t.Fatal(err)
-				}
-				if problem == "directory" {
-					err = os.Mkdir(path, 0700)
-				} else {
-					target := filepath.Join(directory, "raw-target")
-					if problem == "symlink_outside" {
-						target = filepath.Join(t.TempDir(), "raw-target")
-					}
-					if err = os.WriteFile(target, executable, 0600); err != nil {
-						t.Fatal(err)
-					}
-					if err = os.Symlink(target, path); err != nil {
-						t.Skip("symlinks unavailable on this test platform")
-					}
-				}
-			case "edition":
-				m.Edition = "../community"
-			case "version":
-				m.Version = "../../0.7.44"
-			case "platform":
-				m.Platform = "../linux"
-			case "format":
-				m.Format = "msi"
-			case "oversize":
-				m.Size = 128*1024*1024 + 1
-			}
+			err := breakLinuxUpdateArtifact(t, problem, directory, path, executable, &m)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -132,5 +92,57 @@ func TestWindowsUpdateKeepsInstallerLocator(t *testing.T) {
 	update, updatePath, err := a.releaseUpdateBundle(m)
 	if err != nil || update != installer || updatePath != path || !a.releaseArtifactReady(m) {
 		t.Fatal("Windows MSI locator changed", err)
+	}
+}
+
+// Damages one aspect of the offered update and reports an unexpected setup error.
+func breakLinuxUpdateArtifact(t testing.TB, problem, directory, path string, executable []byte, m *UpdateManifest) error {
+	t.Helper()
+	var err error
+	switch problem {
+	case "missing":
+		err = os.Remove(path)
+	case "tamper":
+		err = os.WriteFile(path, bytes.Repeat([]byte{'x'}, len(executable)), 0600)
+	case "truncated":
+		err = os.WriteFile(path, executable[:len(executable)-1], 0600)
+	case "size":
+		m.Size++
+	case "digest":
+		m.SHA256 = strings.Repeat("a", 64)
+	case "directory", "symlink_inside", "symlink_outside":
+		if err = os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if problem == "directory" {
+			err = os.Mkdir(path, 0700)
+		} else {
+			linkLinuxUpdateArtifact(t, problem, directory, path, executable)
+		}
+	case "edition":
+		m.Edition = "../community"
+	case "version":
+		m.Version = "../../0.7.44"
+	case "platform":
+		m.Platform = "../linux"
+	case "format":
+		m.Format = "msi"
+	case "oversize":
+		m.Size = 128*1024*1024 + 1
+	}
+	return err
+}
+
+func linkLinuxUpdateArtifact(t testing.TB, problem, directory, path string, executable []byte) {
+	t.Helper()
+	target := filepath.Join(directory, "raw-target")
+	if problem == "symlink_outside" {
+		target = filepath.Join(t.TempDir(), "raw-target")
+	}
+	if err := os.WriteFile(target, executable, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Skip("symlinks unavailable on this test platform")
 	}
 }

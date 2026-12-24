@@ -2,7 +2,7 @@ package app
 
 import (
 	"context"
-	_ "embed"
+	_ "embed" // Required by the go:embed directives.
 
 	"github.com/jackc/pgx/v5"
 )

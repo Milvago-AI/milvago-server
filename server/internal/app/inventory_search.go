@@ -29,54 +29,68 @@ func parseInventorySearch(q url.Values) (inventorySearch, error) {
 		return f, bad("Search exceeds its limit.")
 	}
 	for key, values := range q {
-		switch key {
-		case "limit", "cursor", "identity":
-			if len(values) != 1 {
-				return f, bad("Invalid inventory query.")
-			}
-		case "regex":
-			if len(values) > len(inventorySearchFields) {
-				return f, bad("Invalid regex fields.")
-			}
-			for _, field := range values {
-				if !slices.Contains(inventorySearchFields, field) || f.regex[field] {
-					return f, bad("Invalid regex field.")
-				}
-				f.regex[field] = true
-			}
-		default:
-			if !slices.Contains(inventorySearchFields, key) || len(values) > 20 || (key == "query" && len(values) != 1) {
-				return f, bad("Invalid inventory field.")
-			}
-			f.values[key] = values
+		if err := f.addParameter(key, values); err != nil {
+			return f, err
 		}
 	}
 	for _, key := range inventorySearchFields {
-		for _, value := range f.values[key] {
-			if len(value) > 200 || (key == "query" && len(value) > 100) || strings.TrimSpace(value) == "" {
-				return f, bad("Invalid inventory value.")
-			}
-			pattern := value
-			if !f.regex[key] {
-				pattern = regexp.QuoteMeta(value)
-			}
-			if err := validateShadowRegex(pattern); err != nil {
-				return f, err
-			}
-			if !f.regex[key] {
-				pattern = "^" + pattern + "$"
-			}
-			compiled, err := regexp.Compile("(?i)" + pattern)
-			if err != nil {
-				return f, invalidShadowRegex()
-			}
-			f.compiled[key] = append(f.compiled[key], compiled)
-		}
-		if f.regex[key] && len(f.values[key]) == 0 {
-			return f, bad("Regex field has no value.")
+		if err := f.compileField(key); err != nil {
+			return f, err
 		}
 	}
 	return f, nil
+}
+
+func (f inventorySearch) addParameter(key string, values []string) error {
+	switch key {
+	case "limit", "cursor", "identity":
+		if len(values) != 1 {
+			return bad("Invalid inventory query.")
+		}
+	case "regex":
+		if len(values) > len(inventorySearchFields) {
+			return bad("Invalid regex fields.")
+		}
+		for _, field := range values {
+			if !slices.Contains(inventorySearchFields, field) || f.regex[field] {
+				return bad("Invalid regex field.")
+			}
+			f.regex[field] = true
+		}
+	default:
+		if !slices.Contains(inventorySearchFields, key) || len(values) > 20 || (key == "query" && len(values) != 1) {
+			return bad("Invalid inventory field.")
+		}
+		f.values[key] = values
+	}
+	return nil
+}
+
+func (f inventorySearch) compileField(key string) error {
+	for _, value := range f.values[key] {
+		if len(value) > 200 || (key == "query" && len(value) > 100) || strings.TrimSpace(value) == "" {
+			return bad("Invalid inventory value.")
+		}
+		pattern := value
+		if !f.regex[key] {
+			pattern = regexp.QuoteMeta(value)
+		}
+		if err := validateShadowRegex(pattern); err != nil {
+			return err
+		}
+		if !f.regex[key] {
+			pattern = "^" + pattern + "$"
+		}
+		compiled, err := regexp.Compile("(?i)" + pattern)
+		if err != nil {
+			return invalidShadowRegex()
+		}
+		f.compiled[key] = append(f.compiled[key], compiled)
+	}
+	if f.regex[key] && len(f.values[key]) == 0 {
+		return bad("Regex field has no value.")
+	}
+	return nil
 }
 
 func (f inventorySearch) matches(key, value string) bool {
@@ -88,16 +102,22 @@ func (f inventorySearch) matches(key, value string) bool {
 	return false
 }
 
+// requireUnprotected refuses, without devices.read, the filters that would reveal
+// protected local details.
+func (f inventorySearch) requireUnprotected(s *Session) error {
+	if len(f.values["device"]) > 0 || len(f.values["environment"]) > 0 || (len(f.values["service"]) > 0 && !hasPermission(s.Permissions, permPolicyManage)) {
+		return forbidden()
+	}
+	return nil
+}
+
 // Resolve encrypted names once per tenant, never per observation. A device
 // predicate and environment details require devices.read. Web service metadata
 // retains policy.manage; unqualified search skips protected local details.
 func (a *App) inventorySearchNames(r *http.Request, tx pgx.Tx, s *Session, f inventorySearch) ([]string, []string, error) {
 	explicit, global := []string{}, []string{}
 	if !hasPermission(s.Permissions, permDevicesRead) {
-		if len(f.values["device"]) > 0 || len(f.values["environment"]) > 0 || (len(f.values["service"]) > 0 && !hasPermission(s.Permissions, permPolicyManage)) {
-			return nil, nil, forbidden()
-		}
-		return explicit, global, nil
+		return explicit, global, f.requireUnprotected(s)
 	}
 	if len(f.values["device"]) == 0 && len(f.values["query"]) == 0 {
 		return explicit, global, nil
@@ -258,6 +278,77 @@ func (f inventorySearch) where(args *[]any, devices, global []string) string {
 	return strings.Join(terms, " AND ")
 }
 
+const msgInvalidInventoryCursor = "Invalid inventory cursor."
+
+// inventoryCursor returns the family and identifier a page starts after.
+func inventoryCursor(encoded string) (family, id string, err error) {
+	if encoded == "" {
+		return "", "", nil
+	}
+	cursor := []string{}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if len(encoded) > 1024 || err != nil || json.Unmarshal(raw, &cursor) != nil {
+		return "", "", bad(msgInvalidInventoryCursor)
+	}
+	if len(cursor) != 2 || !slices.Contains([]string{"application", "candidate", "platform"}, cursor[0]) || len(cursor[1]) == 0 || len(cursor[1]) > 253 {
+		return "", "", bad(msgInvalidInventoryCursor)
+	}
+	return cursor[0], cursor[1], nil
+}
+
+type inventoryWebCatalog struct {
+	detection DetectionContent
+	metadata  []inventoryMetadata
+	hidden    []string
+	retention int
+}
+
+func readInventoryWebCatalog(ctx context.Context, tx pgx.Tx, org string) (inventoryWebCatalog, error) {
+	var out inventoryWebCatalog
+	muted, covered, err := discoveryExclusions(ctx, tx)
+	if err != nil {
+		return out, err
+	}
+	out.hidden = append(muted, covered...)
+	_, _, out.detection, err = currentDetection(ctx, tx)
+	if err != nil {
+		return out, err
+	}
+	for _, platform := range out.detection.KnownPlatforms {
+		for _, domain := range platform.Domains {
+			out.metadata = append(out.metadata, inventoryMetadata{domain, platform.Label, ""})
+		}
+	}
+	err = tx.QueryRow(ctx, "SELECT retention_days FROM settings WHERE organization_id=$1", org).Scan(&out.retention)
+	return out, err
+}
+
+func inventoryRowSources(local, web, native, globalPlatforms bool) []string {
+	sources := []string{inventoryEmptyRows}
+	if local {
+		sources = append(sources, inventoryLocalRows)
+	}
+	if native {
+		sources = append(sources, inventoryNativeRows())
+	}
+	if web {
+		if !globalPlatforms {
+			sources = append(sources, inventoryPlatformRows)
+		}
+		sources = append(sources, inventoryCandidateSearchRows())
+	}
+	return sources
+}
+
+func markPromotableCandidates(items []map[string]any, catalog DetectionContent) {
+	for _, item := range items {
+		if item["family"] == "candidate" {
+			domain, _ := item["id"].(string)
+			item["promotable"] = candidateInCatalog(catalog, domain)
+		}
+	}
+}
+
 func (a *App) inventorySearch(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	local := hasPermission(s.Permissions, permDiscoveryRead)
 	web := hasPermission(s.Permissions, permPolicyManage)
@@ -296,22 +387,9 @@ func (a *App) inventorySearch(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 	if err != nil {
 		return err
 	}
-	afterFamily, afterID := "", ""
-	cursor := []string{}
-	if encoded := r.URL.Query().Get("cursor"); encoded != "" {
-		raw, err := base64.RawURLEncoding.DecodeString(encoded)
-		if len(encoded) > 1024 || err != nil || json.Unmarshal(raw, &cursor) != nil {
-			return bad("Invalid inventory cursor.")
-		}
-		if len(cursor) == 0 {
-			return bad("Invalid inventory cursor.")
-		}
-	}
-	if len(cursor) > 0 {
-		if len(cursor) != 2 || !slices.Contains([]string{"application", "candidate", "platform"}, cursor[0]) || len(cursor[1]) == 0 || len(cursor[1]) > 253 {
-			return bad("Invalid inventory cursor.")
-		}
-		afterFamily, afterID = cursor[0], cursor[1]
+	afterFamily, afterID, err := inventoryCursor(r.URL.Query().Get("cursor"))
+	if err != nil {
+		return err
 	}
 	devices, global, err := a.inventorySearchNames(r, tx, s, f)
 	if err != nil {
@@ -330,47 +408,21 @@ func (a *App) inventorySearch(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 		}
 	}
 	nativeMetadata := inventoryNativeMetadata(s)
-	var webCatalog DetectionContent
-	hidden := []string{}
-	retention := 30
+	catalog := inventoryWebCatalog{hidden: []string{}, retention: 30}
 	if web {
-		muted, covered, err := discoveryExclusions(ctx, tx)
+		catalog, err = readInventoryWebCatalog(ctx, tx, s.OrganizationID)
 		if err != nil {
 			return err
 		}
-		hidden = append(muted, covered...)
-		_, _, webCatalog, err = currentDetection(ctx, tx)
-		if err != nil {
-			return err
-		}
-		for _, platform := range webCatalog.KnownPlatforms {
-			for _, domain := range platform.Domains {
-				nativeMetadata = append(nativeMetadata, inventoryMetadata{domain, platform.Label, ""})
-			}
-		}
-		if err := tx.QueryRow(ctx, "SELECT retention_days FROM settings WHERE organization_id=$1", s.OrganizationID).Scan(&retention); err != nil {
-			return err
-		}
+		nativeMetadata = append(nativeMetadata, catalog.metadata...)
 	}
-	retention = min(retention, 31)
+	hidden, retention := catalog.hidden, min(catalog.retention, 31)
 	metadata, err := inventoryApplicationMetadata(raw, nativeMetadata)
 	if err != nil {
 		return err
 	}
 	globalPlatforms := web && a.config.ProjectorRole != "" && retention <= 31 && len(f.values["device"]) == 0 && len(global) == 0
-	sources := []string{inventoryEmptyRows}
-	if local {
-		sources = append(sources, inventoryLocalRows)
-	}
-	if native {
-		sources = append(sources, inventoryNativeRows())
-	}
-	if web {
-		if !globalPlatforms {
-			sources = append(sources, inventoryPlatformRows)
-		}
-		sources = append(sources, inventoryCandidateSearchRows())
-	}
+	sources := inventoryRowSources(local, web, native, globalPlatforms)
 	localDetails := hasPermission(s.Permissions, permDevicesRead) && r.URL.Query().Get("identity") != "aliases"
 	args := []any{s.OrganizationID, metadata, hidden, retention, localDetails}
 	if globalPlatforms {
@@ -417,12 +469,7 @@ func (a *App) inventorySearch(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 		replyReadmodelPreparing(w)
 		return nil
 	}
-	for _, item := range out.Items {
-		if item["family"] == "candidate" {
-			domain, _ := item["id"].(string)
-			item["promotable"] = candidateInCatalog(webCatalog, domain)
-		}
-	}
+	markPromotableCandidates(out.Items, catalog.detection)
 	next := ""
 	if out.HasMore && len(out.Items) > 0 {
 		last := out.Items[len(out.Items)-1]

@@ -16,6 +16,29 @@ func TestDataReadDeploymentPagesAreComplete(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.a.console("GET /api/read-status-test", permOverviewRead, f.a.modelAccessStatus)
+	seen := walkDeploymentStatusPages(t, f)
+	requireHTTP(t, f.callAs("GET", "/api/read-status-test?after=%27%20OR%201%3D1", nil, f.owner, f.csrf, ""), 400)
+	if _, err := f.admin.Exec(ctx, `INSERT INTO privacy_settings(organization_id,configuration) VALUES($1,'{"aggregate_only":true,"k_anonymity":5}') ON CONFLICT(organization_id) DO UPDATE SET configuration=privacy_settings.configuration||excluded.configuration`, f.org); err != nil {
+		t.Fatal(err)
+	}
+	w := f.callAs("GET", "/api/read-status-test", nil, f.owner, f.csrf, "")
+	requireHTTP(t, w, 200)
+	var result map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if string(result["items"]) != "[]" || result["next"] != nil || strings.Contains(w.Body.String(), "Synthetic") {
+		t.Fatal("aggregate deployment leaked a device or cursor")
+	}
+	for cursor := range seen {
+		requireHTTP(t, f.callAs("GET", "/api/read-status-test?after="+cursor, nil, f.owner, f.csrf, ""), 400)
+		break
+	}
+}
+
+// Returns every continuation cursor the three pages handed out.
+func walkDeploymentStatusPages(t *testing.T, f *observabilityFixture) map[string]bool {
+	t.Helper()
 	path := "/api/read-status-test"
 	seen := map[string]bool{}
 	for page := 0; page < 3; page++ {
@@ -44,23 +67,7 @@ func TestDataReadDeploymentPagesAreComplete(t *testing.T) {
 			path = "/api/read-status-test?after=" + result.Next
 		}
 	}
-	requireHTTP(t, f.callAs("GET", "/api/read-status-test?after=%27%20OR%201%3D1", nil, f.owner, f.csrf, ""), 400)
-	if _, err := f.admin.Exec(ctx, `INSERT INTO privacy_settings(organization_id,configuration) VALUES($1,'{"aggregate_only":true,"k_anonymity":5}') ON CONFLICT(organization_id) DO UPDATE SET configuration=privacy_settings.configuration||excluded.configuration`, f.org); err != nil {
-		t.Fatal(err)
-	}
-	w := f.callAs("GET", "/api/read-status-test", nil, f.owner, f.csrf, "")
-	requireHTTP(t, w, 200)
-	var result map[string]json.RawMessage
-	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
-	if string(result["items"]) != "[]" || result["next"] != nil || strings.Contains(w.Body.String(), "Synthetic") {
-		t.Fatal("aggregate deployment leaked a device or cursor")
-	}
-	for cursor := range seen {
-		requireHTTP(t, f.callAs("GET", "/api/read-status-test?after="+cursor, nil, f.owner, f.csrf, ""), 400)
-		break
-	}
+	return seen
 }
 
 func TestDataReadModelReportsUseOneBatch(t *testing.T) {

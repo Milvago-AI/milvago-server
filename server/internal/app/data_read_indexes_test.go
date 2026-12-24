@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestDataReadIndexMigrationContract(t *testing.T) {
@@ -57,14 +59,7 @@ type readPlan struct {
 func TestDataReadPresenceIndexBudget(t *testing.T) {
 	f := newObservabilityFixture(t)
 	ctx := context.Background()
-	rows := 100000
-	if raw := os.Getenv("MILVAGO_PERFORMANCE_ROWS"); raw != "" {
-		value, err := strconv.Atoi(raw)
-		if err != nil || value < 100000 || value > 2000000 {
-			t.Fatal("performance fixture rows must be 100000..2000000")
-		}
-		rows = value
-	}
+	rows := presenceFixtureRows(t)
 	if _, err := f.admin.Exec(ctx, `INSERT INTO devices(organization_id,id,credential_hash,hostname,platform,version,status)
 	 SELECT $1,md5('presence-device-'||n)::uuid,decode(md5('presence-credential-'||n)||md5('presence-credential-'||n),'hex'),'Synthetic host '||n,'test','test','approved' FROM generate_series(1,10000)n`, f.org); err != nil {
 		t.Fatal(err)
@@ -132,32 +127,7 @@ func TestDataReadPresenceIndexBudget(t *testing.T) {
 	if err = json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
 		t.Fatalf("invalid plan: %v", err)
 	}
-	found := false
-	var scanned float64
-	var visit func(readPlan)
-	visit = func(node readPlan) {
-		if node.Relation == "shadow_events" || strings.HasPrefix(node.Relation, "shadow_events_") {
-			t.Logf("presence scan: type=%s rows=%.0f loops=%.0f heap=%d hits=%d reads=%d", node.Type, node.Rows, node.Loops, node.Heap, node.Hit, node.Read)
-			covering := node.Index == "shadow_events_presence_inventory"
-			if node.Index != "" && !covering {
-				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_inherits i ON i.inhrelid=c.oid WHERE c.relname=$1 AND n.nspname='milvago_storage' AND i.inhparent='public.shadow_events_presence_inventory'::regclass)`, node.Index).Scan(&covering); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if node.Type != "Index Only Scan" || !covering {
-				t.Errorf("unbounded presence scan: %s %s", node.Type, node.Index)
-			}
-			if node.Heap != 0 {
-				t.Errorf("vacuumed presence fixture fetched %d unrelated heap pages/tuples", node.Heap)
-			}
-			scanned += node.Rows * node.Loops
-			found = true
-		}
-		for _, child := range node.Children {
-			visit(child)
-		}
-	}
-	visit(plans[0].Plan)
+	found, scanned := inspectPresenceScans(t, tx, plans[0].Plan)
 	if !found {
 		t.Fatal("presence plan not inspected")
 	}
@@ -172,6 +142,65 @@ func TestDataReadPresenceIndexBudget(t *testing.T) {
 	if err = tx.QueryRow(ctx, candidateDomainsQuery, args...).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
+	groups := requirePresenceAggregates(t, raw, rows)
+	t.Logf("presence inventory: total=%d matched=%d groups=%d SQL=%.3fms pages=%d", rows, rows/16, groups, plans[0].Time, plans[0].Plan.Hit+plans[0].Plan.Read)
+	tx.Rollback(ctx)
+	verifyLargeDataReadEndpoints(t, f)
+}
+
+func presenceFixtureRows(t testing.TB) int {
+	t.Helper()
+	rows := 100000
+	if raw := os.Getenv("MILVAGO_PERFORMANCE_ROWS"); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 100000 || value > 2000000 {
+			t.Fatal("performance fixture rows must be 100000..2000000")
+		}
+		rows = value
+	}
+	return rows
+}
+
+func inspectPresenceScans(t testing.TB, tx pgx.Tx, root readPlan) (bool, float64) {
+	t.Helper()
+	found := false
+	var scanned float64
+	var visit func(readPlan)
+	visit = func(node readPlan) {
+		if node.Relation == "shadow_events" || strings.HasPrefix(node.Relation, "shadow_events_") {
+			requirePresenceIndexScan(t, tx, node)
+			scanned += node.Rows * node.Loops
+			found = true
+		}
+		for _, child := range node.Children {
+			visit(child)
+		}
+	}
+	visit(root)
+	return found, scanned
+}
+
+func requirePresenceIndexScan(t testing.TB, tx pgx.Tx, node readPlan) {
+	t.Helper()
+	ctx := context.Background()
+	t.Logf("presence scan: type=%s rows=%.0f loops=%.0f heap=%d hits=%d reads=%d", node.Type, node.Rows, node.Loops, node.Heap, node.Hit, node.Read)
+	covering := node.Index == "shadow_events_presence_inventory"
+	if node.Index != "" && !covering {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_inherits i ON i.inhrelid=c.oid WHERE c.relname=$1 AND n.nspname='milvago_storage' AND i.inhparent='public.shadow_events_presence_inventory'::regclass)`, node.Index).Scan(&covering); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if node.Type != "Index Only Scan" || !covering {
+		t.Errorf("unbounded presence scan: %s %s", node.Type, node.Index)
+	}
+	if node.Heap != 0 {
+		t.Errorf("vacuumed presence fixture fetched %d unrelated heap pages/tuples", node.Heap)
+	}
+}
+
+func requirePresenceAggregates(t testing.TB, raw []byte, rows int) int {
+	t.Helper()
+	var err error
 	var response struct {
 		Platforms []struct {
 			Provider string
@@ -211,7 +240,5 @@ func TestDataReadPresenceIndexBudget(t *testing.T) {
 			t.Fatalf("aggregate semantics changed for %s", row.Provider)
 		}
 	}
-	t.Logf("presence inventory: total=%d matched=%d groups=%d SQL=%.3fms pages=%d", rows, rows/16, len(want), plans[0].Time, plans[0].Plan.Hit+plans[0].Plan.Read)
-	tx.Rollback(ctx)
-	verifyLargeDataReadEndpoints(t, f)
+	return len(want)
 }

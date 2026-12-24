@@ -150,28 +150,7 @@ func (writer *discoveryLoadProfileWriter) Write(raw []byte) (int, error) {
 func discoveryLoadStaticGoroutines(raw string) string {
 	var output strings.Builder
 	for _, line := range strings.Split(raw, "\n") {
-		fields := strings.Fields(line)
-		text := ""
-		if len(fields) == 4 && fields[0] == "goroutine" && fields[1] == "profile:" && fields[2] == "total" {
-			if count, err := strconv.Atoi(fields[3]); err == nil && count >= 0 {
-				text = fmt.Sprintf("total=%d\n", count)
-			}
-		} else if len(fields) >= 3 && fields[1] == "@" {
-			if count, err := strconv.Atoi(fields[0]); err == nil && count >= 0 {
-				text = fmt.Sprintf("group=%d\n", count)
-			}
-		} else if len(fields) >= 3 && fields[0] == "#" && strings.HasPrefix(fields[1], "0x") {
-			symbol, _, _ := strings.Cut(fields[2], "+0x")
-			valid := len(symbol) > 0 && len(symbol) <= 200
-			for _, char := range symbol {
-				if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || strings.ContainsRune("/._*()[]{}-,", char)) {
-					valid = false
-				}
-			}
-			if valid {
-				text = symbol + "\n"
-			}
-		}
+		text := discoveryLoadStaticLine(strings.Fields(line))
 		if output.Len()+len(text) > discoveryLoadProfileLimit {
 			break
 		}
@@ -390,4 +369,36 @@ func TestDiscoveryLoadWALWaitEventsKeepStaticNames(t *testing.T) {
 	if discoveryLoadWaitEvent("WalSyntheticSecret") != "other" {
 		t.Fatal("unknown WAL wait escaped the static allowlist")
 	}
+}
+
+// Returns the static part of one profile line, or nothing.
+func discoveryLoadStaticLine(fields []string) string {
+	switch {
+	case len(fields) == 4 && fields[0] == "goroutine" && fields[1] == "profile:" && fields[2] == "total":
+		if count, err := strconv.Atoi(fields[3]); err == nil && count >= 0 {
+			return fmt.Sprintf("total=%d\n", count)
+		}
+	case len(fields) >= 3 && fields[1] == "@":
+		if count, err := strconv.Atoi(fields[0]); err == nil && count >= 0 {
+			return fmt.Sprintf("group=%d\n", count)
+		}
+	case len(fields) >= 3 && fields[0] == "#" && strings.HasPrefix(fields[1], "0x"):
+		symbol, _, _ := strings.Cut(fields[2], "+0x")
+		if discoveryLoadStaticSymbol(symbol) {
+			return symbol + "\n"
+		}
+	}
+	return ""
+}
+
+func discoveryLoadStaticSymbol(symbol string) bool {
+	if len(symbol) == 0 || len(symbol) > 200 {
+		return false
+	}
+	for _, char := range symbol {
+		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || strings.ContainsRune("/._*()[]{}-,", char)) {
+			return false
+		}
+	}
+	return true
 }

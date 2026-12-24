@@ -18,39 +18,46 @@ func withDefaultDLPDetectors(policy DLPPolicy) DLPPolicy {
 		{"source_code", "Source code"},
 	}
 	for _, item := range defaults {
-		found := false
-		for _, detector := range policy.Detectors {
-			var definition struct {
-				Kind     string `json:"kind"`
-				Category string `json:"category"`
-			}
-			_ = json.Unmarshal(detector.Definition, &definition)
-			category := definition.Category
-			if category == "social_id" {
-				category = "fr_nir"
-			}
-			if category == "ssn_us" {
-				category = "us_ssn"
-			}
-			if definition.Kind == "builtin" && category == item.category {
-				found = true
-				break
-			}
-		}
-		if found {
+		if hasBuiltinDLPDetector(policy.Detectors, item.category) {
 			continue
 		}
-		id := "builtin-" + item.category
-		used := map[string]bool{}
-		for _, detector := range policy.Detectors {
-			used[detector.ID] = true
-		}
-		for suffix := 2; used[id]; suffix++ {
-			id = "builtin-" + item.category + "-" + strconv.Itoa(suffix)
-		}
+		id := unusedDLPDetectorID(policy.Detectors, "builtin-"+item.category)
 		if len(policy.Detectors) < 256 {
 			policy.Detectors = append(policy.Detectors, DLPDetector{ID: id, Name: item.name, Definition: dlpJSON(map[string]string{"kind": "builtin", "category": item.category})})
 		}
 	}
 	return withDefaultMedicalDictionary(policy)
+}
+
+func hasBuiltinDLPDetector(detectors []DLPDetector, wanted string) bool {
+	for _, detector := range detectors {
+		var definition struct {
+			Kind     string `json:"kind"`
+			Category string `json:"category"`
+		}
+		_ = json.Unmarshal(detector.Definition, &definition)
+		category := definition.Category
+		if category == "social_id" {
+			category = "fr_nir"
+		}
+		if category == "ssn_us" {
+			category = "us_ssn"
+		}
+		if definition.Kind == "builtin" && category == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+func unusedDLPDetectorID(detectors []DLPDetector, base string) string {
+	used := map[string]bool{}
+	for _, detector := range detectors {
+		used[detector.ID] = true
+	}
+	id := base
+	for suffix := 2; used[id]; suffix++ {
+		id = base + "-" + strconv.Itoa(suffix)
+	}
+	return id
 }

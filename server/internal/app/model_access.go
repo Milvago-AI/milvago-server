@@ -350,75 +350,58 @@ func (a *App) modelStatusItems(r *http.Request, tx pgx.Tx, s *Session, devices [
 	return items, nil
 }
 
-func (a *App) modelAccessStatus(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	aggregate := requireIndividual(r) != nil
-	cursor := r.URL.Query().Get("after")
-	if cursor != "" && (!uuidPattern.MatchString(cursor) || aggregate) {
-		return bad("Invalid deployment cursor.")
+func modelStatusDevices(r *http.Request, tx pgx.Tx, cursor string) ([]modelStatusDevice, error) {
+	rows, e := tx.Query(r.Context(), `SELECT id,hostname_ciphertext,version,platform,kind,status FROM devices WHERE id>$1::uuid ORDER BY id LIMIT 101`, cursor)
+	if e != nil {
+		return nil, e
 	}
-	if cursor == "" {
-		cursor = "00000000-0000-0000-0000-000000000000"
+	defer rows.Close()
+	devices := []modelStatusDevice{}
+	for rows.Next() {
+		var d modelStatusDevice
+		if e = rows.Scan(&d.id, &d.host, &d.version, &d.platform, &d.kind, &d.status); e != nil {
+			return nil, e
+		}
+		devices = append(devices, d)
 	}
-	counts := map[string]map[string]any{}
-	for {
-		rows, e := tx.Query(r.Context(), `SELECT id,hostname_ciphertext,version,platform,kind,status FROM devices WHERE id>$1::uuid ORDER BY id LIMIT 101`, cursor)
-		if e != nil {
+	return devices, rows.Err()
+}
+
+func (a *App) nameModelStatusDevices(r *http.Request, s *Session, devices []modelStatusDevice) error {
+	for i := range devices {
+		d := &devices[i]
+		if !namesMachines(r, s) {
+			d.host = deviceAlias(d.id)
+			continue
+		}
+		var e error
+		if d.host, e = a.machineName(r, s.OrganizationID, d.id, d.host); e != nil {
 			return e
 		}
-		devices := []modelStatusDevice{}
-		for rows.Next() {
-			var d modelStatusDevice
-			if e = rows.Scan(&d.id, &d.host, &d.version, &d.platform, &d.kind, &d.status); e != nil {
-				rows.Close()
-				return e
-			}
-			devices = append(devices, d)
-		}
-		rows.Close()
-		if e = rows.Err(); e != nil {
-			return e
-		}
-		next := ""
-		if len(devices) > 100 {
-			next = devices[99].id
-			devices = devices[:100]
-		}
-		if !aggregate {
-			for i := range devices {
-				d := &devices[i]
-				if namesMachines(r, s) {
-					d.host, e = a.machineName(r, s.OrganizationID, d.id, d.host)
-					if e != nil {
-						return e
-					}
-				} else {
-					d.host = deviceAlias(d.id)
-				}
-			}
-		}
-		items, e := a.modelStatusItems(r, tx, s, devices)
-		if e != nil {
-			return e
-		}
-		if !aggregate {
-			reply(w, 200, map[string]any{"items": items, "next": next})
-			return nil
-		}
-		// Each device appears in one page only. Deduplicate each cell within that
-		// page, then sum the exact counts before applying K to the whole fleet.
-		for _, cell := range aggregateModelStatus(items, 0) {
-			key := cell["platform_id"].(string) + "\x00" + cell["channel"].(string) + "\x00" + cell["status"].(string)
-			if counts[key] == nil {
-				counts[key] = cell
-			} else {
-				counts[key]["devices"] = counts[key]["devices"].(int) + cell["devices"].(int)
-			}
-		}
-		if next == "" {
-			break
-		}
-		cursor = next
 	}
+	return nil
+}
+
+func (a *App) modelStatusPage(r *http.Request, tx pgx.Tx, s *Session, cursor string, named bool) ([]modelStatusItem, string, error) {
+	devices, e := modelStatusDevices(r, tx, cursor)
+	if e != nil {
+		return nil, "", e
+	}
+	next := ""
+	if len(devices) > 100 {
+		next = devices[99].id
+		devices = devices[:100]
+	}
+	if named {
+		if e = a.nameModelStatusDevices(r, s, devices); e != nil {
+			return nil, "", e
+		}
+	}
+	items, e := a.modelStatusItems(r, tx, s, devices)
+	return items, next, e
+}
+
+func visibleModelStatusCounts(r *http.Request, counts map[string]map[string]any) []map[string]any {
 	keys := []string{}
 	for key := range counts {
 		keys = append(keys, key)
@@ -430,6 +413,47 @@ func (a *App) modelAccessStatus(w http.ResponseWriter, r *http.Request, tx pgx.T
 			out = append(out, counts[key])
 		}
 	}
-	reply(w, 200, map[string]any{"items": []modelStatusItem{}, "counts": out})
+	return out
+}
+
+func addModelStatusCounts(counts map[string]map[string]any, items []modelStatusItem) {
+	for _, cell := range aggregateModelStatus(items, 0) {
+		key := cell["platform_id"].(string) + "\x00" + cell["channel"].(string) + "\x00" + cell["status"].(string)
+		if counts[key] == nil {
+			counts[key] = cell
+		} else {
+			counts[key]["devices"] = counts[key]["devices"].(int) + cell["devices"].(int)
+		}
+	}
+}
+
+func (a *App) modelAccessStatus(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	aggregate := requireIndividual(r) != nil
+	cursor := r.URL.Query().Get("after")
+	if cursor != "" && (!uuidPattern.MatchString(cursor) || aggregate) {
+		return bad("Invalid deployment cursor.")
+	}
+	if cursor == "" {
+		cursor = "00000000-0000-0000-0000-000000000000"
+	}
+	counts := map[string]map[string]any{}
+	for {
+		items, next, e := a.modelStatusPage(r, tx, s, cursor, !aggregate)
+		if e != nil {
+			return e
+		}
+		if !aggregate {
+			reply(w, 200, map[string]any{"items": items, "next": next})
+			return nil
+		}
+		// Each device appears in one page only. Deduplicate each cell within that
+		// page, then sum the exact counts before applying K to the whole fleet.
+		addModelStatusCounts(counts, items)
+		if next == "" {
+			break
+		}
+		cursor = next
+	}
+	reply(w, 200, map[string]any{"items": []modelStatusItem{}, "counts": visibleModelStatusCounts(r, counts)})
 	return nil
 }

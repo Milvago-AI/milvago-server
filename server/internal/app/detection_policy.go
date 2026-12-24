@@ -124,19 +124,7 @@ type detectionEventBatch struct {
 
 func (b *detectionEventBatch) authorize(ctx context.Context, tx pgx.Tx, v *V2Event) error {
 	if Edition == "community" {
-		// The model that answered is inventory and belongs to both editions: an
-		// administrator has to see what is actually used. Only the *decision* is
-		// Proprietary, and that is what the next three fields carry -- the platform a
-		// rule was evaluated for and why it refused. Clearing the model here left
-		// every Community record blank while the agent and the extension had already
-		// been corrected to report it (product decision, 2026-09-14).
-		v.InputTokens = nil
-		v.OutputTokens = nil
-		v.PlatformID = ""
-		// A blocked service, a refused file or a protected word is not a model decision: kept.
-		if _, kept := eventPolicyReasons[v.DecisionReason]; !kept {
-			v.DecisionReason = ""
-		}
+		withholdModelDecision(v)
 	}
 	if v.Source == "native" {
 		return nil
@@ -156,7 +144,7 @@ func (b *detectionEventBatch) authorize(ctx context.Context, tx pgx.Tx, v *V2Eve
 	// that Enterprise covers and Community does not.
 	for _, p := range cat.Providers {
 		if slices.Contains(p.Domains, host) {
-			if v.PlatformID != "" && v.PlatformID != p.ID {
+			if v.PlatformID != p.ID {
 				v.PlatformID = ""
 			}
 			return nil
@@ -172,6 +160,22 @@ func (b *detectionEventBatch) authorize(ctx context.Context, tx pgx.Tx, v *V2Eve
 	v.DecisionReason = ""
 	v.URL = ""
 	return nil
+}
+
+// The model that answered is inventory and belongs to both editions: an
+// administrator has to see what is actually used. Only the *decision* is
+// Proprietary, and that is what the next three fields carry -- the platform a
+// rule was evaluated for and why it refused. Clearing the model here left
+// every Community record blank while the agent and the extension had already
+// been corrected to report it (product decision, 2026-09-14).
+func withholdModelDecision(v *V2Event) {
+	v.InputTokens = nil
+	v.OutputTokens = nil
+	v.PlatformID = ""
+	// A blocked service, a refused file or a protected word is not a model decision: kept.
+	if _, kept := eventPolicyReasons[v.DecisionReason]; !kept {
+		v.DecisionReason = ""
+	}
 }
 
 func (b *detectionEventBatch) authorizePresence(ctx context.Context, tx pgx.Tx, v *V2Event, platform string) error {

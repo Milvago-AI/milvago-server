@@ -102,76 +102,92 @@ func discoveryLoadPayloadFixture(dnsHints, escaped bool) (entities, matches, que
 func TestDiscoveryLoadReportTemplateExactBytesAndIsolation(t *testing.T) {
 	for _, dns := range []bool{false, true} {
 		for _, escaped := range []bool{false, true} {
-			entities, matches, queries := discoveryLoadPayloadFixture(dns, escaped)
-			template, err := newDiscoveryLoadReportTemplate(entities, matches, queries)
-			if err != nil {
-				t.Fatal("template preparation failed")
-			}
-			for _, values := range [][3]int64{{0, 0, 0}, {73, 1760000000123, 1700000037}, {9223372036854775807, -9223372036854775808, -1}} {
-				expected, err := json.Marshal(discoveryLoadReportBody(entities, matches, queries, values[0], values[1], values[2]))
-				if err != nil {
-					t.Fatal("legacy report encoding failed")
-				}
-				actual := template.encode(values[0], values[1], values[2])
-				if !bytes.Equal(actual, expected) {
-					t.Fatal("report HTTP bytes changed")
-				}
-				var decoded struct {
-					Sequence int64             `json:"sequence"`
-					Revision int64             `json:"settings_revision"`
-					Observed int64             `json:"observed_at"`
-					Entities []json.RawMessage `json:"entities"`
-					Result   struct {
-						Facts   int `json:"evaluated_facts"`
-						Matches []struct {
-							Evidence []struct {
-								Observed int64 `json:"observed_at"`
-							} `json:"evidence"`
-						} `json:"identifications"`
-						Queries []json.RawMessage `json:"queries"`
-					} `json:"result"`
-				}
-				entityCount, queryCount := 100, 0
-				if dns {
-					entityCount, queryCount = 101, 4
-				}
-				if json.Unmarshal(actual, &decoded) != nil || decoded.Sequence != values[1] || decoded.Revision != values[0] || decoded.Observed != values[2] || len(decoded.Entities) != entityCount || decoded.Result.Facts != 100 || len(decoded.Result.Matches) != 100 || len(decoded.Result.Queries) != queryCount {
-					t.Fatal("fixture report semantics changed")
-				}
-				for _, match := range decoded.Result.Matches {
-					if len(match.Evidence) != 1 || match.Evidence[0].Observed != 1700000000 {
-						t.Fatal("immutable fact timestamp changed")
-					}
-				}
-				actual[0] = '['
-				if !bytes.Equal(template.encode(values[0], values[1], values[2]), expected) {
-					t.Fatal("request bytes alias immutable fragments")
-				}
-			}
-			before, _ := json.Marshal(discoveryLoadReportBody(entities, matches, queries, 7, 8, 9))
-			var workers sync.WaitGroup
-			bad := make(chan bool, 32)
-			for index := 0; index < 32; index++ {
-				workers.Add(1)
-				go func(sequence int64) {
-					defer workers.Done()
-					expected, err := json.Marshal(discoveryLoadReportBody(entities, matches, queries, 73, sequence, 1700000037))
-					actual := template.encode(73, sequence, 1700000037)
-					bad <- err != nil || !bytes.Equal(actual, expected)
-					actual[0] = '['
-				}(int64(index))
-			}
-			workers.Wait()
-			close(bad)
-			for failure := range bad {
-				if failure {
-					t.Fatal("concurrent report encoding changed bytes")
-				}
-			}
-			after, _ := json.Marshal(discoveryLoadReportBody(entities, matches, queries, 7, 8, 9))
-			if !bytes.Equal(before, after) {
-				t.Fatal("fixture input arrays mutated")
-			}
+			verifyDiscoveryLoadReportTemplate(t, dns, escaped)
+		}
+	}
+}
+
+func verifyDiscoveryLoadReportTemplate(t testing.TB, dns, escaped bool) {
+	t.Helper()
+	entities, matches, queries := discoveryLoadPayloadFixture(dns, escaped)
+	template, err := newDiscoveryLoadReportTemplate(entities, matches, queries)
+	if err != nil {
+		t.Fatal("template preparation failed")
+	}
+	for _, values := range [][3]int64{{0, 0, 0}, {73, 1760000000123, 1700000037}, {9223372036854775807, -9223372036854775808, -1}} {
+		expected, err := json.Marshal(discoveryLoadReportBody(entities, matches, queries, values[0], values[1], values[2]))
+		if err != nil {
+			t.Fatal("legacy report encoding failed")
+		}
+		actual := template.encode(values[0], values[1], values[2])
+		if !bytes.Equal(actual, expected) {
+			t.Fatal("report HTTP bytes changed")
+		}
+		requireDiscoveryLoadReportSemantics(t, actual, values, dns)
+		actual[0] = '['
+		if !bytes.Equal(template.encode(values[0], values[1], values[2]), expected) {
+			t.Fatal("request bytes alias immutable fragments")
+		}
+	}
+	before, _ := json.Marshal(discoveryLoadReportBody(entities, matches, queries, 7, 8, 9))
+	requireConcurrentDiscoveryLoadEncoding(t, template, entities, matches, queries)
+	after, _ := json.Marshal(discoveryLoadReportBody(entities, matches, queries, 7, 8, 9))
+	if !bytes.Equal(before, after) {
+		t.Fatal("fixture input arrays mutated")
+	}
+}
+
+// values are revision, sequence and observed, in the order the body builder takes them.
+func requireDiscoveryLoadReportSemantics(t testing.TB, actual []byte, values [3]int64, dns bool) {
+	t.Helper()
+	var decoded struct {
+		Sequence int64             `json:"sequence"`
+		Revision int64             `json:"settings_revision"`
+		Observed int64             `json:"observed_at"`
+		Entities []json.RawMessage `json:"entities"`
+		Result   struct {
+			Facts   int `json:"evaluated_facts"`
+			Matches []struct {
+				Evidence []struct {
+					Observed int64 `json:"observed_at"`
+				} `json:"evidence"`
+			} `json:"identifications"`
+			Queries []json.RawMessage `json:"queries"`
+		} `json:"result"`
+	}
+	entityCount, queryCount := 100, 0
+	if dns {
+		entityCount, queryCount = 101, 4
+	}
+	if json.Unmarshal(actual, &decoded) != nil || decoded.Sequence != values[1] || decoded.Revision != values[0] || decoded.Observed != values[2] || len(decoded.Entities) != entityCount || decoded.Result.Facts != 100 || len(decoded.Result.Matches) != 100 || len(decoded.Result.Queries) != queryCount {
+		t.Fatal("fixture report semantics changed")
+	}
+	for _, match := range decoded.Result.Matches {
+		if len(match.Evidence) != 1 || match.Evidence[0].Observed != 1700000000 {
+			t.Fatal("immutable fact timestamp changed")
+		}
+	}
+}
+
+func requireConcurrentDiscoveryLoadEncoding(t testing.TB, template discoveryLoadReportTemplate, entities, matches, queries []any) {
+	t.Helper()
+	var workers sync.WaitGroup
+	bad := make(chan bool, 32)
+	for index := 0; index < 32; index++ {
+		workers.Add(1)
+		go func(sequence int64) {
+			defer workers.Done()
+			expected, err := json.Marshal(discoveryLoadReportBody(entities, matches, queries, 73, sequence, 1700000037))
+			actual := template.encode(73, sequence, 1700000037)
+			bad <- err != nil || !bytes.Equal(actual, expected)
+			actual[0] = '['
+		}(int64(index))
+	}
+	workers.Wait()
+	close(bad)
+	for failure := range bad {
+		if failure {
+			t.Fatal("concurrent report encoding changed bytes")
 		}
 	}
 }
@@ -195,27 +211,32 @@ func BenchmarkDiscoveryLoadReportEncoding(b *testing.B) {
 		if !bytes.Equal(expected, template.encode(73, 1700000000123, 1700000037)) {
 			b.Fatal("encoder differential failed")
 		}
-		b.Run(name+"/legacy", func(b *testing.B) {
-			b.ReportAllocs()
-			b.SetBytes(int64(len(expected)))
-			for index := 0; index < b.N; index++ {
-				raw, err := json.Marshal(discoveryLoadReportBody(entities, matches, queries, 73, 1700000000123+int64(index), 1700000037))
-				if err != nil || len(raw) == 0 {
-					b.Fatal("legacy encoding failed")
-				}
-				discoveryLoadPayloadBenchmarkSink = raw
-			}
-		})
-		b.Run(name+"/immutable", func(b *testing.B) {
-			b.ReportAllocs()
-			b.SetBytes(int64(len(expected)))
-			for index := 0; index < b.N; index++ {
-				raw := template.encode(73, 1700000000123+int64(index), 1700000037)
-				if len(raw) == 0 {
-					b.Fatal("immutable encoding failed")
-				}
-				discoveryLoadPayloadBenchmarkSink = raw
-			}
-		})
+		benchmarkDiscoveryLoadEncoders(b, name, template, expected, entities, matches, queries)
 	}
+}
+
+func benchmarkDiscoveryLoadEncoders(b *testing.B, name string, template discoveryLoadReportTemplate, expected []byte, entities, matches, queries []any) {
+	b.Helper()
+	b.Run(name+"/legacy", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(expected)))
+		for index := 0; index < b.N; index++ {
+			raw, err := json.Marshal(discoveryLoadReportBody(entities, matches, queries, 73, 1700000000123+int64(index), 1700000037))
+			if err != nil || len(raw) == 0 {
+				b.Fatal("legacy encoding failed")
+			}
+			discoveryLoadPayloadBenchmarkSink = raw
+		}
+	})
+	b.Run(name+"/immutable", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(expected)))
+		for index := 0; index < b.N; index++ {
+			raw := template.encode(73, 1700000000123+int64(index), 1700000037)
+			if len(raw) == 0 {
+				b.Fatal("immutable encoding failed")
+			}
+			discoveryLoadPayloadBenchmarkSink = raw
+		}
+	})
 }

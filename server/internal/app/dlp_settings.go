@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	_ "embed"
+	_ "embed" // Required by the go:embed directives.
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -37,15 +37,15 @@ func initializeDLP(ctx context.Context, tx pgx.Tx, role string) error {
 }
 
 func (a *App) registerDLPRoutes() {
-	a.console("GET /api/dlp/settings", "dlp.read", a.dlpSettings)
+	a.console("GET /api/dlp/settings", permDLPRead, a.dlpSettings)
 	a.console("PUT /api/dlp/settings", "dlp.publish", a.putDLPSettings)
 	for _, scope := range []string{"groups", "devices"} {
-		a.console("GET /api/"+scope+"/{id}/dlp", "dlp.read", a.dlpSettings)
+		a.console("GET /api/"+scope+"/{id}/dlp", permDLPRead, a.dlpSettings)
 		a.console("PUT /api/"+scope+"/{id}/dlp", "dlp.publish", a.putDLPSettings)
 	}
-	a.console("POST /api/dlp/compile", "dlp.manage", a.compileDLP)
-	a.console("POST /api/dlp/evaluate", "dlp.manage", a.evaluateDLP)
-	a.console("GET /api/dlp/status", "dlp.read", a.dlpStatus)
+	a.console("POST /api/dlp/compile", permDLPManage, a.compileDLP)
+	a.console("POST /api/dlp/evaluate", permDLPManage, a.evaluateDLP)
+	a.console("GET /api/dlp/status", permDLPRead, a.dlpStatus)
 	a.console("GET /api/dlp/decisions", "dlp.decisions.read", a.dlpDecisions)
 }
 
@@ -118,93 +118,23 @@ func (a *App) readDLPResolved(ctx context.Context, tx pgx.Tx, org, domain, kind,
 		return DLPSettings{}, bad("DLP inheritance is too deep.")
 	}
 	out := DLPSettings{ScopeOptions: dlpScopeOptions(), Policy: defaultDLP(domain), Capabilities: map[string]bool{"native": Edition == "commercial", "mcp": Edition == "commercial", "builtins": Edition == "commercial", "patterns": true, "classification": Edition == "commercial"}}
-	var group *string
-	if kind != "organization" {
-		var found bool
-		if kind == "device" {
-			if err := tx.QueryRow(ctx, `SELECT group_id FROM devices WHERE id=$1`, id).Scan(&group); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return out, apiError{404, "not_found", "DLP scope not found."}
-				}
-				return out, err
-			}
-			out.deviceGroup = group
-		} else {
-			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM device_groups WHERE id=$1)`, id).Scan(&found); err != nil {
-				return out, err
-			}
-			if !found {
-				return out, apiError{404, "not_found", "DLP scope not found."}
-			}
-		}
+	var err error
+	if out.deviceGroup, err = requireDLPScope(ctx, tx, kind, id); err != nil {
+		return out, err
 	}
 	var raw []byte
 	var inherited bool
 	var localRevision int64
-	err := tx.QueryRow(ctx, `SELECT revision,policy,inherited FROM dlp_settings WHERE domain=$1 AND scope_kind=$2 AND scope_id=$3`, domain, kind, id).Scan(&localRevision, &raw, &inherited)
+	err = tx.QueryRow(ctx, `SELECT revision,policy,inherited FROM dlp_settings WHERE domain=$1 AND scope_kind=$2 AND scope_id=$3`, domain, kind, id).Scan(&localRevision, &raw, &inherited)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return out, err
 	}
+	out.Revision = localRevision
 	if err == nil && !inherited {
-		if json.Unmarshal(raw, &out.Policy) != nil {
-			return out, errors.New("stored DLP policy is invalid")
-		}
-		out.Policy = withDefaultDLPDetectors(out.Policy)
-		out.DefaultRuleIDs, err = readDLPDefaultRules(ctx, tx, domain, kind, id)
-		if err != nil {
-			return out, err
-		}
-		out.Revision = localRevision
-		out.Fingerprint = dlpFingerprint(out.Policy)
-		return out, nil
+		return storedDLP(ctx, tx, dlpScopeKey{domain, kind, id}, raw, out)
 	}
 	if kind != "organization" {
-		parentKind, parentID := "organization", org
-		if group != nil {
-			parentKind, parentID = "group", *group
-		}
-		parent, e := a.readDLP(ctx, tx, org, domain, parentKind, parentID, depth+1)
-		if e != nil {
-			return out, e
-		}
-		// Preserve legacy section overrides until this scope explicitly adopts its DLP policy.
-		if errors.Is(err, pgx.ErrNoRows) && domain == "endpoint" {
-			var overridden bool
-			query := `SELECT EXISTS(SELECT 1 FROM shadow_group_overrides WHERE group_id=$1 AND configuration ?| ARRAY['protection','privacy'])`
-			if kind == "device" {
-				query = `SELECT EXISTS(SELECT 1 FROM shadow_device_overrides WHERE device_id=$1 AND configuration ?| ARRAY['protection','privacy'])`
-			}
-			if e = tx.QueryRow(ctx, query, id).Scan(&overridden); e != nil {
-				return out, e
-			}
-			if overridden {
-				var legacy ShadowSettings
-				if kind == "device" {
-					legacy, e = a.effectiveShadow(ctx, tx, org, id)
-				} else {
-					legacy, e = a.groupShadow(ctx, tx, org, id)
-				}
-				if e != nil {
-					return out, e
-				}
-				migrated := migrateLegacyDLP(legacy.Config)
-				out.Policy, e = previewDLPTemplates(ctx, tx, org, migrated)
-				if e != nil {
-					return out, e
-				}
-				out.DefaultRuleIDs = defaultDLPTemplateIDs(out.Policy)
-				migrated = out.Policy
-				out.Fingerprint = dlpFingerprint(migrated)
-				out.Revision = max(localRevision, legacy.Revision)
-				out.Inherited = false
-				out.InheritedFrom = "legacy:" + kind + ":" + id
-				return out, nil
-			}
-		}
-		parent.Inherited, parent.InheritedFrom = true, parentKind+":"+parentID
-		parent.deviceGroup = group
-		parent.Revision = max(parent.Revision, localRevision)
-		return parent, nil
+		return a.inheritDLP(ctx, tx, org, dlpScopeKey{domain, kind, id}, depth, out, errors.Is(err, pgx.ErrNoRows))
 	}
 	if inherited && Edition == "commercial" {
 		var parent *string
@@ -212,37 +142,147 @@ func (a *App) readDLPResolved(ctx context.Context, tx pgx.Tx, org, domain, kind,
 			return out, err
 		}
 		if parent != nil {
-			if _, err = tx.Exec(ctx, sqlSetOrganizationContext, *parent); err != nil {
-				return out, err
-			}
-			value, e := a.readDLP(ctx, tx, *parent, domain, "organization", *parent, depth+1)
-			_, restore := tx.Exec(ctx, sqlSetOrganizationContext, org)
-			if e != nil {
-				return out, e
-			}
-			if restore != nil {
-				return out, restore
-			}
-			value.Inherited, value.InheritedFrom = true, "organization:"+*parent
-			value.Revision = max(value.Revision, localRevision)
-			return value, nil
+			return a.parentOrganizationDLP(ctx, tx, org, *parent, domain, depth, out)
 		}
 	}
-	out.Revision = localRevision
+	return a.defaultOrganizationDLP(ctx, tx, org, domain, out)
+}
+
+func storedDLP(ctx context.Context, tx pgx.Tx, scope dlpScopeKey, raw []byte, out DLPSettings) (DLPSettings, error) {
+	if json.Unmarshal(raw, &out.Policy) != nil {
+		return out, errors.New("stored DLP policy is invalid")
+	}
+	out.Policy = withDefaultDLPDetectors(out.Policy)
+	var err error
+	out.DefaultRuleIDs, err = readDLPDefaultRules(ctx, tx, scope.domain, scope.kind, scope.id)
+	if err != nil {
+		return out, err
+	}
+	out.Fingerprint = dlpFingerprint(out.Policy)
+	return out, nil
+}
+
+// defaultOrganizationDLP derives the policy of an organization that stored none.
+func (a *App) defaultOrganizationDLP(ctx context.Context, tx pgx.Tx, org, domain string, out DLPSettings) (DLPSettings, error) {
 	if domain == "endpoint" {
-		legacy, e := a.readShadow(ctx, tx, org, 0)
-		if e != nil {
-			return out, e
+		legacy, err := a.readShadow(ctx, tx, org, 0)
+		if err != nil {
+			return out, err
 		}
-		out.Policy, e = previewDLPTemplates(ctx, tx, org, migrateLegacyDLP(legacy.Config))
-		if e != nil {
-			return out, e
+		out.Policy, err = previewDLPTemplates(ctx, tx, org, migrateLegacyDLP(legacy.Config))
+		if err != nil {
+			return out, err
 		}
 		out.Revision = max(out.Revision, legacy.Revision)
 	}
 	out.DefaultRuleIDs = defaultDLPTemplateIDs(out.Policy)
 	out.Fingerprint = dlpFingerprint(out.Policy)
 	return out, nil
+}
+
+// requireDLPScope checks that the device or group exists, and returns the group a
+// device belongs to.
+func requireDLPScope(ctx context.Context, tx pgx.Tx, kind, id string) (*string, error) {
+	missing := apiError{404, "not_found", "DLP scope not found."}
+	switch kind {
+	case "organization":
+		return nil, nil
+	case "device":
+		var group *string
+		err := tx.QueryRow(ctx, `SELECT group_id FROM devices WHERE id=$1`, id).Scan(&group)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, missing
+		}
+		return group, err
+	default:
+		var found bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM device_groups WHERE id=$1)`, id).Scan(&found); err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, missing
+		}
+		return nil, nil
+	}
+}
+
+// inheritDLP resolves a group or device that stores no policy of its own. out carries
+// the defaults, the device's group and the local revision; unset means no stored row.
+func (a *App) inheritDLP(ctx context.Context, tx pgx.Tx, org string, scope dlpScopeKey, depth int, out DLPSettings, unset bool) (DLPSettings, error) {
+	parentKind, parentID := "organization", org
+	if out.deviceGroup != nil {
+		parentKind, parentID = "group", *out.deviceGroup
+	}
+	parent, err := a.readDLP(ctx, tx, org, scope.domain, parentKind, parentID, depth+1)
+	if err != nil {
+		return out, err
+	}
+	// Preserve legacy section overrides until this scope explicitly adopts its DLP policy.
+	if unset && scope.domain == "endpoint" {
+		overridden, err := hasLegacyDLPOverride(ctx, tx, scope)
+		if err != nil {
+			return out, err
+		}
+		if overridden {
+			return a.legacyOverrideDLP(ctx, tx, org, scope, out)
+		}
+	}
+	parent.Inherited, parent.InheritedFrom = true, parentKind+":"+parentID
+	parent.deviceGroup = out.deviceGroup
+	parent.Revision = max(parent.Revision, out.Revision)
+	return parent, nil
+}
+
+func hasLegacyDLPOverride(ctx context.Context, tx pgx.Tx, scope dlpScopeKey) (bool, error) {
+	query := `SELECT EXISTS(SELECT 1 FROM shadow_group_overrides WHERE group_id=$1 AND configuration ?| ARRAY['protection','privacy'])`
+	if scope.kind == "device" {
+		query = `SELECT EXISTS(SELECT 1 FROM shadow_device_overrides WHERE device_id=$1 AND configuration ?| ARRAY['protection','privacy'])`
+	}
+	var overridden bool
+	err := tx.QueryRow(ctx, query, scope.id).Scan(&overridden)
+	return overridden, err
+}
+
+func (a *App) legacyOverrideDLP(ctx context.Context, tx pgx.Tx, org string, scope dlpScopeKey, out DLPSettings) (DLPSettings, error) {
+	var legacy ShadowSettings
+	var err error
+	if scope.kind == "device" {
+		legacy, err = a.effectiveShadow(ctx, tx, org, scope.id)
+	} else {
+		legacy, err = a.groupShadow(ctx, tx, org, scope.id)
+	}
+	if err != nil {
+		return out, err
+	}
+	out.Policy, err = previewDLPTemplates(ctx, tx, org, migrateLegacyDLP(legacy.Config))
+	if err != nil {
+		return out, err
+	}
+	out.DefaultRuleIDs = defaultDLPTemplateIDs(out.Policy)
+	out.Fingerprint = dlpFingerprint(out.Policy)
+	out.Revision = max(out.Revision, legacy.Revision)
+	out.Inherited = false
+	out.InheritedFrom = "legacy:" + scope.kind + ":" + scope.id
+	return out, nil
+}
+
+// parentOrganizationDLP reads the parent's policy under the parent's tenant context and
+// always restores the current one, even when that read fails.
+func (a *App) parentOrganizationDLP(ctx context.Context, tx pgx.Tx, org, parent, domain string, depth int, out DLPSettings) (DLPSettings, error) {
+	if _, err := tx.Exec(ctx, sqlSetOrganizationContext, parent); err != nil {
+		return out, err
+	}
+	value, err := a.readDLP(ctx, tx, parent, domain, "organization", parent, depth+1)
+	_, restore := tx.Exec(ctx, sqlSetOrganizationContext, org)
+	if err != nil {
+		return out, err
+	}
+	if restore != nil {
+		return out, restore
+	}
+	value.Inherited, value.InheritedFrom = true, "organization:"+parent
+	value.Revision = max(value.Revision, out.Revision)
+	return value, nil
 }
 
 func (a *App) dlpSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
@@ -257,6 +297,37 @@ func (a *App) dlpSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	reply(w, 200, out)
 	return nil
 }
+
+func dlpExpressionNeedsEnterprise(value any) bool {
+	switch item := value.(type) {
+	case map[string]any:
+		if dlpFieldNeedsEnterprise(item) {
+			return true
+		}
+		for _, v := range item {
+			if dlpExpressionNeedsEnterprise(v) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(item, dlpExpressionNeedsEnterprise)
+	}
+	return false
+}
+
+func dlpFieldNeedsEnterprise(item map[string]any) bool {
+	switch item["field"] {
+	case "model", "client_id":
+		return true
+	case "channel":
+		values, _ := item["values"].([]any)
+		return dlpEnterpriseChannel(item["value"]) || slices.ContainsFunc(values, dlpEnterpriseChannel)
+	default:
+		return false
+	}
+}
+
+func dlpEnterpriseChannel(value any) bool { return value == "native" || value == "mcp" }
 
 func validateDLPEdition(policy DLPPolicy) error {
 	if Edition == "commercial" {
@@ -280,40 +351,7 @@ func validateDLPEdition(policy DLPPolicy) error {
 			if json.Unmarshal(expression, &value) != nil {
 				return bad("Invalid DLP expression.")
 			}
-			var inspect func(any) bool
-			inspect = func(value any) bool {
-				switch item := value.(type) {
-				case map[string]any:
-					if field, _ := item["field"].(string); field == "model" || field == "client_id" {
-						return true
-					}
-					if field, _ := item["field"].(string); field == "channel" {
-						if v, _ := item["value"].(string); v == "native" || v == "mcp" {
-							return true
-						}
-						if values, ok := item["values"].([]any); ok {
-							for _, v := range values {
-								if v == "native" || v == "mcp" {
-									return true
-								}
-							}
-						}
-					}
-					for _, v := range item {
-						if inspect(v) {
-							return true
-						}
-					}
-				case []any:
-					for _, v := range item {
-						if inspect(v) {
-							return true
-						}
-					}
-				}
-				return false
-			}
-			if inspect(value) {
+			if dlpExpressionNeedsEnterprise(value) {
 				return apiError{409, "capability_unavailable", "This DLP scope requires the Enterprise edition."}
 			}
 		}
@@ -367,7 +405,7 @@ func newActiveDLP(old, next DLPPolicy) bool {
 }
 
 func (a *App) putDLPSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	if !hasPermission(s.Permissions, "dlp.manage") || !hasPermission(s.Permissions, "dlp.read") {
+	if !hasPermission(s.Permissions, permDLPManage) || !hasPermission(s.Permissions, permDLPRead) {
 		return forbidden()
 	}
 	var body dlpUpdate
@@ -376,6 +414,144 @@ func (a *App) putDLPSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, 
 	}
 	return a.applyDLPUpdate(w, r, tx, s, body)
 }
+
+func requireParentOrganization(ctx context.Context, tx pgx.Tx, org string) error {
+	missing := bad("This organization has no parent.")
+	if Edition != "commercial" {
+		return missing
+	}
+	var hasParent bool
+	if err := tx.QueryRow(ctx, `SELECT parent_id IS NOT NULL FROM organizations WHERE id=$1`, org).Scan(&hasParent); err != nil {
+		return err
+	}
+	if !hasParent {
+		return missing
+	}
+	return nil
+}
+
+// normalizeDLPRuleTargets lowercases the rule targets in place, and returns the groups
+// and devices they name.
+func normalizeDLPRuleTargets(rules []DLPRule) (groups, devices map[string]bool) {
+	groups, devices = map[string]bool{}, map[string]bool{}
+	for _, rule := range rules {
+		target := rule.Application
+		if target == nil || target.Kind == "organization" {
+			continue
+		}
+		target.ID = strings.ToLower(target.ID)
+		for index, id := range target.IDs {
+			target.IDs[index] = strings.ToLower(id)
+		}
+		selected := devices
+		if target.Kind == "group" || target.Kind == "groups" {
+			selected = groups
+		}
+		for _, id := range dlpApplicationIDs(target) {
+			selected[id] = true
+		}
+	}
+	return groups, devices
+}
+
+func requireDLPRuleTargets(ctx context.Context, tx pgx.Tx, groups, devices map[string]bool) error {
+	for _, selection := range []struct {
+		table string
+		ids   map[string]bool
+	}{{"device_groups", groups}, {"devices", devices}} {
+		if len(selection.ids) == 0 {
+			continue
+		}
+		ids := make([]string, 0, len(selection.ids))
+		for id := range selection.ids {
+			ids = append(ids, id)
+		}
+		var found int
+		if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+selection.table+" WHERE id::text=ANY($1::text[])", ids).Scan(&found); err != nil {
+			return err
+		}
+		if found != len(ids) {
+			return apiError{404, "dlp_application_not_found", "One or more rule targets are unavailable in this organization."}
+		}
+	}
+	return nil
+}
+
+// reviseDLPRules sets in place the revision of each rule of next, one above the stored
+// one when the rule or a detector changed.
+func reviseDLPRules(old, next DLPPolicy) error {
+	oldDetectors, _ := canonicalDLPJSON(dlpJSON(old.Detectors))
+	nextDetectors, _ := canonicalDLPJSON(dlpJSON(next.Detectors))
+	detectorsChanged := !bytes.Equal(oldDetectors, nextDetectors)
+	for index := range next.Rules {
+		rule := &next.Rules[index]
+		stored := slices.IndexFunc(old.Rules, func(previous DLPRule) bool { return previous.ID == rule.ID })
+		if stored < 0 {
+			rule.Revision = 1
+			continue
+		}
+		previous := old.Rules[stored]
+		expected := previous.Revision
+		if detectorsChanged || dlpRuleBehavior(previous) != dlpRuleBehavior(*rule) || previous.Name != rule.Name || previous.Message != rule.Message {
+			expected++
+		}
+		if rule.Revision != previous.Revision && rule.Revision != expected {
+			return bad("Invalid rule revision.")
+		}
+		rule.Revision = expected
+	}
+	return nil
+}
+
+// dlpTargetsLack reports whether a targeted device meets the condition, a fixed SQL
+// predicate that describes a missing capability.
+func dlpTargetsLack(ctx context.Context, tx pgx.Tx, condition, kind, id string, policy DLPPolicy) (bool, error) {
+	var incompatible bool
+	scope, args := dlpTargetDevicePredicate(kind, id, policy)
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM devices WHERE status<>'revoked' AND `+condition+scope+`)`, args...).Scan(&incompatible)
+	return incompatible, err
+}
+
+// requireDLPActivationTargets refuses an activation that targeted agents cannot apply.
+func requireDLPActivationTargets(ctx context.Context, tx pgx.Tx, kind, id string, policy DLPPolicy) error {
+	incompatible, err := dlpTargetsLack(ctx, tx, `NOT (capabilities ? 'dlp-v1')`, kind, id, policy)
+	if err != nil {
+		return err
+	}
+	if incompatible {
+		return apiError{409, "dlp_update_required", "Update the targeted agents before activating this protection."}
+	}
+	if dlpHasConfirmation(policy, true) {
+		// Confirmation and contextual dictionaries have independent support.
+		incompatible, err = dlpTargetsLack(ctx, tx, `NOT (capabilities ? 'dlp-confirm-v1')`, kind, id, dlpConfirmationPolicy(policy))
+		if err != nil {
+			return err
+		}
+		if incompatible {
+			return apiError{409, "dlp_confirmation_update_required", "Update the targeted agents before requiring confirmation. Older agents keep affected sends blocked."}
+		}
+	}
+	if err = requireDLPContextTargets(ctx, tx, kind, id, policy); err != nil {
+		return err
+	}
+	return requireNativeDLPTargets(ctx, tx, kind, id, policy)
+}
+
+func requireNativeDLPTargets(ctx context.Context, tx pgx.Tx, kind, id string, policy DLPPolicy) error {
+	nativePolicy, err := nativeDLPProtection(ctx, policy)
+	if err != nil || len(nativePolicy.Rules) == 0 {
+		return err
+	}
+	incompatible, err := dlpTargetsLack(ctx, tx, `kind='native' AND NOT (capabilities ? 'dlp-native-v1')`, kind, id, nativePolicy)
+	if err != nil {
+		return err
+	}
+	if incompatible {
+		return apiError{409, "dlp_native_unqualified", "Native prevention is not qualified for these installations. Use simulation until their control component is qualified."}
+	}
+	return nil
+}
+
 func (a *App) applyDLPUpdate(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session, body dlpUpdate) error {
 
 	domain, kind, id, err := dlpScope(r, s)
@@ -406,7 +582,7 @@ func (a *App) applyDLPUpdate(w http.ResponseWriter, r *http.Request, tx pgx.Tx, 
 	}
 	var defaultIDs []string
 	var preserveLocal bool
-	body.Policy, defaultIDs, preserveLocal, err = protectDLPDefaultRules(r.Context(), tx, domain, kind, id, old, body.Policy, body.Inherited)
+	body.Policy, defaultIDs, preserveLocal, err = protectDLPDefaultRules(r.Context(), tx, dlpScopeKey{domain, kind, id}, old, body.Policy, body.Inherited)
 	if err != nil {
 		return err
 	}
@@ -416,86 +592,24 @@ func (a *App) applyDLPUpdate(w http.ResponseWriter, r *http.Request, tx pgx.Tx, 
 		}
 	}
 	if body.Inherited && kind == "organization" {
-		var hasParent bool
-		if Edition != "commercial" {
-			return bad("This organization has no parent.")
-		}
-		if err = tx.QueryRow(r.Context(), `SELECT parent_id IS NOT NULL FROM organizations WHERE id=$1`, s.OrganizationID).Scan(&hasParent); err != nil {
+		if err = requireParentOrganization(r.Context(), tx, s.OrganizationID); err != nil {
 			return err
-		}
-		if !hasParent {
-			return bad("This organization has no parent.")
 		}
 	}
 
-	groups, devices := map[string]bool{}, map[string]bool{}
-	for _, rule := range body.Policy.Rules {
-		target := rule.Application
-		if target == nil || target.Kind == "organization" {
-			continue
-		}
-		target.ID = strings.ToLower(target.ID)
-		for index, id := range target.IDs {
-			target.IDs[index] = strings.ToLower(id)
-		}
-		for _, id := range dlpApplicationIDs(target) {
-			if target.Kind == "group" || target.Kind == "groups" {
-				groups[id] = true
-			} else {
-				devices[id] = true
-			}
-		}
-	}
+	groups, devices := normalizeDLPRuleTargets(body.Policy.Rules)
 	if !body.Inherited {
-		for _, selection := range []struct {
-			table string
-			ids   map[string]bool
-		}{{"device_groups", groups}, {"devices", devices}} {
-			if len(selection.ids) == 0 {
-				continue
-			}
-			ids := make([]string, 0, len(selection.ids))
-			for id := range selection.ids {
-				ids = append(ids, id)
-			}
-			var found int
-			if err = tx.QueryRow(r.Context(), "SELECT count(*) FROM "+selection.table+" WHERE id::text=ANY($1::text[])", ids).Scan(&found); err != nil {
-				return err
-			}
-			if found != len(ids) {
-				return apiError{404, "dlp_application_not_found", "One or more rule targets are unavailable in this organization."}
-			}
+		if err = requireDLPRuleTargets(r.Context(), tx, groups, devices); err != nil {
+			return err
 		}
 	}
 	body.Policy = withDefaultDLPDetectors(body.Policy)
 	if err = validateDLPConsequenceChanges(r.Context(), old.Policy, body.Policy); err != nil {
 		return err
 	}
-	oldDetectors, _ := canonicalDLPJSON(dlpJSON(old.Policy.Detectors))
-	nextDetectors, _ := canonicalDLPJSON(dlpJSON(body.Policy.Detectors))
-	detectorsChanged := !bytes.Equal(oldDetectors, nextDetectors)
-	for index := range body.Policy.Rules {
-		if preserveLocal {
-			continue
-		}
-		rule := &body.Policy.Rules[index]
-		found := false
-		for _, previous := range old.Policy.Rules {
-			if previous.ID == rule.ID {
-				found = true
-				expected := previous.Revision
-				if detectorsChanged || dlpRuleBehavior(previous) != dlpRuleBehavior(*rule) || previous.Name != rule.Name || previous.Message != rule.Message {
-					expected++
-				}
-				if rule.Revision != previous.Revision && rule.Revision != expected {
-					return bad("Invalid rule revision.")
-				}
-				rule.Revision = expected
-				break
-			}
-		}
-		if !found {
-			rule.Revision = 1
+	if !preserveLocal {
+		if err = reviseDLPRules(old.Policy, body.Policy); err != nil {
+			return err
 		}
 	}
 	raw, _ := json.Marshal(body.Policy)
@@ -520,41 +634,8 @@ func (a *App) applyDLPUpdate(w http.ResponseWriter, r *http.Request, tx pgx.Tx, 
 		return err
 	}
 	if domain == "endpoint" && newActiveDLP(old.Policy, effectiveNext.Policy) {
-		var incompatible bool
-		scope, args := dlpTargetDevicePredicate(kind, id, effectiveNext.Policy)
-		query := `SELECT EXISTS(SELECT 1 FROM devices WHERE status<>'revoked' AND NOT (capabilities ? 'dlp-v1')` + scope + `)`
-		if err = tx.QueryRow(r.Context(), query, args...).Scan(&incompatible); err != nil {
+		if err = requireDLPActivationTargets(r.Context(), tx, kind, id, effectiveNext.Policy); err != nil {
 			return err
-		}
-		if incompatible {
-			return apiError{409, "dlp_update_required", "Update the targeted agents before activating this protection."}
-		}
-
-		if dlpHasConfirmation(effectiveNext.Policy, true) {
-			// Confirmation and contextual dictionaries have independent support.
-			scope, args := dlpTargetDevicePredicate(kind, id, dlpConfirmationPolicy(effectiveNext.Policy))
-			if err = tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM devices WHERE status<>'revoked' AND NOT (capabilities ? 'dlp-confirm-v1')`+scope+`)`, args...).Scan(&incompatible); err != nil {
-				return err
-			}
-			if incompatible {
-				return apiError{409, "dlp_confirmation_update_required", "Update the targeted agents before requiring confirmation. Older agents keep affected sends blocked."}
-			}
-		}
-		if err = requireDLPContextTargets(r.Context(), tx, kind, id, effectiveNext.Policy); err != nil {
-			return err
-		}
-		nativePolicy, e := nativeDLPProtection(r.Context(), effectiveNext.Policy)
-		if e != nil {
-			return e
-		}
-		if len(nativePolicy.Rules) > 0 {
-			scope, args := dlpTargetDevicePredicate(kind, id, nativePolicy)
-			if err = tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM devices WHERE status<>'revoked' AND kind='native' AND NOT (capabilities ? 'dlp-native-v1')`+scope+`)`, args...).Scan(&incompatible); err != nil {
-				return err
-			}
-			if incompatible {
-				return apiError{409, "dlp_native_unqualified", "Native prevention is not qualified for these installations. Use simulation until their control component is qualified."}
-			}
 		}
 	}
 	if err = ensureDLPSnapshot(r.Context(), tx, s.OrganizationID, effectiveNext.Policy); err != nil {

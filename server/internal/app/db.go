@@ -36,20 +36,54 @@ func openDatabase(ctx context.Context, c Config, partitionDays int) (result *pgx
 		}
 		ctx = next
 		if owned {
-			defer func() {
-				if err := errors.Join(lease.Close(), lease.Err()); err != nil {
-					if result != nil {
-						result.Close()
-						result = nil
-					}
-					resultErr = errors.Join(resultErr, err)
-				}
-			}()
+			defer func() { result, resultErr = closeMigrationLease(lease, result, resultErr) }()
 		}
 	}
 	if e := validateHistoricalBootstrapConfig(c); e != nil {
 		return nil, e
 	}
+	config, e := migrationPoolConfig(c)
+	if e != nil {
+		return nil, e
+	}
+	m, e := pgxpool.NewWithConfig(ctx, config)
+	if e != nil {
+		return nil, e
+	}
+	defer m.Close()
+	if e = prepareDatabaseMigration(ctx, m, c); e != nil {
+		return nil, e
+	}
+	tx, e := beginDatabaseTx(ctx, m)
+	if e != nil {
+		return nil, e
+	}
+	defer tx.Rollback(ctx)
+	if e = applyDatabaseSchema(ctx, tx, c); e != nil {
+		return nil, e
+	}
+	if e = tx.Commit(ctx); e != nil {
+		return nil, e
+	}
+	if e = resumeDatabaseStorage(ctx, m, c, partitionDays); e != nil {
+		return nil, e
+	}
+	return OpenRuntimeDatabase(ctx, c)
+}
+
+// A lease that failed while held invalidates the pool opened under it.
+func closeMigrationLease(lease *RecoveryLegacyLease, result *pgxpool.Pool, resultErr error) (*pgxpool.Pool, error) {
+	if err := errors.Join(lease.Close(), lease.Err()); err != nil {
+		if result != nil {
+			result.Close()
+			result = nil
+		}
+		resultErr = errors.Join(resultErr, err)
+	}
+	return result, resultErr
+}
+
+func migrationPoolConfig(c Config) (*pgxpool.Config, error) {
 	config, e := pgxpool.ParseConfig(c.MigrationURL)
 	if e != nil {
 		return nil, errors.New("invalid migration database configuration")
@@ -60,114 +94,119 @@ func openDatabase(ctx context.Context, c Config, partitionDays int) (result *pgx
 	config.MaxConns = 1
 	installDatabaseDurabilityGuard(config.ConnConfig)
 	if c.ProductionReadmodels {
-		if config.ConnConfig.ConnectTimeout <= 0 || config.ConnConfig.ConnectTimeout > 5*time.Second {
-			config.ConnConfig.ConnectTimeout = 5 * time.Second
-		}
+		boundMigrationConnectTimeout(config)
 		attachProductionReadmodelMigrationFence(config)
 	}
 	if legacyRecoveryProcess(c) {
-		if config.ConnConfig.ConnectTimeout <= 0 || config.ConnConfig.ConnectTimeout > 5*time.Second {
-			config.ConnConfig.ConnectTimeout = 5 * time.Second
-		}
+		boundMigrationConnectTimeout(config)
 		attachRecoveryAuthorityAbsenceGuard(config)
 	}
-	m, e := pgxpool.NewWithConfig(ctx, config)
-	if e != nil {
-		return nil, e
+	return config, nil
+}
+
+func boundMigrationConnectTimeout(config *pgxpool.Config) {
+	if config.ConnConfig.ConnectTimeout <= 0 || config.ConnConfig.ConnectTimeout > 5*time.Second {
+		config.ConnConfig.ConnectTimeout = 5 * time.Second
 	}
-	defer m.Close()
+}
+
+func prepareDatabaseMigration(ctx context.Context, m *pgxpool.Pool, c Config) error {
 	if c.ServesAPI() {
-		if e = requireRecoveryAuthorityAbsent(ctx, m); e != nil {
-			return nil, e
+		if e := requireRecoveryAuthorityAbsent(ctx, m); e != nil {
+			return e
 		}
 	}
-	if e = requirePartitionLockBudget(ctx, m); e != nil {
-		return nil, e
+	if e := requirePartitionLockBudget(ctx, m); e != nil {
+		return e
 	}
-	if e = prepareExistingHealthProviderIndexes(ctx, m); e != nil {
-		return nil, fmt.Errorf("health provider index preparation: %w", e)
+	if e := prepareExistingHealthProviderIndexes(ctx, m); e != nil {
+		return fmt.Errorf("health provider index preparation: %w", e)
 	}
-	if e = prepareExistingProductionReadmodels(ctx, m, c.ProjectorRole); e != nil {
-		return nil, fmt.Errorf("readmodel index preparation: %w", e)
+	if e := prepareExistingProductionReadmodels(ctx, m, c.ProjectorRole); e != nil {
+		return fmt.Errorf("readmodel index preparation: %w", e)
 	}
-	tx, e := beginDatabaseTx(ctx, m)
-	if e != nil {
-		return nil, e
+	return nil
+}
+
+func applyDatabaseSchema(ctx context.Context, tx pgx.Tx, c Config) error {
+	if _, e := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(726403210)`); e != nil {
+		return e
 	}
-	defer tx.Rollback(ctx)
-	if _, e = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(726403210)`); e != nil {
-		return nil, e
+	if e := applyBaseDatabaseSchema(ctx, tx, c); e != nil {
+		return e
 	}
-	if e = applyBaseDatabaseSchema(ctx, tx, c); e != nil {
-		return nil, e
+	if e := applyShadowDatabaseSchema(ctx, tx, c); e != nil {
+		return e
 	}
-	if e = applyShadowDatabaseSchema(ctx, tx, c); e != nil {
-		return nil, e
+	if e := applyServiceDatabaseSchema(ctx, tx, c); e != nil {
+		return e
 	}
-	if e = applyServiceDatabaseSchema(ctx, tx, c); e != nil {
-		return nil, e
+	if e := applyInstallerDatabaseSchema(ctx, tx, c); e != nil {
+		return e
 	}
-	if e = applyInstallerDatabaseSchema(ctx, tx, c); e != nil {
-		return nil, e
+	if _, e := tx.Exec(ctx, "ALTER TABLE roles ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 1"); e != nil {
+		return e
 	}
-	if _, e = tx.Exec(ctx, "ALTER TABLE roles ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 1"); e != nil {
-		return nil, e
+	if e := migrateAccess(ctx, tx); e != nil {
+		return e
 	}
-	if e = migrateAccess(ctx, tx); e != nil {
-		return nil, e
+	if e := applyFinalDatabaseGrants(ctx, tx, c); e != nil {
+		return e
 	}
-	if e = applyFinalDatabaseGrants(ctx, tx, c); e != nil {
-		return nil, e
+	return nil
+}
+
+func resumeDatabaseStorage(ctx context.Context, m *pgxpool.Pool, c Config, partitionDays int) error {
+	if e := resumeStorageBackfills(ctx, m); e != nil {
+		return e
 	}
-	if e = tx.Commit(ctx); e != nil {
-		return nil, e
+	if e := resumeTemporalStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
+		return fmt.Errorf("temporal storage: %w", e)
 	}
-	if e = resumeStorageBackfills(ctx, m); e != nil {
-		return nil, e
+	if e := prepareDiscoveryObservationDays(ctx, m); e != nil {
+		return fmt.Errorf("discovery observation calendar: %w", e)
 	}
-	if e = resumeTemporalStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
-		return nil, fmt.Errorf("temporal storage: %w", e)
+	if e := resumeFactStorageGroup(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
+		return fmt.Errorf("fact storage: %w", e)
 	}
-	if e = prepareDiscoveryObservationDays(ctx, m); e != nil {
-		return nil, fmt.Errorf("discovery observation calendar: %w", e)
+	if e := resumeHealthStorageGroup(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
+		return fmt.Errorf("health storage: %w", e)
 	}
-	if e = resumeFactStorageGroup(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
-		return nil, fmt.Errorf("fact storage: %w", e)
+	if e := prepareProductionHealthSourceIndexes(ctx, m); e != nil {
+		return fmt.Errorf("health source indexes: %w", e)
 	}
-	if e = resumeHealthStorageGroup(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
-		return nil, fmt.Errorf("health storage: %w", e)
+	if e := resumeLegacyStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
+		return fmt.Errorf("legacy storage: %w", e)
 	}
-	if e = prepareProductionHealthSourceIndexes(ctx, m); e != nil {
-		return nil, fmt.Errorf("health source indexes: %w", e)
+	if e := resumeAuditStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
+		return fmt.Errorf("audit storage: %w", e)
 	}
-	if e = resumeLegacyStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
-		return nil, fmt.Errorf("legacy storage: %w", e)
+	if e := resumeDLPStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
+		return fmt.Errorf("DLP storage: %w", e)
 	}
-	if e = resumeAuditStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
-		return nil, fmt.Errorf("audit storage: %w", e)
+	if e := validateDecisionReasons(ctx, m); e != nil {
+		return e
 	}
-	if e = resumeDLPStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
-		return nil, fmt.Errorf("DLP storage: %w", e)
+	if e := initializeDatabaseReadmodels(ctx, m, c); e != nil {
+		return fmt.Errorf("readmodel storage: %w", e)
 	}
-	if e = validateDecisionReasons(ctx, m); e != nil {
-		return nil, e
+	if e := migrateDiscoveryVault(ctx, m, c); e != nil {
+		return fmt.Errorf("discovery vault migration: %w", e)
 	}
-	if c.ProjectorRole != "" {
-		initialize := initializeRuntimeReadmodels
-		if c.ProductionReadmodels {
-			initialize = initializeProductionReadmodels
-		}
-		if e = initialize(ctx, m, c.RuntimeRole, c.ProjectorRole); e != nil {
-			return nil, fmt.Errorf("readmodel storage: %w", e)
-		}
+	if e := initializeHistoricalBootstrap(ctx, m, c); e != nil {
+		return fmt.Errorf("historical storage: %w", e)
 	}
-	if e = migrateDiscoveryVault(ctx, m, c); e != nil {
-		return nil, fmt.Errorf("discovery vault migration: %w", e)
+	return nil
+}
+
+func initializeDatabaseReadmodels(ctx context.Context, m *pgxpool.Pool, c Config) error {
+	if c.ProjectorRole == "" {
+		return nil
 	}
-	if e = initializeHistoricalBootstrap(ctx, m, c); e != nil {
-		return nil, fmt.Errorf("historical storage: %w", e)
+	if c.ProductionReadmodels {
+		return initializeProductionReadmodels(ctx, m, c.RuntimeRole, c.ProjectorRole)
 	}
-	return OpenRuntimeDatabase(ctx, c)
+	return initializeRuntimeReadmodels(ctx, m, c.RuntimeRole, c.ProjectorRole)
 }
 
 func applyBaseDatabaseSchema(ctx context.Context, tx pgx.Tx, c Config) error {

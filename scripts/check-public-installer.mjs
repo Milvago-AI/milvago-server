@@ -9,7 +9,7 @@ import {publicInstallationSourceDescriptor} from './public-install-source.mjs';
 const official='https://github.com/Milvago-AI/milvago-server/releases/download/';
 const oldInstallerSHA='1b65b015da35adeb14f11726964c4ee86c9f3bc51ad12baafee057bbd3bdb315';
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
-const requireValue=(condition,code)=>{if(!condition)throw Error(code);};
+const requireValue=(condition,code)=>{if(!condition)throw new Error(code);};
 
 export function qualificationVersion(value){
  requireValue(value==='1.1.0','unsupported_qualification_version');
@@ -22,7 +22,7 @@ export function verifyPublicRelease(version,installer,metadata,sums){
  requireValue(lines.length===2,'invalid_checksum_list');
  const listed=new Map();
  for(const line of lines){
-  const match=/^([a-f0-9]{64})  (install-private\.sh|release\.json)$/.exec(line);
+  const match=/^([a-f0-9]{64}) {2}(install-private\.sh|release\.json)$/.exec(line);
   requireValue(match&&!listed.has(match[2]),'invalid_checksum_list');
   listed.set(match[2],match[1]);
  }
@@ -37,7 +37,7 @@ export function verifyPublicRelease(version,installer,metadata,sums){
  requireValue(hasSource===hasIdentity,'invalid_release_source');
  requireValue(!hasBackup||version!=='1.0.5','invalid_release_metadata');
  requireValue(release.version===version&&/^[a-f0-9]{40}$/.test(release.source_commit),'invalid_release_identity');
- requireValue(new RegExp('^ghcr\\.io/milvago-ai/milvago-server:'+version.replaceAll('.','\\.')+'@sha256:[a-f0-9]{64}$').test(release.image),'invalid_release_image');
+ requireValue(new RegExp(String.raw`^ghcr\.io/milvago-ai/milvago-server:`+version.replaceAll('.',String.raw`\.`)+'@sha256:[a-f0-9]{64}$').test(release.image),'invalid_release_image');
  const text=installer.toString('utf8');
  const bindings=[['MILVAGO_RELEASE_VERSION',version],['SOURCE_COMMIT',release.source_commit],['IMAGE',release.image]];
  if(hasBackup){
@@ -56,7 +56,7 @@ export function verifyPublicRelease(version,installer,metadata,sums){
   requireValue(actual&&Object.keys(actual).length===3&&Object.keys(expected).every(key=>Object.hasOwn(actual,key)&&actual[key]===expected[key]),'invalid_release_source');
  }else requireValue(!/^SOURCE_FILES=/m.test(text),'installer_source_binding_missing');
  for(const [name,value] of bindings){
-  const matches=[...text.matchAll(new RegExp('^'+name+"='([^'\\r\\n]+)'$",'gm'))];
+  const matches=[...text.matchAll(new RegExp('^'+name+String.raw`='([^'\r\n]+)'$`,'gm'))];
   requireValue(matches.length===1&&matches[0][1]===value,'installer_metadata_mismatch');
  }
  return {...release,installer_sha256:digest(installer),metadata_sha256:digest(metadata)};
@@ -75,12 +75,16 @@ async function publicAsset(version,name,maximum){
   requireValue(response.status===200&&response.body,'asset_download_failed');
   const reader=response.body.getReader(),chunks=[];let size=0;
   try{
-   while(true){const item=await reader.read();if(item.done)break;size+=item.value.length;
-    requireValue(size<=maximum,'asset_download_too_large');chunks.push(item.value);}
+   while(true){
+    const item=await reader.read();
+    if(item.done)break;
+    size+=item.value.length;
+    requireValue(size<=maximum,'asset_download_too_large');chunks.push(item.value);
+   }
   }finally{await reader.cancel();}
   return Buffer.concat(chunks,size);
  }
- throw Error('asset_redirect_limit');
+ throw new Error('asset_redirect_limit');
 }
 
 function envEntries(content){
@@ -93,16 +97,27 @@ function envEntries(content){
  return entries;
 }
 
+// Destructive cleanup is confined to this random project and its owned checkout.
+function removeOwnedProject(root,project,env){
+ if(!(root&&project&&existsSync(join(root,'compose.yaml'))))return true;
+ const args=['compose','-p',project,'-f',join(root,'compose.yaml')];
+ if(existsSync(join(root,'compose.compact.yaml')))args.push('-f',join(root,'compose.compact.yaml'));
+ if(existsSync(join(root,'.local/generated/compose.private.yaml')))args.push('-f',join(root,'.local/generated/compose.private.yaml'));
+ args.push('--profile','development-mail','down','-v','--remove-orphans');
+ const result=spawnSync('/usr/bin/docker',args,{cwd:root,env,stdio:'ignore',timeout:120000,killSignal:'SIGKILL'});
+ return !result.error&&result.status===0;
+}
+
 async function main(){
  const proof={schema:1,success:false,checks:{}};
  const proofDirectory=resolve('public-installer-proof');mkdirSync(proofDirectory,{recursive:true});
- let stage='validate_inputs',workspace,root,project,env,cleanupOK=true,exitStatus=0;
+ let stage='validate_inputs',workspace,root,project,env,exitStatus=0;
  const deadline=Date.now()+29*60*1000;
  const run=(command,args,timeout=60000)=>{
   const remaining=deadline-Date.now();requireValue(remaining>0,'qualification_deadline');
   const bounded=Math.min(timeout,remaining);
   const result=spawnSync('/usr/bin/timeout',['--signal=TERM','--kill-after=15s',Math.ceil(bounded/1000)+'s',command,...args],{cwd:root&&existsSync(root)?root:workspace,env,stdio:['ignore','pipe','pipe'],maxBuffer:4*1024*1024,timeout:bounded+20000,killSignal:'SIGKILL'});
-  if(result.error||result.status!==0){const failure=Error('child_failed');failure.exitStatus=result.status;throw failure;}
+  if(result.error||result.status!==0){const failure=new Error('child_failed');failure.exitStatus=result.status;throw failure;}
   return result.stdout;
  };
  const docker=(...args)=>run('/usr/bin/docker',args);
@@ -137,14 +152,14 @@ async function main(){
   const bounded=Math.min(expectedRefusal?5*60*1000:12*60*1000,remaining);
   const result=spawnSync('/usr/bin/timeout',['--signal=TERM','--kill-after=15s',Math.ceil(bounded/1000)+'s','/usr/bin/bash',asset],{cwd:workspace,env:installerEnv,stdio:['ignore','pipe','pipe'],maxBuffer:4*1024*1024,timeout:bounded+20000,killSignal:'SIGKILL'});
   if(expectedRefusal){requireValue(!result.error&&result.status===1&&Buffer.concat([result.stdout??Buffer.alloc(0),result.stderr??Buffer.alloc(0)]).toString().includes('instance already uses'),'conflicting_url_not_refused');return;}
-  if(result.error||result.status!==0){const failure=Error('installer_failed');failure.exitStatus=result.status;throw failure;}
+  if(result.error||result.status!==0){const failure=new Error('installer_failed');failure.exitStatus=result.status;throw failure;}
  };
  const ready=async()=>{
   for(let attempt=0;attempt<30;attempt++){
    try{const response=await fetch(origin+'/readyz',{signal:AbortSignal.timeout(2000),redirect:'error'});await response.body?.cancel();if(response.status===200)return;}catch{}
    await new Promise(resolve=>setTimeout(resolve,1000));
   }
-  throw Error('ready_failed');
+  throw new Error('ready_failed');
  };
  const checkImage=release=>{
   const config=JSON.parse(compose('config','--format','json'));
@@ -202,14 +217,7 @@ async function main(){
   proof.success=true;
  }catch(error){proof.failure_stage=stage;proof.child_exit_status=Number.isInteger(error?.exitStatus)?error.exitStatus:null;exitStatus=1;
  }finally{
-  if(root&&project&&existsSync(join(root,'compose.yaml'))){
-   // Destructive cleanup is confined to this random project and its owned checkout.
-   const args=['compose','-p',project,'-f',join(root,'compose.yaml')];
-   if(existsSync(join(root,'compose.compact.yaml')))args.push('-f',join(root,'compose.compact.yaml'));
-   if(existsSync(join(root,'.local/generated/compose.private.yaml')))args.push('-f',join(root,'.local/generated/compose.private.yaml'));
-   args.push('--profile','development-mail','down','-v','--remove-orphans');
-   const result=spawnSync('/usr/bin/docker',args,{cwd:root,env,stdio:'ignore',timeout:120000,killSignal:'SIGKILL'});cleanupOK=!result.error&&result.status===0;
-  }
+  const cleanupOK=removeOwnedProject(root,project,env);
   proof.checks.owned_project_cleanup=cleanupOK;if(!cleanupOK){proof.success=false;exitStatus=1;}
   // Only these allowlisted public refs, hashes and booleans leave the disposable VM.
   writeFileSync(join(proofDirectory,'proof.json'),JSON.stringify(proof,null,2)+'\n',{mode:0o600});
