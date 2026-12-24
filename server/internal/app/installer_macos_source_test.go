@@ -432,9 +432,23 @@ func (w macOSCommitWriter) Write(data []byte) (int, error) {
 	}
 	return w.ResponseRecorder.Write(data)
 }
+func TestMacOSProvisionRequiresDeploymentKeyRead(t *testing.T) {
+	s := &Session{Permissions: []string{"installers.download"}}
+	if err := (&App{}).authorizeMacOSDownload(httptest.NewRequest("POST", "/api/installer/macos/package", nil), nil, s); err != forbidden() {
+		t.Fatal("package provisioning must check deployment key access first")
+	}
+}
+
+func TestCertificateRecoveryRequiresRevocation(t *testing.T) {
+	s := &Session{Permissions: []string{"devices.approve"}}
+	if err := (&App{}).recoverCertificate(httptest.NewRecorder(), httptest.NewRequest("POST", "/api/devices/test/certificate/recover", nil), nil, s); err != forbidden() {
+		t.Fatal("approval alone must not replace an existing device certificate")
+	}
+}
+
 func macOSProvisionRequest(t *testing.T, f *macOSReleaseFixture) (*macOSHTTPtx, *http.Request, macOSCommitWriter) {
 	t.Helper()
-	session := &Session{TokenHash: []byte("synthetic-session-hash"), MFA: true, UserID: "22222222-2222-4333-8444-555555555555", OrganizationID: f.base.org}
+	session := &Session{Permissions: []string{"installers.download", "deployment_keys.read"}, TokenHash: []byte("synthetic-session-hash"), MFA: true, UserID: "22222222-2222-4333-8444-555555555555", OrganizationID: f.base.org}
 	tx := &macOSHTTPtx{t: t, fixture: f, session: session}
 	raw, _ := json.Marshal(map[string]string{"version": f.document.Version, "sha256": f.document.SHA256})
 	r := httptest.NewRequest("POST", "/api/installer/macos/provision", bytes.NewReader(raw))
@@ -456,7 +470,7 @@ func TestMacOSProvisionRouteSessionAndCoverage(t *testing.T) {
 		for _, route := range app.routes {
 			if route.Pattern == "POST "+path {
 				count++
-				if route.Mode != accessSession || route.Permission != permInstallersManage {
+				if route.Mode != accessSession || route.Permission != "installers.download" {
 					t.Fatal("route admission widened")
 				}
 			}

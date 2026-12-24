@@ -197,7 +197,11 @@ func historicalConversationResultPage(r *http.Request, tx pgx.Tx, role, id strin
 	}
 	items := make([]map[string]any, 0, len(state.headers))
 	for i, v := range state.headers {
-		items = append(items, map[string]any{"row": i, "key": v.Key, "device_id": v.Scope.Device, "source": v.Scope.Source, "tool": v.Scope.Tool, "provider": v.Scope.Provider, "model": v.Model.Value, "effort": v.Effort.Value, "session": v.Session.Value, "started_at": v.First.At, "last_at": v.Last.At, "members": v.Members, "events": v.Counted, "prompts": v.Prompts, "responses": v.Responses, "navigations": v.Navigations, "blocked": v.Blocked, "redirected": v.Redirected, "dlp_events": v.DLPEvents, "has_attachment": v.HasAttachment})
+		count := v.DLPEvents
+		if !canReadDecisions(r) {
+			count = 0
+		}
+		items = append(items, map[string]any{"row": i, "key": v.Key, "device_id": v.Scope.Device, "source": v.Scope.Source, "tool": v.Scope.Tool, "provider": v.Scope.Provider, "model": v.Model.Value, "effort": v.Effort.Value, "session": v.Session.Value, "started_at": v.First.At, "last_at": v.Last.At, "members": v.Members, "events": v.Counted, "prompts": v.Prompts, "responses": v.Responses, "navigations": v.Navigations, "blocked": v.Blocked, "redirected": v.Redirected, "dlp_events": count, "has_attachment": v.HasAttachment})
 	}
 	wire, err := historicalConversationResultJSON(items)
 	if err != nil {
@@ -246,7 +250,7 @@ func historicalConversationMemberPage(r *http.Request, tx pgx.Tx, role, id strin
 			if f.CharactersKnown {
 				chars = f.Characters
 			}
-			items = append(items, map[string]any{"ordinal": after + uint64(i) + 1, "id": f.ID, "device_id": f.Device, "occurred_at": f.At, "kind": f.Kind, "source": f.Source, "tool": f.Tool, "provider": f.Provider, "model": f.Model, "effort": f.Effort, "session": f.Session, "action": f.Action, "characters": chars, "has_attachment": f.HasAttachment, "has_dlp": value.Member.DLP != nil})
+			items = append(items, map[string]any{"ordinal": after + uint64(i) + 1, "id": f.ID, "device_id": f.Device, "occurred_at": f.At, "kind": f.Kind, "source": f.Source, "tool": f.Tool, "provider": f.Provider, "model": f.Model, "effort": f.Effort, "session": f.Session, "action": f.Action, "characters": chars, "has_attachment": f.HasAttachment, "has_dlp": canReadDecisions(r) && value.Member.DLP != nil})
 		}
 	}
 	next := after + count

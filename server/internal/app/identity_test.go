@@ -1061,11 +1061,11 @@ func (f *identityScenarioFixture) assertLDAPChildAuthority(t *testing.T, otherOr
 	if e != nil {
 		t.Fatal(e)
 	}
+	defer childTx.Rollback(ctx)
 	f.assertLDAPInitialAuthority(t, ctx, childTx, otherOrg, childOwner, rootOwner)
 	f.assertLDAPDirectMembershipAuthority(t, ctx, childTx, otherOrg, childOwner, rootOwner)
 	f.assertLDAPParentControl(t, ctx, childTx, otherOrg, childOwner, rootOwner, adminMember)
 	f.assertLDAPRoleAuthority(t, ctx, childTx, otherOrg)
-	childTx.Rollback(ctx)
 }
 
 type ldapConfiguratorCase struct {
@@ -1138,7 +1138,7 @@ func (f *identityScenarioFixture) assertLDAPRoleAuthority(t *testing.T, ctx cont
 	t.Cleanup(func() {
 		_, _ = f.admin.Exec(ctx, `DELETE FROM users WHERE subject IN ('identity-child-admin','identity-child-custom')`)
 	})
-	if _, e := childTx.Exec(ctx, `INSERT INTO roles(organization_id,name,permissions) VALUES($1,'identity-custom',$2)`, otherOrg, []string{permDirectoryManage}); e != nil {
+	if _, e := childTx.Exec(ctx, `INSERT INTO roles(organization_id,name,permissions) VALUES($1,'identity-custom',$2)`, otherOrg, []string{"ldap.manage"}); e != nil {
 		t.Fatal(e)
 	}
 	for id, role := range map[string]string{childAdmin: "admin", childCustom: "identity-custom"} {

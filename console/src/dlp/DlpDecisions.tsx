@@ -9,7 +9,7 @@ export function DlpTraceView({trace, compact=false,device}:Readonly<{trace?:DlpT
   if(!trace) return compact?null:<p className="muted">{t('dlpNoAttribution')}</p>;
   const delivery=({not_sent:t('dlpNotSent'),prepared:t('dlpPrepared'),observed:t('dlpObserved'),unknown:t('dlpUnknown'),cancelled:t('dlpCancelled')} as Record<string,string>)[trace.delivery]??t('dlpUnknown');
   if(compact) return <span className="dlp-bubble-evidence"><IconShield />{trace.decisions.map(d=><span key={d.rule_id} title={`${d.rule_id} · ${t('dlpRuleRevision',[d.rule_revision])}`}>{d.rule_name}</span>)} · {delivery}</span>;
-  return <section className="dlp-event-decisions"><h3>{t('dlpDecisionTitle')}</h3><p>{t('dlpDelivery')} : {delivery}</p><DlpDecisionList decisions={trace.decisions} device={device} manage={can(session,'policy.manage')} /><small className="mono">{trace.fingerprint}</small></section>;
+  return <section className="dlp-event-decisions"><h3>{t('dlpDecisionTitle')}</h3><p>{t('dlpDelivery')} : {delivery}</p><DlpDecisionList decisions={trace.decisions} device={device} manage={can(session,'dlp.manage')} /><small className="mono">{trace.fingerprint}</small></section>;
 }
 function IconShield(){return <span aria-hidden="true">◈</span>;}
 

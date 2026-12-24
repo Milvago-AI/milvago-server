@@ -15,7 +15,7 @@ export type Session = {
   user: { id: string; email: string; display_name: string; language?: "" | Language };
   organization: { id: string; name: string; role: string };
   organizations: { id: string; name: string; role: string; parent_id?: string | null }[];
-  permissions: string[];
+  permissions: string[]; access_version?:number; key_permissions?:string[];
   csrf_token: string;
   edition: "community" | "commercial";
   default_language?: Language;
@@ -37,7 +37,7 @@ export type LicenseStatus = {
   restricted: boolean;
   locked: boolean;
 };
-export type Role = { name: string; permissions: string[]; builtin: boolean };
+export type Role = { revision?:number; count?:number; name: string; permissions: string[]; builtin: boolean };
 export type RoleMember = { id: string; email: string; display_name: string; membership_generation?: string };
 export type RoleMembersResponse = { items: RoleMember[]; total: number };
 export type Overview = {

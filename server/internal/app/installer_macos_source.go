@@ -185,6 +185,9 @@ func (a *App) downloadMacOSProvision(w http.ResponseWriter, r *http.Request, tx 
 }
 
 func (a *App) authorizeMacOSDownload(r *http.Request, tx pgx.Tx, s *Session) error {
+	if !hasPermission(s.Permissions, "deployment_keys.read") {
+		return forbidden()
+	}
 	if err := requireIndividual(r); err != nil {
 		return err
 	}

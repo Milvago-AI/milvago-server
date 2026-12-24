@@ -746,6 +746,9 @@ func writeShadowCSV(w http.ResponseWriter, items []ShadowEventView) {
 }
 
 func (a *App) shadowExport(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	if !hasPermission(s.Permissions, permEventsRead) {
+		return forbidden()
+	}
 	if e := requireIndividual(r); e != nil {
 		return e
 	}

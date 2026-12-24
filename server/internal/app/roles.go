@@ -2,8 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -38,51 +42,30 @@ const (
 
 // permissionCatalog is the full set of permission keys. Custom roles may hold
 // any subset; built-in roles use the fixed sets below.
-var permissionCatalog = append([]string{
+var permissionCatalog = expandedPermissions(append([]string{
 	permOverviewRead, permEventsRead, permDevicesRead, permDevicesManage,
 	permMembersRead, permMembersManage, permRolesManage, permSettingsManage,
 	permPolicyManage, permInstallersManage, permContentRead, permContentPurge, permAuditRead,
 	permOrganizationsManage, permDirectoryManage, permReportsAggregate, permIdentityReveal, permIdentityErase,
 	permDiscoveryRead, permDiscoveryManage, permDiscoveryCatalogManage, permDiscoveryRun, permAIGovernanceApprove,
-}, observabilityPermissions...)
+	"apikeys.audit", "apikeys.revoke"}, observabilityPermissions...), true)
 
 // builtinRolePermissions defines the seeded, non-deletable roles.
 // owner = everything; admin = everything except audit, roles, organizations, the
 // directory, observability, and the destructive or identity-revealing keys
 // (identity.reveal, identity.erase, content.purge); viewer = read-only.
 //
-// These permissions are also stated as SQL literals in db.go -- the seed loop and the
-// repair block that follows it. That duplication is deliberate and stays: `roles` is
-// tenant-scoped under FORCE RLS, so any DML on it must run inside a per-organization
-// loop with the organization context set, which is why the seed is one `DO $$` block
-// rather than a set-based statement. Driving it from this map instead would mean a Go
-// loop and N round trips on every boot, to remove a duplication rather than a risk.
-//
-// The risk is removed instead by TestBuiltinRolePermissionsConverge, which reads what
-// the database actually holds after a boot AND after a second boot on an
-// already-migrated schema, and fails on any drift from this map. Keep the literals in
-// step; the test will say so if you do not.
-//
-// `content.read` joined admin on 2026-09-15 (product decision), when reading retained
-// text stopped being a per-member flag and became this permission itself.
-//
-// `content.purge` is owner-only, added 2026-09-21 (product decision). It guards an
-// irreversible mass deletion of the evidence base, which puts it with `identity.erase`
-// rather than with `content.read`. Admin keeps `content.read`, the routine act, and
-// `settings.manage`, the non-destructive way to shrink what is retained. The console
-// shows the purge panel to any role holding this permission
-// (shadow/ShadowAdministration.tsx gates on `content.purge`, not on a role name), so
-// keeping it owner-only is a policy choice, not a constraint of the interface.
+// The migration and organization creation share this definition.
 var builtinRolePermissions = map[string][]string{
 	"owner": permissionCatalog,
-	"admin": {
+	"admin": expandedPermissions([]string{
 		permOverviewRead, permEventsRead, permDevicesRead, permDevicesManage,
 		permMembersRead, permMembersManage, permSettingsManage, permPolicyManage,
 		permInstallersManage, permContentRead, permReportsAggregate,
 		permDiscoveryRead, permDiscoveryManage, permDiscoveryCatalogManage, permDiscoveryRun,
-	},
-	"viewer":   {permOverviewRead, permEventsRead, permDevicesRead, permReportsAggregate, permDiscoveryRead},
-	"reporter": {permOverviewRead, permReportsAggregate},
+	}, true),
+	"viewer":   expandedPermissions([]string{permOverviewRead, permEventsRead, permDevicesRead, permReportsAggregate, permDiscoveryRead}, true),
+	"reporter": expandedPermissions([]string{permOverviewRead, permReportsAggregate}, true),
 }
 
 // seedBuiltinRoles inserts the built-in roles for a freshly created organization
@@ -120,7 +103,7 @@ func validCustomRolePermissions(perms []string) bool {
 }
 
 func (a *App) roles(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	rows, e := tx.Query(r.Context(), `SELECT name,permissions,builtin FROM roles ORDER BY builtin DESC,name`)
+	rows, e := tx.Query(r.Context(), `SELECT name,permissions,builtin,revision,(SELECT count(*) FROM memberships m WHERE m.role=roles.name) FROM roles ORDER BY builtin DESC,name`)
 	if e != nil {
 		return e
 	}
@@ -128,12 +111,14 @@ func (a *App) roles(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessio
 	type role struct {
 		Name        string   `json:"name"`
 		Permissions []string `json:"permissions"`
+		Revision    int64    `json:"revision"`
+		Count       int      `json:"count"`
 		Builtin     bool     `json:"builtin"`
 	}
 	items := []role{}
 	for rows.Next() {
 		var it role
-		if e := rows.Scan(&it.Name, &it.Permissions, &it.Builtin); e != nil {
+		if e := rows.Scan(&it.Name, &it.Permissions, &it.Builtin, &it.Revision, &it.Count); e != nil {
 			return e
 		}
 		items = append(items, it)
@@ -141,7 +126,7 @@ func (a *App) roles(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessio
 	if e := rows.Err(); e != nil {
 		return e
 	}
-	reply(w, 200, map[string]any{"items": items, "catalog": customRolePermissions})
+	reply(w, 200, map[string]any{"items": items, "catalog": customRolePermissions, "metadata": accessCatalog(), "templates": accessTemplates})
 	return nil
 }
 
@@ -195,6 +180,9 @@ func (a *App) roleMembers(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 }
 
 func (a *App) createRole(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	if err := a.requireFreshMFA(r, tx, s); err != nil {
+		return err
+	}
 	if s.Role != "owner" {
 		return forbidden()
 	}
@@ -206,18 +194,23 @@ func (a *App) createRole(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *S
 		return e
 	}
 	body.Name = strings.TrimSpace(body.Name)
-	if len(body.Name) < 1 || len(body.Name) > 60 {
+	if len(body.Name) < 1 || len(body.Name) > 60 || !utf8.ValidString(body.Name) || strings.ContainsAny(body.Name, "/\\") || body.Name == "." || body.Name == ".." || strings.IndexFunc(body.Name, unicode.IsControl) >= 0 {
 		return bad("Role name must contain 1 to 60 characters.")
 	}
-	if _, reserved := builtinRolePermissions[body.Name]; reserved {
+	for name := range builtinRolePermissions {
+		if !strings.EqualFold(body.Name, name) {
+			continue
+		}
 		return bad("This role name is reserved.")
 	}
-	if !validCustomRolePermissions(body.Permissions) {
+	if body.Permissions == nil || !validCustomRolePermissions(body.Permissions) || !accessComplete(body.Permissions) {
 		return bad("Unknown permission.")
 	}
 	// A key must not define a role carrying more than the key itself holds:
 	// otherwise a narrow key assigns that role to a second account and the
 	// per-request intersection has been walked around rather than enforced.
+	slices.Sort(body.Permissions)
+	body.Permissions = slices.Compact(body.Permissions)
 	if !s.mayGrant(body.Permissions) {
 		return notGranted()
 	}
@@ -228,51 +221,71 @@ func (a *App) createRole(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *S
 	if tag.RowsAffected() == 0 {
 		return apiError{409, "role_exists", "A role with this name already exists."}
 	}
-	if e := audit(r.Context(), tx, s.OrganizationID, s.UserID, "role.create", body.Name); e != nil {
+	if e := auditAccessChange(r.Context(), tx, s, "role.create", body.Name, nil, body.Permissions); e != nil {
 		return e
 	}
 	if e := tx.Commit(r.Context()); e != nil {
 		return e
 	}
-	reply(w, 201, map[string]any{"name": body.Name, "permissions": body.Permissions, "builtin": false})
+	reply(w, 201, map[string]any{"name": body.Name, "permissions": body.Permissions, "builtin": false, "revision": 1})
 	return nil
 }
 
 func (a *App) updateRole(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	if err := a.requireFreshMFA(r, tx, s); err != nil {
+		return err
+	}
 	if s.Role != "owner" {
 		return forbidden()
 	}
 	name := r.PathValue("name")
 	var body struct {
+		Revision    int64    `json:"revision"`
 		Permissions []string `json:"permissions"`
 	}
 	if e := decode(w, r, &body); e != nil {
 		return e
 	}
-	if !validCustomRolePermissions(body.Permissions) {
+	if body.Permissions == nil || !validCustomRolePermissions(body.Permissions) || !accessComplete(body.Permissions) {
 		return bad("Unknown permission.")
 	}
+	slices.Sort(body.Permissions)
+	body.Permissions = slices.Compact(body.Permissions)
 	if !s.mayGrant(body.Permissions) {
 		return notGranted()
 	}
-	tag, e := tx.Exec(r.Context(), `UPDATE roles SET permissions=$1 WHERE name=$2 AND NOT builtin`, body.Permissions, name)
+	var previous []string
+	var rev int64
+	if err := tx.QueryRow(r.Context(), "SELECT permissions,revision FROM roles WHERE name=$1 AND NOT builtin FOR UPDATE", name).Scan(&previous, &rev); err != nil {
+		if err == pgx.ErrNoRows {
+			return forbidden()
+		}
+		return err
+	}
+	if rev != body.Revision {
+		return apiError{409, "revision_conflict", "Reload this role."}
+	}
+	tag, e := tx.Exec(r.Context(), `UPDATE roles SET permissions=$1,revision=revision+1 WHERE name=$2 AND NOT builtin`, body.Permissions, name)
 	if e != nil {
 		return e
 	}
 	if tag.RowsAffected() == 0 {
 		return apiError{404, "role_not_editable", "Only custom roles can be edited."}
 	}
-	if e := audit(r.Context(), tx, s.OrganizationID, s.UserID, "role.update", name); e != nil {
+	if e := auditAccessChange(r.Context(), tx, s, "role.update", name, previous, body.Permissions); e != nil {
 		return e
 	}
 	if e := tx.Commit(r.Context()); e != nil {
 		return e
 	}
-	reply(w, 200, map[string]any{"name": name, "permissions": body.Permissions, "builtin": false})
+	reply(w, 200, map[string]any{"name": name, "permissions": body.Permissions, "builtin": false, "revision": rev + 1})
 	return nil
 }
 
 func (a *App) deleteRole(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	if err := a.requireFreshMFA(r, tx, s); err != nil {
+		return err
+	}
 	if s.Role != "owner" {
 		return forbidden()
 	}
@@ -280,6 +293,23 @@ func (a *App) deleteRole(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *S
 	// A user can never delete the role they currently hold in this organization.
 	if name == s.Role {
 		return apiError{409, "own_role", "You cannot delete the role you currently hold."}
+	}
+	var previous []string
+	var rev int64
+	if err := tx.QueryRow(r.Context(), "SELECT permissions,revision FROM roles WHERE name=$1 AND NOT builtin FOR UPDATE", name).Scan(&previous, &rev); err != nil {
+		if err == pgx.ErrNoRows {
+			return forbidden()
+		}
+		return err
+	}
+	var version struct {
+		Revision int64 `json:"revision"`
+	}
+	if err := decode(w, r, &version); err != nil {
+		return err
+	}
+	if version.Revision != rev {
+		return apiError{409, "revision_conflict", "Reload this role."}
 	}
 	_, used, e := roleHolders(r.Context(), tx, name)
 	if e != nil {
@@ -295,7 +325,7 @@ func (a *App) deleteRole(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *S
 	if tag.RowsAffected() == 0 {
 		return apiError{404, "role_not_found", "Only custom roles can be deleted."}
 	}
-	if e := audit(r.Context(), tx, s.OrganizationID, s.UserID, "role.delete", name); e != nil {
+	if e := auditAccessChange(r.Context(), tx, s, "role.delete", name, previous, nil); e != nil {
 		return e
 	}
 	if e := tx.Commit(r.Context()); e != nil {
@@ -303,4 +333,14 @@ func (a *App) deleteRole(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *S
 	}
 	reply(w, 200, map[string]bool{"ok": true})
 	return nil
+}
+
+func auditAccessChange(ctx context.Context, tx pgx.Tx, s *Session, action, target string, previous, current any) error {
+	details, err := json.Marshal(map[string]any{"before": previous, "after": current})
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO audit(organization_id,actor,action,target,details,api_key_id,oauth_client)
+ VALUES($1,$2,$3,$4,$5::jsonb,nullif(current_setting('milvago.api_key_id',true),'')::uuid,nullif(current_setting('milvago.oauth_client',true),''))`, s.OrganizationID, s.UserID, action, target, details)
+	return err
 }

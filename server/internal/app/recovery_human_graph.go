@@ -291,7 +291,7 @@ func validRecoveryHumanGraph(graph recoveryHumanGraph) bool {
 	for _, v := range graph.Roles {
 		key := v.Organization + "\x00" + v.Name
 		_, builtinName := builtinRolePermissions[v.Name]
-		if !orgs[v.Organization] || roles[key] || !recoveryHumanText(v.Name, 60, false) || !validPermissions(v.Permissions) || builtinName != v.Builtin {
+		if !orgs[v.Organization] || roles[key] || !recoveryHumanText(v.Name, 60, false) || !allHeld(append(slices.Clone(permissionCatalog), retiredPermissions...), v.Permissions) || builtinName != v.Builtin {
 			return false
 		}
 		roles[key] = true

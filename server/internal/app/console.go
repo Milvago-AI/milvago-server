@@ -318,12 +318,12 @@ func (a *App) settings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Ses
 	// edits an instance-level value, so the response must not claim it can. This
 	// route is also an MCP tool, so the claim is read by a model as well as by the
 	// console.
-	return jsonQuery(w, r, tx, `SELECT jsonb_build_object('name',o.name,'event_retention_days',s.retention_days,'audit_retention_days',s.audit_retention_days,'public_url',(SELECT public_url FROM app_config),'public_url_confirmed',(SELECT public_url_confirmed FROM app_config),'public_url_editable',(o.parent_id IS NULL AND $2='owner' AND $3),'default_language',(SELECT default_language FROM app_config),'default_language_editable',(o.parent_id IS NULL AND $2='owner' AND $3)) FROM settings s JOIN organizations o ON o.id=s.organization_id WHERE s.organization_id=$1`, s.OrganizationID, s.Role, !s.pinned())
+	return jsonQuery(w, r, tx, `SELECT jsonb_build_object('name',o.name,'event_retention_days',CASE WHEN $4 THEN s.retention_days END,'audit_retention_days',CASE WHEN $4 THEN s.audit_retention_days END,'public_url',(SELECT public_url FROM app_config),'public_url_confirmed',(SELECT public_url_confirmed FROM app_config),'public_url_editable',(o.parent_id IS NULL AND $2='owner' AND $3),'default_language',(SELECT default_language FROM app_config),'default_language_editable',(o.parent_id IS NULL AND $2='owner' AND $3)) FROM settings s JOIN organizations o ON o.id=s.organization_id WHERE s.organization_id=$1`, s.OrganizationID, s.Role, !s.pinned(), hasPermission(s.Permissions, "retention.read"))
 }
 
 type settingsUpdate struct {
 	Name            string  `json:"name"`
-	Days            int     `json:"event_retention_days"`
+	Days            *int    `json:"event_retention_days"`
 	AuditDays       *int    `json:"audit_retention_days"`
 	PublicURL       string  `json:"public_url"`
 	DefaultLanguage *string `json:"default_language"`
@@ -393,12 +393,31 @@ func (a *App) updateInstanceSettings(r *http.Request, tx pgx.Tx, s *Session, bod
 }
 
 func (a *App) putSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	if !hasPermission(s.Permissions, permSettingsManage) && !hasPermission(s.Permissions, "retention.manage") && !hasPermission(s.Permissions, permOrganizationsManage) {
+		return forbidden()
+	}
 	var body settingsUpdate
 	if e := decode(w, r, &body); e != nil {
 		return e
 	}
 	body.Name = strings.TrimSpace(body.Name)
-	if len(body.Name) < 1 || len(body.Name) > 120 || body.Days < 1 || body.Days > maxDataRetentionDays {
+	canReadRetention := hasPermission(s.Permissions, "retention.read")
+	if !canReadRetention && (body.Days != nil || body.AuditDays != nil) {
+		return forbidden()
+	}
+	var currentDays, currentAuditDays int
+	if e := tx.QueryRow(r.Context(), `SELECT retention_days,audit_retention_days FROM settings WHERE organization_id=$1 FOR UPDATE`, s.OrganizationID).Scan(&currentDays, &currentAuditDays); e != nil {
+		return e
+	}
+
+	days := currentDays
+	if body.Days != nil {
+		days = *body.Days
+	}
+	if !hasPermission(s.Permissions, "retention.manage") && (days != currentDays || body.AuditDays != nil && *body.AuditDays != currentAuditDays) {
+		return forbidden()
+	}
+	if len(body.Name) < 1 || len(body.Name) > 120 || days < 1 || days > maxDataRetentionDays {
 		return bad("Name must contain 1 to 120 characters and retention must be between 1 and 1095 days.")
 	}
 	if body.AuditDays != nil && (*body.AuditDays < 730 || *body.AuditDays > maxDataRetentionDays) {
@@ -420,7 +439,7 @@ func (a *App) putSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	if _, e := tx.Exec(r.Context(), `UPDATE organizations SET name=$1 WHERE id=$2`, body.Name, s.OrganizationID); e != nil {
 		return e
 	}
-	if body.Days > 180 {
+	if days != currentDays && days > 180 {
 		p, e := a.readPrivacy(r.Context(), tx, s.OrganizationID)
 		if e != nil {
 			return e
@@ -432,19 +451,15 @@ func (a *App) putSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	// Shortening retention deletes history within the hour, prompts retained with it
 	// by cascade: the same irreversible deletion the content purge guards with a fresh
 	// second factor, so it gets the same guard here (audit of 2026-09-24).
-	var currentDays, currentAuditDays int
-	if e := tx.QueryRow(r.Context(), `SELECT retention_days,audit_retention_days FROM settings WHERE organization_id=$1 FOR UPDATE`, s.OrganizationID).Scan(&currentDays, &currentAuditDays); e != nil {
-		return e
-	}
 	if body.AuditDays == nil {
 		body.AuditDays = &currentAuditDays
 	}
-	if body.Days < currentDays || *body.AuditDays < currentAuditDays {
+	if days < currentDays || *body.AuditDays < currentAuditDays {
 		if e := a.requireFreshPerson(r, tx, s); e != nil {
 			return e
 		}
 	}
-	if _, e := tx.Exec(r.Context(), `UPDATE settings SET retention_days=$1,audit_retention_days=$3 WHERE organization_id=$2`, body.Days, s.OrganizationID, *body.AuditDays); e != nil {
+	if _, e := tx.Exec(r.Context(), `UPDATE settings SET retention_days=$1,audit_retention_days=$3 WHERE organization_id=$2`, days, s.OrganizationID, *body.AuditDays); e != nil {
 		return e
 	}
 	if e := audit(r.Context(), tx, s.OrganizationID, s.UserID, "settings.update", s.OrganizationID); e != nil {
@@ -458,6 +473,11 @@ func (a *App) putSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	} else if e := tx.Commit(r.Context()); e != nil {
 		return e
 	}
-	reply(w, 200, map[string]any{"name": body.Name, "event_retention_days": body.Days, "audit_retention_days": *body.AuditDays, "public_url": instance.URL, "public_url_confirmed": instance.Confirmed, "public_url_editable": instance.Editable, "default_language": instance.Language, "default_language_editable": instance.Editable})
+	response := map[string]any{"name": body.Name, "event_retention_days": days, "audit_retention_days": *body.AuditDays, "public_url": instance.URL, "public_url_confirmed": instance.Confirmed, "public_url_editable": instance.Editable, "default_language": instance.Language, "default_language_editable": instance.Editable}
+	if !canReadRetention {
+		response["event_retention_days"] = nil
+		response["audit_retention_days"] = nil
+	}
+	reply(w, 200, response)
 	return nil
 }

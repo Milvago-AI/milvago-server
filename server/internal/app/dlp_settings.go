@@ -37,16 +37,16 @@ func initializeDLP(ctx context.Context, tx pgx.Tx, role string) error {
 }
 
 func (a *App) registerDLPRoutes() {
-	a.console("GET /api/dlp/settings", permPolicyManage, a.dlpSettings)
-	a.console("PUT /api/dlp/settings", permPolicyManage, a.putDLPSettings)
+	a.console("GET /api/dlp/settings", "dlp.read", a.dlpSettings)
+	a.console("PUT /api/dlp/settings", "dlp.publish", a.putDLPSettings)
 	for _, scope := range []string{"groups", "devices"} {
-		a.console("GET /api/"+scope+"/{id}/dlp", permPolicyManage, a.dlpSettings)
-		a.console("PUT /api/"+scope+"/{id}/dlp", permPolicyManage, a.putDLPSettings)
+		a.console("GET /api/"+scope+"/{id}/dlp", "dlp.read", a.dlpSettings)
+		a.console("PUT /api/"+scope+"/{id}/dlp", "dlp.publish", a.putDLPSettings)
 	}
-	a.console("POST /api/dlp/compile", permPolicyManage, a.compileDLP)
-	a.console("POST /api/dlp/evaluate", permPolicyManage, a.evaluateDLP)
-	a.console("GET /api/dlp/status", permPolicyManage, a.dlpStatus)
-	a.console("GET /api/dlp/decisions", permEventsRead, a.dlpDecisions)
+	a.console("POST /api/dlp/compile", "dlp.manage", a.compileDLP)
+	a.console("POST /api/dlp/evaluate", "dlp.manage", a.evaluateDLP)
+	a.console("GET /api/dlp/status", "dlp.read", a.dlpStatus)
+	a.console("GET /api/dlp/decisions", "dlp.decisions.read", a.dlpDecisions)
 }
 
 func dlpFingerprint(policy DLPPolicy) string {
@@ -367,16 +367,19 @@ func newActiveDLP(old, next DLPPolicy) bool {
 }
 
 func (a *App) putDLPSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	domain, kind, id, err := dlpScope(r, s)
-	if err != nil {
+	if !hasPermission(s.Permissions, "dlp.manage") || !hasPermission(s.Permissions, "dlp.read") {
+		return forbidden()
+	}
+	var body dlpUpdate
+	if err := decode(w, r, &body); err != nil {
 		return err
 	}
-	var body struct {
-		Revision  int64     `json:"revision"`
-		Policy    DLPPolicy `json:"policy"`
-		Inherited bool      `json:"inherited"`
-	}
-	if err = decode(w, r, &body); err != nil {
+	return a.applyDLPUpdate(w, r, tx, s, body)
+}
+func (a *App) applyDLPUpdate(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session, body dlpUpdate) error {
+
+	domain, kind, id, err := dlpScope(r, s)
+	if err != nil {
 		return err
 	}
 	if body.Policy.Domain != domain {

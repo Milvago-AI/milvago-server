@@ -43,13 +43,6 @@ func validateInviteRequest(r *http.Request, tx pgx.Tx, s *Session, body *inviteR
 	} else if !may {
 		return notGranted()
 	}
-	var known bool
-	if e := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM roles WHERE name=$1)`, body.Role).Scan(&known); e != nil {
-		return e
-	}
-	if !known {
-		return bad("Unknown role for this organization.")
-	}
 	return nil
 }
 
@@ -302,6 +295,11 @@ func (a *App) invite(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessi
 	var body inviteRequest
 	if e := decode(w, r, &body); e != nil {
 		return e
+	}
+	if body.Role == "owner" {
+		if err := a.requireFreshMFA(r, tx, s); err != nil {
+			return err
+		}
 	}
 	if e := validateInviteRequest(r, tx, s, &body); e != nil {
 		return e

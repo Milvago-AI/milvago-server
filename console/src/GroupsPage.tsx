@@ -45,7 +45,7 @@ export function GroupsPage() {
   const [create, setCreate] = useState(false);
   const [edit, setEdit] = useState<DeviceGroup>();
   const [remove, setRemove] = useState<DeviceGroup>();
-  const manage = can(session, "devices.manage");
+  const manage = can(session, "groups.manage");
   // Deleting the open group returns to the list; that navigation must not wipe
   // the confirmation it just produced.
   const keepSuccess = useRef(false);
@@ -316,7 +316,7 @@ function GroupDetail({ group, area, setArea, reload, rename, remove, notify }: R
   const { current: currentPage, pages: pageCount } = useBoundedPage(page, setPage, size, devices.data?.total ?? devices.data?.items.length);
   const mutation = useMutation();
   const [adding, setAdding] = useState(false);
-  const manage = can(session, "devices.manage");
+  const manage = can(session, "groups.manage");
   const areas: GroupArea[] = ["details", ...(can(session, "policy.manage") ? (["policy"] as GroupArea[]) : [])];
   const current = areas.includes(area) ? area : "details";
   // One request per device, like the bulk actions elsewhere: a refused device is

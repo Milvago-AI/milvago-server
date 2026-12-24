@@ -23,6 +23,9 @@ var windowsPackageReadme []byte
 // Only the provisioning document varies by organization. The MSI and script
 // are copied from the verified release before they enter the ZIP.
 func (a *App) downloadWindowsPackage(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	if !hasPermission(s.Permissions, "deployment_keys.read") {
+		return forbidden()
+	}
 	if err := requireIndividual(r); err != nil {
 		return err
 	}
