@@ -115,8 +115,9 @@ Console table â€” for each key of `dependencies` and `devDependencies` in
 Container images table â€” read the `image:` values in `compose.yaml` and the `FROM` lines
 of `deploy/Dockerfile`, then look up each image's license.
 
-Updated on 2026-12-14 from `server/go.mod`, `console/package-lock.json`, `compose.yaml`,
-`install-private.sh` and `deploy/Dockerfile`.
+Direct Go and console dependencies were checked on 2026-12-14 against `server/go.mod`,
+`console/package.json` and `console/package-lock.json`. The PostgreSQL, Keycloak and Rust
+tags match `compose.yaml` and `deploy/Dockerfile`.
 
 ## Discovery engine and catalogue
 

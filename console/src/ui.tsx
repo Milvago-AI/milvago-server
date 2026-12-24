@@ -217,8 +217,13 @@ function errorTitle(error: unknown, t: Translate) {
 const knownErrorMessages: Partial<Record<string, TranslationKey>> = {
   download_failed: "downloadUnavailable",
   installer_unavailable: "verifiedReleaseUnavailable",
+  async_required: "historyInteractiveRequired",
+  historical_task_unavailable: "historyTaskUnavailable",
   invalid_search_regex: "eventQueryRegex",
+  membership_changed: "membershipChanged",
+  recovery_journal_unavailable: "changeConfirmationPending",
   read_timeout: "dataReadTimeout",
+  read_capacity: "dataReadCapacity",
   response_too_large: "dataResponseTooLarge",
   license_restricted: "licenseErrorRestricted",
   license_required: "licenseErrorRequired",
@@ -237,7 +242,18 @@ export function ErrorNotice({ error, retry }: Readonly<{ error: unknown; retry?:
   let text = t("cannotReachTheServerCheckYour");
   if (error instanceof ApiError) text = error.message;
   if (knownKey) text = t(knownKey);
-  return <div className="notice error" role="alert"><Icon name="alert" /><div><strong>{errorTitle(error, t)}</strong><p>{text}</p></div>{retry && <button type="button" className="button secondary small" onClick={retry}>{t("retry")}</button>}</div>;
+  const historical = error instanceof ApiError && error.code === 'async_required';
+  const historicalFamily = error instanceof ApiError && error.historicalFamily ? error.historicalFamily : location.hash.startsWith('#applications') ? 'inventory' : 'conversations';
+  return <div className="notice error" role="alert"><Icon name="alert" /><div><strong>{errorTitle(error, t)}</strong><p>{text}</p></div>{historical ? <button type="button" className="button secondary small" onClick={() => openHistoricalWorkspace(historicalFamily)}>{t('historyNew')}</button> : retry && <button type="button" className="button secondary small" onClick={retry}>{t("retry")}</button>}</div>;
+}
+export function openHistoricalWorkspace(family: 'inventory' | 'conversations' | 'events') {
+  window.dispatchEvent(new CustomEvent('milvago:open-history', { detail: family }));
+}
+export function CurrentPresenceNotice({ days }: Readonly<{ days?: number }>) {
+  const t = useText(); const { session } = useContext(Context);
+  if (!Number.isSafeInteger(days) || !days || days < 1 || days > 31) return null;
+  const historical = !session.privacy?.aggregate_only && (can(session, 'policy.manage') || can(session, 'discovery.read') && can(session, 'devices.read'));
+  return <Notice action={historical ? <button type="button" className="button secondary small" onClick={() => openHistoricalWorkspace('inventory')}>{t('historyNew')}</button> : undefined}>{t('inventoryPresenceWindow', [days])}</Notice>;
 }
 export function Loading() { const t = useText(); return <output className="loading"><span className="spinner" />{t("loading")}</output>; }
 export function ResourceView<T>({ resource, children }: Readonly<{ resource: ReturnType<typeof useResource<T>>; children: (data: T) => ReactNode }>) {

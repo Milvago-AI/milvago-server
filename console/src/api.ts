@@ -38,7 +38,7 @@ export type LicenseStatus = {
   locked: boolean;
 };
 export type Role = { name: string; permissions: string[]; builtin: boolean };
-export type RoleMember = { id: string; email: string; display_name: string };
+export type RoleMember = { id: string; email: string; display_name: string; membership_generation?: string };
 export type RoleMembersResponse = { items: RoleMember[]; total: number };
 export type Overview = {
   period_hours: number;
@@ -93,6 +93,7 @@ export type DeploymentKey = {
   uses: number;
 };
 export type Member = {
+  membership_generation?: string;
   id: string;
   email: string;
   display_name: string;
@@ -114,6 +115,7 @@ export type Audit = {
 export type Settings = {
   name: string;
   event_retention_days: number;
+  audit_retention_days?: number;
   public_url: string;
   public_url_confirmed: boolean;
   public_url_editable: boolean;
@@ -205,10 +207,12 @@ export type DirectoryUser = {
 export class ApiError extends Error {
   status: number;
   code: string;
-  constructor(status: number, code: string, message: string) {
+  historicalFamily?: 'inventory' | 'conversations' | 'events';
+  constructor(status: number, code: string, message: string, historicalFamily?: 'inventory' | 'conversations' | 'events') {
     super(message);
     this.status = status;
     this.code = code;
+    this.historicalFamily = historicalFamily;
   }
 }
 
@@ -267,6 +271,7 @@ export async function requestRaw(
     body?: unknown;
     csrf?: string;
     signal?: AbortSignal;
+    idempotencyKey?: string;
     /** Overrides the default `application/json` Accept header, e.g. for a binary download. */
     accept?: string;
     /** Error code used when the server's error body carries none of its own. */
@@ -286,6 +291,7 @@ export async function requestRaw(
         ? { "Content-Type": "application/json" }
         : {}),
       ...(options.csrf ? { "X-CSRF-Token": options.csrf } : {}),
+      ...(options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : {}),
     },
     ...(options.body !== undefined
       ? { body: JSON.stringify(options.body) }
@@ -312,6 +318,7 @@ export async function requestRaw(
       response.status,
       typeof error.error === "string" ? error.error : options.fallbackCode ?? "request_failed",
       typeof error.message === "string" ? error.message : options.fallbackMessage?.(response.status) ?? `HTTP ${response.status}`,
+      error.error === 'async_required' ? (path.startsWith('/api/detection/') || path.startsWith('/api/discovery/inventory') ? 'inventory' : path.split('?')[0] === '/api/shadow/conversations' ? 'conversations' : 'events') : undefined,
     );
   }
   return response;
@@ -323,6 +330,7 @@ export async function request<T>(
     body?: unknown;
     csrf?: string;
     signal?: AbortSignal;
+    idempotencyKey?: string;
   } = {},
 ): Promise<T> {
   const method = (options.method ?? 'GET').toUpperCase();

@@ -136,8 +136,8 @@ jobs:
           # Builds and scans may take minutes. Verify the actual destinations
           # again before the first write, including signatures of reused images.
           require_private_destination() {
-            local image="$1" package="$2" visibility
-            if [[ "$image" != "ghcr.io/milvago-ai/$package:sha-$GITHUB_SHA" ]]; then
+            local image="$1" prefix="$2" package=milvago-server-dev visibility
+            if [[ "$image" != "ghcr.io/milvago-ai/$package:${prefix}sha-$GITHUB_SHA" ]]; then
               echo "::error::Unexpected development image destination."
               exit 1
             fi
@@ -147,9 +147,9 @@ jobs:
               exit 1
             fi
           }
-          require_private_destination "$IMAGE" milvago-server-dev
-          require_private_destination "$BACKUP_IMAGE" milvago-server-dev-backup
-          require_private_destination "$IDENTITY_IMAGE" milvago-server-dev-identity
+          require_private_destination "$IMAGE" ""
+          require_private_destination "$BACKUP_IMAGE" "backup-"
+          require_private_destination "$IDENTITY_IMAGE" "identity-"
       - name: Publish and sign image
         id: signed
         env:

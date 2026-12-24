@@ -19,8 +19,9 @@ function releaseTarget(branch, version, revision, suffix = '') {
   const validated = releaseVersion(version);
   if (typeof revision !== 'string' || !/^[a-f0-9]{40}$/.test(revision)) throw new Error('Expected a full source commit.');
   if (branch !== 'main' && branch !== 'dev') throw new Error('Images can only be published from dev or main.');
-  const name = (branch === 'main' ? 'milvago-server' : 'milvago-server-dev') + suffix;
-  const tag = branch === 'main' ? validated : 'sha-' + revision;
+  const name = branch === 'main' ? 'milvago-server' + suffix : 'milvago-server-dev';
+  const prefix = suffix ? suffix.slice(1) + '-' : '';
+  const tag = branch === 'main' ? validated : prefix + 'sha-' + revision;
   return { name, image: `ghcr.io/milvago-ai/${name}:${tag}` };
 }
 
@@ -162,9 +163,11 @@ async function metadata() {
   const { image: identityImage, name: identityPackage } = releaseTarget(branch, version, process.env.GITHUB_SHA, '-identity');
   const values = {version,image,package:pkg,production:String(branch==='main'),backup_image:backupImage,backup_package:backupPackage,
     identity_image:identityImage,identity_package:identityPackage};
+  const existingDigests = new Set();
   for (const item of [{image,package:pkg,key:'existing'},{image:backupImage,package:backupPackage,key:'backup_existing'},
     {image:identityImage,package:identityPackage,key:'identity_existing'}]) {
   const repository = `milvago-ai/${item.package}`;
+  if (!item.image.startsWith('ghcr.io/' + repository + ':')) throw new Error('Image and package disagree.');
   const auth = await fetch(`https://ghcr.io/token?service=ghcr.io&scope=repository:${repository}:pull`, {
     headers:{Authorization:'Basic '+Buffer.from(`${process.env.GITHUB_ACTOR}:${process.env.GH_TOKEN}`).toString('base64')},redirect:'error',signal:AbortSignal.timeout(30000),
   });
@@ -178,6 +181,8 @@ async function metadata() {
   else if (manifest.ok) {
     const digest = manifest.headers.get('docker-content-digest');
     if (!/^sha256:[a-f0-9]{64}$/.test(digest)) throw new Error('Registry returned an invalid digest.');
+    if (existingDigests.has(digest)) throw new Error('Image roles must have distinct digests.');
+    existingDigests.add(digest);
     values[item.key] = item.image+'@'+digest;
   } else throw new Error('Cannot determine whether the immutable tag exists: HTTP '+manifest.status);
   }

@@ -62,4 +62,6 @@ For anything with a security dimension, follow `SECURITY.md` instead — not the
 The release pipeline is prepared but has not published `v1.0.0`. A release from `main` publishes
 the anonymous public image `ghcr.io/milvago-ai/milvago-server:1.0.0`, pinned to its immutable
 digest and signed with cosign. It never publishes `latest`. Builds from `dev` use the separate
-private package `ghcr.io/milvago-ai/milvago-server-dev:sha-<full-commit>`.
+private package `ghcr.io/milvago-ai/milvago-server-dev`. Each commit has three tags
+for the application (`sha-<full-commit>`), backup (`backup-sha-<full-commit>`) and
+identity (`identity-sha-<full-commit>`). Each image has its own digest and signature.

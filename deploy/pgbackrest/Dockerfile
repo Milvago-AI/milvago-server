@@ -57,6 +57,12 @@ COPY --chmod=0555 server/cmd/milvago-backup/ ./cmd/milvago-backup/
 COPY --from=native /build/out/pgbackrest /native/pgbackrest
 COPY --from=postgres-support /tmp/postgres-bundle/ /native/postgres-support/
 USER 65532:65532
+# Resolve the exact dependency selected by go.mod, even after a version bump.
+RUN --network=none set -eu; \
+    directory="$(GOPROXY=off go list -mod=readonly -m -f '{{.Dir}}' golang.org/x/sys)"; \
+    case "$directory" in /go/pkg/mod/golang.org/x/sys@v*) ;; *) exit 1 ;; esac; \
+    test -s "$directory/LICENSE"; test ! -L "$directory/LICENSE"; \
+    install -m 0644 "$directory/LICENSE" /tmp/golang-x-sys-LICENSE
 ARG MILVAGO_BUILD_TAGS=""
 RUN --network=none timeout 180 sh -ec 'export GOPROXY=off GOSUMDB=off GOFLAGS="-mod=readonly -p=2"; go vet -tags "$MILVAGO_BUILD_TAGS" ./internal/backup ./cmd/milvago-backup; go test -race -tags "$MILVAGO_BUILD_TAGS" -count=1 -timeout=90s ./internal/backup ./cmd/milvago-backup; native_digest="$(sha256sum /native/pgbackrest | cut -d " " -f 1)"; postgres_digest="$(cd /native/postgres-support && sha256sum milvago_lockcheck.so milvago_lockcheck.control milvago_lockcheck--1.0.sql | sha256sum | cut -d " " -f 1)"; CGO_ENABLED=0 go build -tags "$MILVAGO_BUILD_TAGS" -trimpath -ldflags "-s -w -X milvago/server/internal/backup.NativeDigest=$native_digest -X milvago/server/internal/backup.PostgresSupportDigest=$postgres_digest" -o /tmp/milvago-backup ./cmd/milvago-backup; go version -m /tmp/milvago-backup > /tmp/helper-buildinfo.txt'
 
@@ -71,7 +77,7 @@ COPY --from=postgres-support --chmod=0444 /tmp/postgres-bundle/milvago_lockcheck
 COPY --from=postgres-support --chown=999:999 /tmp/postgres-empty/ /var/lib/milvago/postgres-support/extension/
 COPY --from=helper /tmp/helper-buildinfo.txt /usr/share/milvago/backup-helper-buildinfo.txt
 COPY --from=helper /usr/local/go/LICENSE /licenses/Go-LICENSE
-COPY --from=helper /go/pkg/mod/golang.org/x/sys@v0.50.0/LICENSE /licenses/golang-x-sys-LICENSE
+COPY --from=helper /tmp/golang-x-sys-LICENSE /licenses/golang-x-sys-LICENSE
 USER 65532:65532
 RUN ["/usr/local/bin/pgbackrest", "version"]
 RUN ["/milvago-backup", "binary-digest"]

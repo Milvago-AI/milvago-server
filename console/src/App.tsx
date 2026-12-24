@@ -1,4 +1,5 @@
 import { CertificateRecovery } from './CertificateRecovery';
+import { HistoricalJobs } from "./HistoricalJobs";
 import { UsageOverview } from './UsageOverview';
 import { useTheme } from './useTheme';
 import { DlpPage } from "./dlp/DlpPage";
@@ -165,7 +166,7 @@ const pageViews: Partial<Record<Page, (context: PageContext) => ReactNode>> = {
   events: ({ session, t }) => {
     if (!canAnalyze(session))
       return <Empty title={t("accessRequiresAnAnalystOrAdministrator")} />;
-    return <ConversationsPage />;
+    return <><ConversationsPage /><HistoricalJobs /></>;
   },
   devices: ({ session, t }) => {
     if (session.privacy?.aggregate_only || !can(session, "devices.read"))
@@ -179,7 +180,11 @@ const pageViews: Partial<Record<Page, (context: PageContext) => ReactNode>> = {
   },
   applications: ({ session, t }) => {
     if (!can(session, "discovery.read") && !can(session, "policy.manage")) return <Empty title={t("accessRestricted")} />;
-    return <DiscoveryHub key={session.organization.id + session.user.id} />;
+    return <>
+      <DiscoveryHub key={session.organization.id + session.user.id} />
+      {!session.privacy?.aggregate_only && (can(session, "policy.manage")
+        || (can(session, "discovery.read") && can(session, "devices.read"))) && <HistoricalJobs only="ai-inventory" />}
+    </>;
   },
   observability: ({ session, t }) => {
     if (session.edition !== "commercial" || !can(session, "observability.manage"))
@@ -215,6 +220,7 @@ const pageViews: Partial<Record<Page, (context: PageContext) => ReactNode>> = {
     return (
       <>
         <PageBar title={t("auditLog")} />
+        <HistoricalJobs />
         <AuditPanel />
       </>
     );
@@ -1829,7 +1835,7 @@ function MemberDialog({
       if (action === "role") await mutation.run(`${path}/role`, "PUT", { role });
       else if (action === "language")
         await mutation.run(`${path}/language`, "PUT", { language: memberLanguage });
-      else await mutation.run(path, "DELETE");
+      else await mutation.run(path, "DELETE", member.membership_generation ? { generation: member.membership_generation } : undefined);
       await done();
     } catch {
       /* Role and last-owner protections are enforced by the server. */
@@ -2307,6 +2313,7 @@ function SettingsEditor({ initial }: Readonly<{ initial: Settings }>) {
       const updated = await mutation.run<Settings>("/api/settings", "PUT", {
         name: settings.name,
         event_retention_days: settings.event_retention_days,
+        audit_retention_days: settings.audit_retention_days ?? 730,
         public_url: settings.public_url,
         ...(settings.default_language_editable ? { default_language: settings.default_language ?? "en" } : {}),
       });
@@ -2384,7 +2391,7 @@ function SettingsEditor({ initial }: Readonly<{ initial: Settings }>) {
             type="number"
             required
             min={1}
-            max={365}
+            max={1095}
             value={settings.event_retention_days}
             onChange={(e) => {
               setSaved(false);
@@ -2397,6 +2404,13 @@ function SettingsEditor({ initial }: Readonly<{ initial: Settings }>) {
           <span className="field-help">
             {t("theServerValidatesAndAppliesThe")}
           </span>
+        </label>
+        <label>
+          {t("auditRetentionDays")}
+          <input type="number" required min={730} max={1095}
+            value={settings.audit_retention_days ?? 730}
+            onChange={e => { setSaved(false); setSettings({ ...settings, audit_retention_days: Number(e.target.value) }); }} />
+          <span className="field-help">{t("auditRetentionDaysHelp")}</span>
         </label>
       </fieldset>
       {manage && (

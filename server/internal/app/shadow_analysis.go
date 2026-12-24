@@ -306,12 +306,21 @@ const shadowProjection = `e.id,e.kind,e.occurred_at,e.provider,e.source,e.tool,e
 // file names: when their reporting is disabled, the attachment record carries none
 // (observed 2026-09-15 on correlation 224a8be4).
 func attachmentOnly(alias string) string {
+	return attachmentPredicate(alias, 0)
+}
+
+// Keep the legacy classifier (including its collation and long-key rules)
+// for all readers. Period reports can additionally bind a history boundary.
+func attachmentPredicate(alias string, oldestParam int) string {
 	a := alias + "."
 	// API metadata is limited to 200 bytes. Keep a wider bounded index for old
 	// UTF-8 values, excluding oversized legacy values from the B-tree.
 	// Keep a separate exact fallback so online index installation never rejects
 	// old rows and the planner can prove the indexed branch's partial predicate.
 	lookup := `SELECT 1 FROM shadow_event_metadata b WHERE b.organization_id=` + a + `organization_id AND b.device_id=` + a + `device_id AND b.correlation_id=` + a + `correlation_id AND b.kind='prompt' AND b.characters>0`
+	if oldestParam > 0 {
+		lookup += fmt.Sprintf(" AND b.occurred_at >= $%d::timestamptz", oldestParam)
+	}
 	bounded := lookup + ` AND b.correlation_id<>'' AND octet_length(b.correlation_id)`
 	// Under a nondeterministic collation, equal values may have different byte
 	// lengths. Retain the original lookup there; this catalogue check is an
@@ -544,7 +553,7 @@ func (a *App) shadowEventDetail(w http.ResponseWriter, r *http.Request, tx pgx.T
 //
 // The accounts are sealed per event, so one representative record per bucket is
 // opened — the most recent, to name a person by what the machine reports now.
-func (a *App) osAccountNames(r *http.Request, tx pgx.Tx, f shadowFilter) ([]byte, int, error) {
+func (a *App) osAccountNames(r *http.Request, tx pgx.Tx, f shadowFilter, oldest time.Time) ([]byte, int, error) {
 	empty := []byte("{}")
 	yes, e := revealed(r, tx, "unknown")
 	if e != nil || !yes {
@@ -554,6 +563,16 @@ func (a *App) osAccountNames(r *http.Request, tx pgx.Tx, f shadowFilter) ([]byte
 	if p == nil {
 		return nil, 0, errors.New("privacy context missing")
 	}
+	// Identity is unavailable for most maps. Avoid building the matching
+	// query unless an account could actually be selected.
+	const eligible = `e.kind='prompt' AND e.collaborator_id IS NULL AND e.user_key<>'' AND e."user"<>''`
+	var accounts bool
+	e = tx.QueryRow(r.Context(), `SELECT EXISTS (
+		SELECT FROM shadow_event_metadata e WHERE e.occurred_at BETWEEN $1 AND $2 AND `+eligible+")",
+		pgx.QueryExecModeDescribeExec, f.From, f.To).Scan(&accounts)
+	if e != nil || !accounts {
+		return empty, 0, e
+	}
 	type bucket struct{ key, device, event, cipher string }
 	buckets := []bucket{}
 	// Select one complete representative row per account. Window counts avoid
@@ -561,12 +580,12 @@ func (a *App) osAccountNames(r *http.Request, tx pgx.Tx, f shadowFilter) ([]byte
 	accountJoins := strings.Replace(shadowJoins, " FROM shadow_event_metadata e ", " FROM account_events e ", 1)
 	rows, e := tx.Query(r.Context(), `WITH account_events AS MATERIALIZED (
       SELECT e.organization_id,e.user_key,e.device_id,e.id,e.occurred_at,e.provider,e.tool,e.model,e.collaborator_id,e."user"
-      FROM shadow_event_metadata e WHERE `+f.EventWhere+` AND e.kind='prompt' AND e.collaborator_id IS NULL AND e.user_key<>'' AND e."user"<>'' AND NOT `+attachmentOnly("e")+`
+      FROM shadow_event_metadata e WHERE `+f.EventWhere+` AND `+eligible+` AND NOT `+attachmentPredicate("e", len(f.Args)+1)+`
     ), ranked AS (
       SELECT e.user_key,e.device_id,e.id,e."user",
       row_number() OVER(PARTITION BY e.user_key ORDER BY e.occurred_at DESC,e.id DESC,e.device_id DESC) recent,
       count(*) OVER(PARTITION BY e.user_key) events`+accountJoins+` WHERE `+f.JoinWhere+`
-    ) SELECT user_key,device_id::text,id::text,"user" FROM ranked WHERE recent=1 ORDER BY events DESC,user_key LIMIT `+strconv.Itoa(osAccountLimit), f.Args...)
+    ) SELECT user_key,device_id::text,id::text,"user" FROM ranked WHERE recent=1 ORDER BY events DESC,user_key LIMIT `+strconv.Itoa(osAccountLimit), append(append([]any{pgx.QueryExecModeDescribeExec}, f.Args...), oldest)...)
 	if e != nil {
 		return nil, 0, e
 	}
@@ -622,7 +641,14 @@ func (a *App) cartography(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	if e = pinConversationGlobalSourceNowait(r.Context(), tx, s.OrganizationID); e != nil {
 		return e
 	}
-	names, named, e := a.osAccountNames(r, tx, f)
+	// A companion can lie outside the chart, so include all retained days
+	// as well as any earlier part of the requested range.
+	var oldest time.Time
+	e = tx.QueryRow(r.Context(), `SELECT LEAST(date_trunc('day',public.conversation_retained_after(),'UTC'),$1::timestamptz)`, f.From).Scan(&oldest)
+	if e != nil {
+		return e
+	}
+	names, named, e := a.osAccountNames(r, tx, f, oldest)
 	if e != nil {
 		return e
 	}
@@ -632,8 +658,8 @@ func (a *App) cartography(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	// every browser flow at "unknown" while the name was collected all along. The
 	// correlation the extension puts on one submission is what holds the two together.
 	namesArg, criteriaArg := "$"+strconv.Itoa(len(f.Args)+1), "$"+strconv.Itoa(len(f.Args)+2)
-	// Materialize the narrow event scope before joining fleet metadata. This
-	// preserves every filter while preventing repeated historical range scans.
+	// Retain one filtered copy for all chart series. The exchange lookup
+	// needs only the newest nonempty label per device and correlation.
 	mapJoins := strings.Replace(shadowJoins, " FROM shadow_event_metadata e ", " FROM cartography_events e ", 1)
 
 	projection := cartographyProjection
@@ -642,9 +668,12 @@ func (a *App) cartography(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 		// needed only for an explicitly requested global regular expression.
 		projection += ",e.effort,e.session,e.url,e.platform_id,e.decision_reason,e.labels,e.files"
 	}
-	query := `WITH cartography_events AS MATERIALIZED (SELECT ` + projection + `,e.organization_id,e.user_key FROM shadow_event_metadata e WHERE ` + f.EventWhere + ` AND NOT ` + attachmentOnly("e") + `), filtered AS (SELECT ` + projection + `,` + actorBucket + ` actor_bucket,coalesce(c.alias,` + namesArg + `::jsonb->>(` + actorBucket + `),` + osAliasSQL + `,'Unattributed') actor_name` + mapJoins + ` WHERE ` + f.JoinWhere + `), exchange AS (SELECT device_id,correlation_id,(array_agg(model ORDER BY occurred_at DESC,id DESC) FILTER (WHERE model<>''))[1] model FROM filtered WHERE correlation_id<>'' GROUP BY 1,2), flows AS (SELECT f.actor_bucket actor_id,f.actor_name,f.tool,f.provider,coalesce(nullif(f.model,''),nullif(xm.model,''),'unknown') model,count(*) count` + flowSensitive + `,count(*) FILTER(WHERE f.action='blocked') blocked FROM filtered f LEFT JOIN exchange xm ON xm.device_id=f.device_id AND xm.correlation_id=f.correlation_id WHERE f.kind='prompt' GROUP BY f.actor_bucket,f.actor_name,f.tool,f.provider,5 LIMIT 10001), series AS (SELECT date_trunc('hour',occurred_at) at,count(*) requests FROM filtered WHERE kind='prompt' GROUP BY 1), capture AS (SELECT provider,count(*) FILTER(WHERE kind='navigation') navigations,count(*) FILTER(WHERE kind='prompt') requests,count(DISTINCT device_id) FILTER(WHERE kind='navigation') devices_seen,count(DISTINCT device_id) FILTER(WHERE kind='prompt') devices_reporting FROM filtered WHERE source='browser' GROUP BY provider) SELECT CASE WHEN (SELECT count(*) FROM flows)>10000 THEN '{"read_overflow":true}'::jsonb ELSE jsonb_build_object('totals',(SELECT jsonb_build_object('requests',count(*) FILTER(WHERE kind='prompt'),'responses',count(*) FILTER(WHERE kind='response'),'navigations',count(*) FILTER(WHERE kind='navigation'),'conversations',count(DISTINCT (device_id,conversation_id)) FILTER(WHERE conversation_id<>''),'actors',count(DISTINCT actor_bucket) FILTER(WHERE actor_bucket<>'unknown'),'tools',count(DISTINCT tool),'providers',count(DISTINCT provider),'models',count(DISTINCT model) FILTER(WHERE model<>'')` + totalSensitive + `,'blocked',count(*) FILTER(WHERE action='blocked')) FROM filtered),'flows',coalesce((SELECT jsonb_agg(x ORDER BY x.count DESC,x.actor_id,x.tool,x.provider,x.model) FROM flows x),'[]'::jsonb),'series',coalesce((SELECT jsonb_agg(x ORDER BY x.at) FROM series x),'[]'::jsonb),'capture',coalesce((SELECT jsonb_agg(x ORDER BY x.navigations DESC,x.provider) FROM capture x WHERE x.navigations>0),'[]'::jsonb),'unattributed',(SELECT count(*) FROM filtered WHERE collaborator_id IS NULL),'criteria',` + criteriaArg + `::jsonb) END`
+	query := `WITH cartography_events AS NOT MATERIALIZED (SELECT ` + projection + `,e.organization_id,e.user_key FROM shadow_event_metadata e WHERE ` + f.EventWhere + ` AND NOT ` + attachmentPredicate("e", len(f.Args)+3) + `), filtered AS MATERIALIZED (SELECT ` + projection + `,` + actorBucket + ` actor_bucket,coalesce(c.alias,` + namesArg + `::jsonb->>(` + actorBucket + `),` + osAliasSQL + `,'Unattributed') actor_name` + mapJoins + ` WHERE ` + f.JoinWhere + `), exchange AS (SELECT DISTINCT ON (device_id,correlation_id) device_id,correlation_id,model
+ FROM filtered WHERE model<>'' AND correlation_id<>'' AND EXISTS (
+ SELECT FROM filtered p WHERE p.kind='prompt' AND p.correlation_id<>'' AND p.model='')
+ ORDER BY device_id,correlation_id,occurred_at DESC,id DESC), flows AS (SELECT f.actor_bucket actor_id,f.actor_name,f.tool,f.provider,coalesce(nullif(f.model,''),nullif(xm.model,''),'unknown') model,count(*) count` + flowSensitive + `,count(*) FILTER(WHERE f.action='blocked') blocked FROM filtered f LEFT JOIN exchange xm ON xm.device_id=f.device_id AND xm.correlation_id=f.correlation_id WHERE f.kind='prompt' GROUP BY f.actor_bucket,f.actor_name,f.tool,f.provider,5 LIMIT 10001), series AS (SELECT date_trunc('hour',occurred_at) at,count(*) requests FROM filtered WHERE kind='prompt' GROUP BY 1), capture AS (SELECT provider,count(*) FILTER(WHERE kind='navigation') navigations,count(*) FILTER(WHERE kind='prompt') requests,count(DISTINCT device_id) FILTER(WHERE kind='navigation') devices_seen,count(DISTINCT device_id) FILTER(WHERE kind='prompt') devices_reporting FROM filtered WHERE source='browser' GROUP BY provider) SELECT CASE WHEN (SELECT count(*) FROM flows)>10000 THEN '{"read_overflow":true}'::jsonb ELSE jsonb_build_object('totals',(SELECT jsonb_build_object('requests',count(*) FILTER(WHERE kind='prompt'),'responses',count(*) FILTER(WHERE kind='response'),'navigations',count(*) FILTER(WHERE kind='navigation'),'conversations',count(DISTINCT (device_id,conversation_id)) FILTER(WHERE conversation_id<>''),'actors',count(DISTINCT actor_bucket) FILTER(WHERE actor_bucket<>'unknown'),'tools',count(DISTINCT tool),'providers',count(DISTINCT provider),'models',count(DISTINCT model) FILTER(WHERE model<>'')` + totalSensitive + `,'blocked',count(*) FILTER(WHERE action='blocked')) FROM filtered),'flows',coalesce((SELECT jsonb_agg(x ORDER BY x.count DESC,x.actor_id,x.tool,x.provider,x.model) FROM flows x),'[]'::jsonb),'series',coalesce((SELECT jsonb_agg(x ORDER BY x.at) FROM series x),'[]'::jsonb),'capture',coalesce((SELECT jsonb_agg(x ORDER BY x.navigations DESC,x.provider) FROM capture x WHERE x.navigations>0),'[]'::jsonb),'unattributed',(SELECT count(*) FROM filtered WHERE collaborator_id IS NULL),'criteria',` + criteriaArg + `::jsonb) END`
 	criteria, _ := json.Marshal(f.Criteria)
-	args := append(f.Args, names, criteria)
+	args := append(append([]any{pgx.QueryExecModeDescribeExec}, f.Args...), names, criteria, oldest)
 	if e = tx.QueryRow(r.Context(), query, args...).Scan(&raw); e != nil {
 		return e
 	}

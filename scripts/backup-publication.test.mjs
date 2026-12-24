@@ -144,7 +144,7 @@ docker() {
   assert.ok(!result.calls.includes('docker:tag') && !result.calls.includes('docker:build'));
 });
 
-test('development publication requires three existing private packages before registry login', () => {
+test('development publication requires a private package for each image before registry login', () => {
   const check = step('Reject a public development package before pushing');
   const probe = `gh() {
     if [[ "$2" == *"/$TEST_PACKAGE" ]]; then
@@ -154,11 +154,12 @@ test('development publication requires three existing private packages before re
       printf private
     fi
   }`;
-  const packages = { PACKAGE: 'milvago-server-dev', BACKUP_PACKAGE: 'milvago-server-dev-backup',
-    IDENTITY_PACKAGE: 'milvago-server-dev-identity' };
-  for (const name of Object.values(packages)) {
+  const packages = { PACKAGE: 'milvago-server-dev', BACKUP_PACKAGE: 'milvago-server-dev',
+    IDENTITY_PACKAGE: 'milvago-server-dev' };
+  for (const key of Object.keys(packages)) {
+    const name = key.toLowerCase();
     for (const visibility of ['private', 'public', 'internal', 'missing', '']) {
-      const result = run(check, probe, { ...packages, TEST_PACKAGE: name,
+      const result = run(check, probe, { ...packages, [key]: name, TEST_PACKAGE: name,
         GITHUB_REPOSITORY_OWNER: 'fixture-owner', VISIBILITY: visibility });
       assert.equal(result.status === 0, visibility === 'private', name + ' ' + visibility);
     }
@@ -183,11 +184,11 @@ test('dev signing rechecks the exact three image destinations after build and sc
       printf private
     fi
   }`;
-  const packages = { IMAGE: 'milvago-server-dev', BACKUP_IMAGE: 'milvago-server-dev-backup',
-    IDENTITY_IMAGE: 'milvago-server-dev-identity' };
+  const packages = { IMAGE: 'milvago-server-dev', BACKUP_IMAGE: 'milvago-server-dev', IDENTITY_IMAGE: 'milvago-server-dev' };
+  const prefixes = { IMAGE: '', BACKUP_IMAGE: 'backup-', IDENTITY_IMAGE: 'identity-' };
   const env = { GITHUB_REPOSITORY_OWNER: 'fixture-owner' };
   for (const [key, pkg] of Object.entries(packages)) {
-    env[key] = 'ghcr.io/milvago-ai/' + pkg + ':sha-' + 'a'.repeat(40);
+    env[key] = 'ghcr.io/milvago-ai/' + pkg + ':' + prefixes[key] + 'sha-' + 'a'.repeat(40);
   }
   const ok = run(check, probe, { ...env, TEST_PACKAGE: 'unused', VISIBILITY: '' });
   assert.equal(ok.status, 0);
@@ -199,7 +200,7 @@ test('dev signing rechecks the exact three image destinations after build and sc
       assert.notEqual(result.status, 0, pkg + ' ' + visibility);
     }
     for (const wrong of ['', env[key].replace('ghcr.io/', 'other.invalid/'),
-      env[key].replace('sha-', 'other-'), key === 'IMAGE' ? env.BACKUP_IMAGE : env[key].replace('-dev', '').replace(':sha-', '-dev:sha-')]) {
+      env[key].replace('sha-', 'other-'), key === 'IMAGE' ? env.BACKUP_IMAGE : env.IMAGE, env[key].replace('-dev:', ':')]) {
       assert.notEqual(run(check, probe, { ...env, [key]: wrong, TEST_PACKAGE: 'unused', VISIBILITY: '' }).status, 0);
     }
   }
