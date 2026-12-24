@@ -1119,6 +1119,8 @@ export const en = {
   auditRetentionDays: "Audit retention (days)",
   auditRetentionDaysHelp: "730 to 1095 days. Shortening retention requires a recent second factor.",
   textRetentionDays: "Text retention (days)",
+  restoredValueHours: "Restored values in AI answers (hours)",
+  restoredValueHoursHelp: "When a value was masked before sending, the person sees it again in the AI answer, highlighted. It stays in the memory of their browser for this long at most, and is erased when the browser closes. 0 turns this off. It is never sent to the AI or to Milvago.",
   retainSubmittedFileNames: "Retain submitted file names",
   namesOnlyNeverContentsTheyAre: "Names only, never contents. They are collected where a file actually enters the composer — selection, drop, paste; a file added through a path the page does not expose stays invisible.",
   turningContentOffStopsNewCollection: "Turning content off stops new collection and removes queued text on the next policy refresh. It does not delete metadata already received.",

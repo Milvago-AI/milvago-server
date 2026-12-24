@@ -9,7 +9,7 @@ const session = { user: { id: 'user-1', email: 'owner@example.org', display_name
 
 function panel(enrollment: ShadowConfig['enrollment']) {
   const update = vi.fn();
-  const config = { enrollment, collection: { enabled: true, store_content: false, store_file_names: true, content_retention_days: 7 } } as unknown as ShadowConfig;
+  const config = { enrollment, collection: { enabled: true, store_content: false, store_file_names: true, content_retention_days: 7, restored_value_hours: 24 } } as unknown as ShadowConfig;
   render(<Context.Provider value={{ language: 'en', session, refreshSession: async () => {} }}><CapturePanel config={config} update={update} device={false} /></Context.Provider>);
   return update;
 }

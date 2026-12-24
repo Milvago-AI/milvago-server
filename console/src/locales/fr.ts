@@ -1116,6 +1116,8 @@ export const fr: Record<TranslationKey, string> = {
   auditRetentionDays: "Conservation de l’audit (jours)",
   auditRetentionDaysHelp: "De 730 à 1095 jours. Réduire cette durée exige une vérification récente du second facteur.",
   textRetentionDays: "Conservation des textes (jours)",
+  restoredValueHours: "Valeurs réaffichées dans les réponses IA (heures)",
+  restoredValueHoursHelp: "Quand une valeur a été masquée avant l’envoi, la personne la revoit dans la réponse de l’IA, surlignée. Elle reste au plus ce temps dans la mémoire de son navigateur, et disparaît à sa fermeture. 0 désactive cet affichage. Elle n’est jamais envoyée à l’IA ni à Milvago.",
   retainSubmittedFileNames: "Conserver les noms des fichiers transmis",
   namesOnlyNeverContentsTheyAre: "Les noms seuls, jamais le contenu. Ils sont relevés là où un fichier entre réellement dans le composeur — sélection, dépôt, collage ; un fichier ajouté par un chemin que la page n’expose pas reste invisible.",
   turningContentOffStopsNewCollection: "La désactivation du contenu arrête les nouvelles collectes et retire les textes en attente au prochain rafraîchissement de politique. Elle ne supprime pas les métadonnées déjà reçues.",

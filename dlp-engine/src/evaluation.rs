@@ -1,6 +1,6 @@
 use crate::model::{
     Application, Decision, Detector, DetectorKind, Domain, Effect, Expr, Input, MAX_DEPTH, MAX_DETECTORS, MAX_LARGE_UNIT_TEXT, MAX_LARGE_UNIT_VALUES,
-    MAX_MATCHES, MAX_NODES, MAX_POLICY, MAX_RULES, MAX_TEXT, Mode, Output, Policy, Rule, Truth,
+    MAX_MATCHES, MAX_NODES, MAX_POLICY, MAX_RULES, MAX_TEXT, Masked, Mode, Output, Policy, Rule, Truth,
 };
 use regex::{Regex, RegexBuilder};
 use std::collections::{BTreeMap, BTreeSet};
@@ -383,7 +383,7 @@ fn group_truth(group: &Expr, values: &[Truth]) -> Truth {
 }
 
 #[derive(Clone)]
-struct Patch { field: String, index: usize, start: usize, end: usize, replacement: String, sources: Vec<(usize,String)>, mask: bool, priority: u16, id: String }
+struct Patch { field: String, index: usize, start: usize, end: usize, replacement: String, label: String, sources: Vec<(usize,String)>, mask: bool, priority: u16, id: String }
 fn effect_name(effect: &Effect) -> &'static str { match effect { Effect::Observe => "observe", Effect::Warn => "warn", Effect::Block => "block", Effect::Mask { .. } => "mask", Effect::Replace { .. } => "replace" } }
 fn patches(env: &mut Env<'_>, rule: &Rule, decision: usize) -> Result<Vec<Patch>,String> {
     let (detector, label, replacement, mask) = match &rule.consequence {
@@ -401,7 +401,7 @@ fn patches(env: &mut Env<'_>, rule: &Rule, decision: usize) -> Result<Vec<Patch>
     Ok(found.into_iter().map(|(field,index,start,end)| {
         let value = &env.input.texts[&field][index][start..end];
         let replacement = if mask { if numbers.len() > 1 { format!("[{label}{}]", numbers[value]) } else { format!("[{label}]") } } else { replacement.to_string() };
-        Patch { field,index,start,end,replacement,sources:vec![(decision,detector.id.clone())],mask,priority:rule.priority,id:rule.id.clone() }
+        Patch { field,index,start,end,replacement,label:label.to_string(),sources:vec![(decision,detector.id.clone())],mask,priority:rule.priority,id:rule.id.clone() }
     }).collect())
 }
 
@@ -490,7 +490,7 @@ fn resolve_overlaps(mut all:Vec<Patch>)->Vec<Patch> {
                 change.start = change.start.min(old.start); change.end = change.end.max(old.end);
                 change.sources.extend(old.sources);
                 if (old.priority,&old.id) < (change.priority,&change.id) {
-                    change.replacement=old.replacement;change.priority=old.priority;change.id=old.id;
+                    change.replacement=old.replacement;change.label=old.label;change.priority=old.priority;change.id=old.id;
                 }
             }
             chosen.push(change);
@@ -507,6 +507,7 @@ fn apply_patches(input:&Input,chosen:&[Patch],max_text:usize,output:&mut Output)
             let mut result = String::new(); let mut cursor = 0;
             for patch in chosen.iter().filter(|p| p.field == *field && p.index == index) {
                 result.push_str(&text[cursor..patch.start]); let start = result.len(); result.push_str(&patch.replacement); cursor = patch.end;
+                if patch.mask { output.masked.push(Masked { field:field.clone(),index,start,end:result.len(),source_start:patch.start,source_end:patch.end,label:patch.label.clone() }); }
                 for (decision,detector) in &patch.sources {
                     output.decisions[*decision].outcome = "prepared".into();
                     if patch.mask { markers.push(Marker { field:field.clone(),index,start,end:result.len(),detector:detector.clone() }); }
@@ -521,7 +522,7 @@ fn apply_patches(input:&Input,chosen:&[Patch],max_text:usize,output:&mut Output)
     Ok(markers)
 }
 fn block_original(output:&mut Output,original:&Input,reason:&str) {
-    output.action="block".into();output.reason=reason.into();output.texts=original.texts.clone();output.transformed=false;output.confirmation=false;
+    output.action="block".into();output.reason=reason.into();output.masked.clear();output.texts=original.texts.clone();output.transformed=false;output.confirmation=false;
 }
 /// Checks one active rule against the transformed text. Returns true when the
 /// transformation is refused and the output already blocks the original text.
@@ -557,7 +558,7 @@ fn settle(notices:&[String],output:&mut Output)->Result<(),String> {
 fn evaluate_bounded(input:&Input,max_text:usize,max_values:usize,work:Option<WorkBudget>,native_review:bool)->Result<Output,String> {
     validate(&input.policy)?;
     validate_input(input,max_text,max_values)?;
-    let mut output = Output { action: "observe".into(), texts: input.texts.clone(), decisions: vec![], reason: String::new(), transformed: false, confirmation:false };
+    let mut output = Output { masked: vec![], action: "observe".into(), texts: input.texts.clone(), decisions: vec![], reason: String::new(), transformed: false, confirmation:false };
     let confirmation_available=input.facts.get("channel").is_some_and(|channel|channel=="browser"||native_review&&channel=="native");
     if !input.policy.inspection || (input.policy.domain == Domain::Endpoint && input.facts.get("channel").is_some_and(|value| value == "native") && !input.policy.native_inspection) { return Ok(output); }
     let mut env = Env { input, markers: &[], budget:8192, work, context_work:WorkBudget::new() };

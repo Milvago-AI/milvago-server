@@ -34,6 +34,9 @@ type CollectionConfig struct {
 	StoreContent         bool `json:"store_content"`
 	StoreFileNames       bool `json:"store_file_names"`
 	ContentRetentionDays int  `json:"content_retention_days"`
+	// How long the browser may show a masked value again in an answer; 0 never does.
+	// The value itself stays in browser memory and never reaches this server.
+	RestoredValueHours int `json:"restored_value_hours"`
 }
 type ServiceConfig struct {
 	ID          string   `json:"id"`
@@ -117,6 +120,8 @@ type ShadowSettings struct {
 	Capabilities    map[string]bool          `json:"capabilities"`
 }
 
+const maxRestoredValueHours = 24
+
 var shadowSections = []string{"enrollment", "collection", "services", "protection", "privacy", "classification", "operations", "model_access"}
 
 // The categories an administrator may select. privacyTypes are the ones a masking rule
@@ -163,7 +168,7 @@ func builtinServices() []ServiceConfig {
 }
 
 func defaultShadowConfig() ShadowConfig {
-	c := ShadowConfig{ModelAccess: []ModelAccessRule{}, Enrollment: EnrollmentConfig{"manual", []string{}, []EnrollmentRule{}}, Collection: CollectionConfig{true, false, false, 7}, Services: []ServiceConfig{}, Protection: ProtectionConfig{false, []string{}, "block", "block", "off", []string{}, "This action is restricted by your organization."}, Privacy: PrivacyConfig{false, true, []string{}, []PrivacyRule{}}, Classification: ClassificationConfig{[]string{"iban", "card", "social_id"}, []string{}, defaultMedicalTerms()}, Operations: OperationsConfig{false, []DestinationConfig{}, UpdateConfig{false, []string{}, 100, []string{}}}}
+	c := ShadowConfig{ModelAccess: []ModelAccessRule{}, Enrollment: EnrollmentConfig{"manual", []string{}, []EnrollmentRule{}}, Collection: CollectionConfig{true, false, false, 7, maxRestoredValueHours}, Services: []ServiceConfig{}, Protection: ProtectionConfig{false, []string{}, "block", "block", "off", []string{}, "This action is restricted by your organization."}, Privacy: PrivacyConfig{false, true, []string{}, []PrivacyRule{}}, Classification: ClassificationConfig{[]string{"iban", "card", "social_id"}, []string{}, defaultMedicalTerms()}, Operations: OperationsConfig{false, []DestinationConfig{}, UpdateConfig{false, []string{}, 100, []string{}}}}
 	if Edition == "commercial" {
 		c.Classification.Coding = []string{"iban", "card", "social_id"}
 	} else {
@@ -276,6 +281,9 @@ func validateEnrollmentShadow(c ShadowConfig) error {
 func validateCollectionShadow(c ShadowConfig) error {
 	if c.Collection.ContentRetentionDays < 1 || c.Collection.ContentRetentionDays > maxDataRetentionDays {
 		return bad("Content retention must be between 1 and 1095 days.")
+	}
+	if c.Collection.RestoredValueHours < 0 || c.Collection.RestoredValueHours > maxRestoredValueHours {
+		return bad("Restored values must be kept between 0 and 24 hours.")
 	}
 	return nil
 }
@@ -444,6 +452,8 @@ func overlayShadow(base ShadowConfig, sections map[string]json.RawMessage) (Shad
 	d.DisallowUnknownFields()
 	// Decode into fresh storage: overlaying must not mutate the parent slices.
 	var next ShadowConfig
+	// Absent from a section saved before this setting existed: the default, not zero.
+	next.Collection.RestoredValueHours = maxRestoredValueHours
 	if d.Decode(&next) != nil {
 		return base, bad("Invalid configuration fields.")
 	}
@@ -704,6 +714,7 @@ func (a *App) putShadowSettings(w http.ResponseWriter, r *http.Request, tx pgx.T
 		Config          ShadowConfig `json:"config"`
 		InheritSections []string     `json:"inherit_sections"`
 	}
+	body.Config.Collection.RestoredValueHours = maxRestoredValueHours
 	if e := decode(w, r, &body); e != nil {
 		return e
 	}

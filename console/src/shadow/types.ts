@@ -16,7 +16,7 @@ export type Thread = { key: string; device_id: string; items: ThreadMessage[]; o
 export type ShadowConfig = {
   /** `cidrs` are rules written before rules existed (a network, no domain); the console writes `rules`. */
   enrollment: { approval: 'manual' | 'automatic' | 'network'; cidrs: string[]; rules?: { cidr: string; domain: string }[] };
-  collection: { enabled: boolean; store_content: boolean; store_file_names: boolean; content_retention_days: number };
+  collection: { enabled: boolean; store_content: boolean; store_file_names: boolean; content_retention_days: number; restored_value_hours: number };
   services: { id: string; domains: string[]; mode: 'observe' | 'block' | 'redirect'; redirect_url: string; enabled: boolean }[];
   model_access?: { platform_id: string; channel: 'browser' | 'native'; mode: 'off' | 'allowlist' | 'denylist'; models: string[] }[];
   protection: { block_uploads: boolean; keywords: string[]; exact: 'observe' | 'block'; unicode: 'observe' | 'block'; fuzzy: 'off' | 'observe' | 'block'; exceptions: string[]; message: string };
