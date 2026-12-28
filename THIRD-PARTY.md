@@ -73,7 +73,7 @@ by `deploy/Dockerfile` (build stages and the shipped base).
 | axllent/mailpit | v1.35.1 | MIT | compose service (mail) |
 | quay.io/keycloak/keycloak | 26.8.4-2 | Apache-2.0 | compose service (identity) |
 | caddy | 2.11.4-alpine | Apache-2.0 | private installer gateway (pinned by digest) |
-| node | 26.15.0-trixie-slim | MIT | build stage (console) |
+| node | 26.15.1-trixie-slim | MIT | build stage (console) |
 | rust | 1.100.1-trixie | MIT OR Apache-2.0 | build stage (DLP) |
 | golang | 1.27.5-trixie | BSD-3-Clause | build stage (server) |
 | gcr.io/distroless/static-debian13 | nonroot | Apache-2.0 | shipped base |

@@ -1,6 +1,6 @@
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS runtime-base
 
-FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS node-runtime
+FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS node-runtime
 WORKDIR /build/identity
 COPY --chmod=0555 scripts/identity-storage-state.mjs scripts/identity-storage-state.test.mjs scripts/identity-storage-controller.mjs scripts/identity-storage-controller.test.mjs ./
 USER 65532:65532
@@ -20,7 +20,7 @@ COPY --chmod=0555 deploy/identity-storage/collect-runtime.sh /collect-runtime.sh
 USER 999:999
 RUN --network=none timeout 30 sh /collect-runtime.sh
 
-FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS helper
+FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS helper
 WORKDIR /build/server
 ENV GOMAXPROCS=2 GOMEMLIMIT=768MiB GOCACHE=/tmp/go-cache GOTOOLCHAIN=local
 COPY server/go.mod server/go.sum ./
