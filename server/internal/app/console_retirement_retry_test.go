@@ -304,8 +304,9 @@ func TestConsoleSourceFenceRetryHonorsDeadlineAndReleasesParents(t *testing.T) {
 	}
 	requireHTTP(t, response, http.StatusGatewayTimeout)
 	// The request must have discarded its authorization/FK parents before any
-	// retry delay. Maintenance can then finish its referenced-table DDL normally.
-	if _, err = retire.Exec(context.Background(), `LOCK TABLE ONLY public.settings IN ACCESS EXCLUSIVE MODE NOWAIT`); err != nil {
+	// retry delay. Maintenance can then finish its referenced-table DDL normally,
+	// once the server has ended the cancelled backend: a leak would outlast the wait.
+	if _, err = retire.Exec(context.Background(), `SET LOCAL lock_timeout='2s'; LOCK TABLE ONLY public.settings IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatal("cancelled source read retained its authorization parent", err)
 	}
 }

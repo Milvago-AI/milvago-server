@@ -203,7 +203,27 @@ func resumeDatabaseStorage(ctx context.Context, m *pgxpool.Pool, c Config, parti
 	if e := initializeHistoricalBootstrap(ctx, m, c); e != nil {
 		return fmt.Errorf("historical storage: %w", e)
 	}
+	if e := finishRuntimeOwnedCascades(ctx, m, c.RuntimeRole); e != nil {
+		return fmt.Errorf("cascade migration: %w", e)
+	}
 	return nil
+}
+
+// finishRuntimeOwnedCascades comes last: the tables are selected by the runtime's DELETE
+// right, which a first installation grants only once the partitioned storage is in place.
+func finishRuntimeOwnedCascades(ctx context.Context, m *pgxpool.Pool, runtimeRole string) error {
+	tx, e := beginDatabaseTx(ctx, m)
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback(ctx)
+	if _, e = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(726403210)`); e != nil {
+		return e
+	}
+	if e = migrateRuntimeOwnedCascades(ctx, tx, runtimeRole); e != nil {
+		return e
+	}
+	return tx.Commit(ctx)
 }
 
 func initializeDatabaseReadmodels(ctx context.Context, m *pgxpool.Pool, c Config) error {
@@ -510,10 +530,6 @@ func applyInstallerDatabaseSchema(ctx context.Context, tx pgx.Tx, c Config) erro
 		END $mig$`); e != nil {
 		return e
 	}
-	if e = migrateRuntimeOwnedCascades(ctx, tx, c.RuntimeRole); e != nil {
-		return fmt.Errorf("cascade migration: %w", e)
-	}
-
 	return nil
 }
 

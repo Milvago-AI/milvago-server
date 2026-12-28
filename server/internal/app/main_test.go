@@ -47,7 +47,13 @@ func lockTestDatabase() (func(), error) {
 	}
 
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, migrationURL)
+	config, err := pgx.ParseConfig(migrationURL)
+	if err != nil {
+		return nil, errors.New("invalid TEST_MIGRATION_DATABASE_URL")
+	}
+	// The fixtures replace milvago_test itself, which would end a lock held there.
+	config.Database = "postgres"
+	conn, err := pgx.ConnectConfig(ctx, config)
 	if err != nil {
 		if required {
 			return nil, fmt.Errorf("integration tests cannot connect to the disposable migration database: %w", err)
