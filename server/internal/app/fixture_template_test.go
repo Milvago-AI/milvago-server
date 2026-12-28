@@ -167,7 +167,9 @@ func copyFixtureDatabase(ctx context.Context, cluster *pgx.Conn, source, target 
 			return err
 		}
 	}
-	return nil
+	// The settings of the copy must not apply to the next statements of this session.
+	_, err = cluster.Exec(ctx, `RESET ALL`)
+	return err
 }
 
 // Every fixture used to repeat these two checks; once is enough.
