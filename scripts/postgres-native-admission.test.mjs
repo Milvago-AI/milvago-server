@@ -19,7 +19,7 @@ function database() {
   expected.databaseImage = 'sha256:' + '7'.repeat(64); expected.cid = 'c'.repeat(64);
   const volume = expected.project + '_postgres_native_' + expected.bundleDigest;
   const model = { name: expected.project, services: { database: {
-    image: 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e',
+    image: 'postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8',
     environment: { POSTGRES_PASSWORD: 'fixture-secret-that-must-not-be-printed' },
     volumes: [{ type: 'volume', source: 'postgres-native-support', target: '/opt/milvago/postgres/extension',
       read_only: true, volume: { nocopy: true } }] } },

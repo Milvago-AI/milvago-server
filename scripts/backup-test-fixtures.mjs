@@ -43,7 +43,7 @@ export function composeFixture() {
     logging: name==='backup-scheduler'?{driver:'local',options:{'max-size':'4m','max-file':'1',compress:'false'}}:{driver:'none'},
     ...(['backup-stanza', 'backup-scheduler', 'backup-initial-check', 'backup-initial-cycle'].includes(name) ? { networks: { 'backup-egress': {} } } : { network_mode: 'none' }),
     ...(name === 'backup-stanza' ? { entrypoint: ['/usr/local/bin/pgbackrest'] } : {}) };
-  model.services.database = { image: 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e',
+  model.services.database = { image: 'postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8',
   volumes: [mount('database', '/var/lib/postgresql', false), mount('backup-pg-socket', '/var/run/postgresql', false),
     mount('backup-client-material', '/run/pgbackrest', true), mount('backup-runtime-public', '/opt/pgbackrest', true),
     { ...mount('backup-archive-spool', '/var/spool/pgbackrest', false), volume: { nocopy: true } }],

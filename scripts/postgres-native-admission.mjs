@@ -9,7 +9,7 @@ const fail = () => { throw new Error(message); };
 const object = value => value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
 const sha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) && !/^0+$/.test(value);
 const image = value => typeof value === 'string' && value.startsWith('sha256:') && sha(value.slice(7));
-const postgresImage = 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e';
+const postgresImage = 'postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8';
 const maximum = 524288;
 function fields(value, expected) {
   if (!object(value) || Object.keys(value).sort().join(',') !== [...expected].sort().join(',')) fail();

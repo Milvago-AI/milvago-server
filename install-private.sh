@@ -1068,7 +1068,7 @@ x-public-identity-storage: &public-identity-storage
   networks: !override [default]
 services:
   database:
-    image: postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+    image: postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8
     command: [postgres, -c, max_connections=160, -c, max_locks_per_transaction=1024, -c, multixact_member_buffers=16MB, -c, multixact_offset_buffers=4MB, -c, shared_buffers=1GB, -c, work_mem=16MB, -c, temp_file_limit=256MB, -c, max_wal_size=1GB, -c, wal_compression=lz4, -c, shared_preload_libraries=pg_stat_statements, -c, pg_stat_statements.max=10000, -c, pg_stat_statements.track=all, -c, pg_stat_statements.track_utility=off, -c, pg_stat_statements.track_planning=off, -c, track_io_timing=on, -c, track_wal_io_timing=on, -c, fsync=on, -c, full_page_writes=on, -c, synchronous_commit=on]
     environment:
       PROJECTOR_PASSWORD: \${DB_PROJECTOR_PASSWORD:?Run node scripts/local-init.mjs}
@@ -1081,7 +1081,7 @@ services:
     volumes:
       - ./deploy/postgres-init.sh:/docker-entrypoint-initdb.d/10-milvago.sh:ro,z
   identity-database:
-    image: postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+    image: postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8
     command: [postgres, -c, max_connections=48]
     security_opt: !override [no-new-privileges:true]
     environment:

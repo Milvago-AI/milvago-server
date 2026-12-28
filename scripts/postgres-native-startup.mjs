@@ -13,7 +13,7 @@ const fail = () => { throw new Error(message); };
 const cid = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) && !/^0+$/.test(value);
 const imageId = value => typeof value === 'string' && value.startsWith('sha256:') && cid(value.slice(7));
 const identifier = value => typeof value === 'string' && /^[a-z_][a-z0-9_]{0,62}$/.test(value);
-const postgresImage = 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e';
+const postgresImage = 'postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8';
 
 function command(run, args, { timeout = 30000, ...options } = {}) {
   const result = run('docker', args, { encoding: 'utf8', stdio: [Object.hasOwn(options, 'input') ? 'pipe' : 'ignore', 'pipe', 'pipe'],

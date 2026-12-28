@@ -1,6 +1,6 @@
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS runtime-base
 
-FROM postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e AS native
+FROM postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8 AS native
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl gcc meson ninja-build pkg-config \
@@ -25,7 +25,7 @@ COPY --from=runtime-base /etc/group /tmp/runtime-group
 COPY deploy/pgbackrest/collect-runtime.sh /collect-runtime.sh
 RUN --network=none sh /collect-runtime.sh
 
-FROM postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e AS postgres-headers
+FROM postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8 AS postgres-headers
 USER root
 WORKDIR /packages
 RUN timeout 120 apt-get update \
