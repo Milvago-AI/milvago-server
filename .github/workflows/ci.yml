@@ -201,7 +201,7 @@ jobs:
         working-directory: server
         run: >-
           go test -race ./internal/app
-          -run '^(TestRoleRevisionAndFreshnessIntegration|TestAccessMigrationOnlyExpandsOnce|TestAccessConcurrentRoleRevisions|TestAccessDraftPublication|TestAccessUpgradeAndTenantIsolation|TestPrivacyConcurrentSessionWithdrawal|TestPrivacyConcurrentRoleWithdrawal|TestPrivacyAPIKeyLockOrder)$'
+          -run '^(TestFixture.*|TestRoleRevisionAndFreshnessIntegration|TestAccessMigrationOnlyExpandsOnce|TestAccessConcurrentRoleRevisions|TestAccessDraftPublication|TestAccessUpgradeAndTenantIsolation|TestPrivacyConcurrentSessionWithdrawal|TestPrivacyConcurrentRoleWithdrawal|TestPrivacyAPIKeyLockOrder)$'
           -count=1 -timeout=10m -v
       - name: Verify native privacy pins and migration admission
         run: go test -race ./internal/app -run '^TestIdentityBindingNative|^TestIdentityBindingProtocol|^TestIdentityBindingIngest|^TestProductionConversationCustody' -count=1 -timeout=10m

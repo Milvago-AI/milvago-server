@@ -42,6 +42,16 @@ func newObservabilityFixtureWithTracer(t *testing.T, tracer pgx.QueryTracer) *ob
 	}
 	requireDisposableObservabilityURLs(t, runtimeURL, migrationURL)
 	ctx := context.Background()
+	block, _ := aes.NewCipher(make([]byte, 32))
+	gcm, _ := cipher.NewGCM(block)
+	idp := identityProvider(t)
+	cfg := Config{DatabaseURL: runtimeURL, MigrationURL: migrationURL, RuntimeRole: "milvago_runtime", OrganizationName: "Test organization", BootstrapEmail: "owner@example.test", AppURL: "http://localhost:4020", PublicURL: "http://localhost:4020", Issuer: idp.server.URL, ClientID: "test-console", SessionCipher: gcm, ContentKeys: testContentKeys(), ContentVersion: 1, SigningKey: ed25519.NewKeyFromSeed(make([]byte, 32))}
+	pool, e := openFreshFixtureDatabase(ctx, cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	pool = traceFixturePool(t, pool, tracer)
+	t.Cleanup(pool.Close)
 	poolConfig, e := pgxpool.ParseConfig(migrationURL)
 	if e != nil {
 		t.Fatal(e)
@@ -52,19 +62,6 @@ func newObservabilityFixtureWithTracer(t *testing.T, tracer pgx.QueryTracer) *ob
 		t.Fatal(e)
 	}
 	t.Cleanup(admin.Close)
-	if _, e = admin.Exec(ctx, "DROP SCHEMA IF EXISTS milvago_storage CASCADE; DROP SCHEMA IF EXISTS milvago_legacy CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public"); e != nil {
-		t.Fatal(e)
-	}
-	block, _ := aes.NewCipher(make([]byte, 32))
-	gcm, _ := cipher.NewGCM(block)
-	idp := identityProvider(t)
-	cfg := Config{DatabaseURL: runtimeURL, MigrationURL: migrationURL, RuntimeRole: "milvago_runtime", OrganizationName: "Test organization", BootstrapEmail: "owner@example.test", AppURL: "http://localhost:4020", PublicURL: "http://localhost:4020", Issuer: idp.server.URL, ClientID: "test-console", SessionCipher: gcm, ContentKeys: testContentKeys(), ContentVersion: 1, SigningKey: ed25519.NewKeyFromSeed(make([]byte, 32))}
-	pool, e := openFixtureDatabase(ctx, cfg)
-	if e != nil {
-		t.Fatal(e)
-	}
-	pool = traceFixturePool(t, pool, tracer)
-	t.Cleanup(pool.Close)
 	a, e := New(ctx, cfg, pool, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if e != nil {
 		t.Fatal(e)
