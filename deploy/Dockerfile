@@ -1,4 +1,4 @@
-FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS dlp
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS dlp
 WORKDIR /build/dlp-engine
 RUN rustup target add wasm32-unknown-unknown
 COPY dlp-engine/ ./
@@ -9,9 +9,9 @@ WORKDIR /build/discovery-engine
 COPY discovery-engine/ ./
 RUN cargo test --locked && cargo build --release --locked --target wasm32-unknown-unknown
 
-FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS ui
+FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS ui
 WORKDIR /build/console
-RUN node -e 'if (process.versions.node !== "26.15.0") process.exit(1)'
+RUN node -e 'if (process.versions.node !== "26.15.1") process.exit(1)'
 COPY console/package*.json ./
 RUN npm ci --ignore-scripts
 COPY console/ ./
@@ -19,7 +19,7 @@ COPY --from=dlp /build/dlp-engine/target/wasm32-unknown-unknown/release/milvago_
 COPY --from=discovery /build/discovery-engine/target/wasm32-unknown-unknown/release/milvago_discovery_engine.wasm public/discovery_engine.wasm
 COPY deploy/theme/milvago/login/resources/js/milvago.js /build/deploy/theme/milvago/login/resources/js/milvago.js
 RUN npm test && npm run build
-FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS api
+FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS api
 WORKDIR /build/server
 COPY server/go.mod server/go.sum ./
 RUN go mod download
