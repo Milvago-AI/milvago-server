@@ -71,7 +71,7 @@ by `deploy/Dockerfile` (build stages and the shipped base).
 |---|---|---|---|
 | postgres | 19.0-trixie | PostgreSQL License | compose service (database) |
 | axllent/mailpit | v1.35.1 | MIT | compose service (mail) |
-| quay.io/keycloak/keycloak | 26.8.3-0 | Apache-2.0 | compose service (identity) |
+| quay.io/keycloak/keycloak | 26.8.4-2 | Apache-2.0 | compose service (identity) |
 | caddy | 2.11.4-alpine | Apache-2.0 | private installer gateway (pinned by digest) |
 | node | 26.15.0-trixie-slim | MIT | build stage (console) |
 | rust | 1.100.1-trixie | MIT OR Apache-2.0 | build stage (DLP) |
