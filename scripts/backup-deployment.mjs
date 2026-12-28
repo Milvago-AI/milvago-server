@@ -74,6 +74,23 @@ export function prepareBackupClientEnvelope(input) {
   return envelope;
 }
 
+const postgresImage = 'postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8';
+
+function checkDatabaseService(database, command) {
+  if (database?.image !== postgresImage
+      || database.entrypoint != null || database.privileged || database.use_api_socket || database.volumes_from?.length
+      || database.cap_add?.length || database.devices?.length || database.post_start || database.pre_start || database.pre_stop
+      || database.configs?.length || database.secrets?.length
+      || (database.environment?.PGDATA != null && database.environment.PGDATA !== '/var/lib/postgresql/19/docker')
+      || !Array.isArray(database.volumes)
+      || database.volumes.filter(mount => mount && mount.target === '/var/lib/postgresql' && mount.type === 'volume' && mount.source === 'database' && !mount.read_only).length !== 1
+      || database.volumes.filter(mount => mount && mount.target === '/var/run/postgresql' && mount.type === 'volume'
+        && mount.source === 'backup-pg-socket' && !mount.read_only).length !== 1
+      || database.volumes.filter(mount => mount && mount.target === '/var/spool/pgbackrest' && mount.type === 'volume'
+        && mount.source === 'backup-archive-spool' && !mount.read_only && mount.volume?.nocopy === true).length !== 1
+      || JSON.stringify(database.command) !== JSON.stringify(command)) invalid();
+}
+
 // The installer serializes configuration writers. This detects stale/mismatched
 // Compose overrides before secrets are forwarded, not a hostile Docker admin.
 export function validateBackupComposeModel(model, expected, nativeSupport) {
@@ -159,18 +176,7 @@ export function validateBackupComposeModel(model, expected, nativeSupport) {
   const databaseCommand = ['postgres', '-c', 'max_connections=160', '-c', 'max_locks_per_transaction=1024', '-c', 'multixact_member_buffers=16MB', '-c', 'multixact_offset_buffers=4MB', '-c', 'shared_buffers=1GB', '-c', 'work_mem=16MB', '-c', 'temp_file_limit=256MB', '-c', 'max_wal_size=1GB', '-c', 'wal_compression=lz4', '-c', 'shared_preload_libraries=pg_stat_statements', '-c', 'pg_stat_statements.max=10000', '-c', 'pg_stat_statements.track=all', '-c', 'pg_stat_statements.track_utility=off', '-c', 'pg_stat_statements.track_planning=off', '-c', 'track_io_timing=on', '-c', 'track_wal_io_timing=on', '-c', 'fsync=on', '-c', 'full_page_writes=on', '-c', 'synchronous_commit=on',
     '-c', 'archive_mode=on', '-c', 'archive_timeout=60s', '-c',
     'archive_command=env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp LC_ALL=C /opt/pgbackrest/pgbackrest --config=/run/pgbackrest/pgbackrest.conf --stanza=milvago archive-push "%p"'];
-  if (!database || database.image !== 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e'
-      || database.entrypoint != null || database.privileged || database.use_api_socket || database.volumes_from?.length
-      || database.cap_add?.length || database.devices?.length || database.post_start || database.pre_start || database.pre_stop
-      || database.configs?.length || database.secrets?.length
-      || (database.environment?.PGDATA != null && database.environment.PGDATA !== '/var/lib/postgresql/19/docker')
-      || !Array.isArray(database.volumes)
-      || database.volumes.filter(mount => mount && mount.target === '/var/lib/postgresql' && mount.type === 'volume' && mount.source === 'database' && !mount.read_only).length !== 1
-      || database.volumes.filter(mount => mount && mount.target === '/var/run/postgresql' && mount.type === 'volume'
-        && mount.source === 'backup-pg-socket' && !mount.read_only).length !== 1
-      || database.volumes.filter(mount => mount && mount.target === '/var/spool/pgbackrest' && mount.type === 'volume'
-        && mount.source === 'backup-archive-spool' && !mount.read_only && mount.volume?.nocopy === true).length !== 1
-      || !equal(database.command, databaseCommand)) invalid();
+  checkDatabaseService(database, databaseCommand);
   let nativeMount;
   if (nativeSupport !== undefined) {
     object(nativeSupport, ['completed', 'bundleDigest', 'volume']);

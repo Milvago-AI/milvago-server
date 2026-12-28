@@ -15,7 +15,7 @@ const emptyRecord = value => value == null || record(value) && Object.keys(value
 const fields = ['reference', 'source_commit', 'version', 'image', 'mode', 'nonce'];
 const environment = ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
   'SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt', 'HOME=/nonexistent', 'TMPDIR=/scratch'];
-const postgres = 'postgres:19.0-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e';
+const postgres = 'postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8';
 
 // The caller authenticates this immutable reference before using any helper.
 // Deriving its repository here checks syntax; it does not establish authority.
