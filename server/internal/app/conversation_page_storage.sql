@@ -9,6 +9,12 @@ CREATE INDEX IF NOT EXISTS shadow_events_conversation_scope_headers
  ON public.shadow_events(organization_id,device_id,source,tool,provider,occurred_at,id)
  INCLUDE(kind,conversation_id,correlation_id,characters,collaborator_id)
  WHERE NOT(kind='navigation' AND conversation_id='' AND correlation_id='');
+-- Only messages that grouping may attach to another conversation; usually almost
+-- empty. The predicate must stay identical to the one in readNamedThread.
+CREATE INDEX IF NOT EXISTS shadow_events_unnamed_route
+ ON public.shadow_events(organization_id,device_id,occurred_at)
+ WHERE NOT(kind='navigation' AND conversation_id='' AND correlation_id='')
+ AND (conversation_id='' OR (kind='prompt' AND characters=0 AND correlation_id<>''));
 
 CREATE OR REPLACE FUNCTION public.milvago_conversation_candidates(requested_from timestamptz,requested_to timestamptz)
  RETURNS TABLE(organization_id uuid,id uuid,device_id uuid,occurred_at timestamptz,kind text,source text,tool text,provider text,

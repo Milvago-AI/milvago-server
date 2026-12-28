@@ -562,24 +562,16 @@ func (a *App) shadowConversation(w http.ResponseWriter, r *http.Request, tx pgx.
 		keys = conversationKeys("device_id=$1")
 		pageFrom += " JOIN conversation_keys k ON k.device_id=e.device_id AND k.id=e.id"
 	}
-	rows, e := tx.Query(r.Context(), conversationDetailPageQuery(keys, pageFrom, where, len(args)), args...)
+	items, e := readNamedThread(r.Context(), tx, request, s.OrganizationID)
 	if e != nil {
 		return e
 	}
-	defer rows.Close()
-	items := []ThreadMessage{}
-	for rows.Next() {
-		var m ThreadMessage
-		if e = rows.Scan(shadowDest(&m.ShadowEventView)...); e != nil {
+	if len(items) == 0 {
+		items, e = readThreadMessages(r.Context(), tx, conversationDetailPageQuery(keys, pageFrom, where, len(args)), args...)
+		if e != nil {
 			return e
 		}
-		finishShadow(&m.ShadowEventView)
-		items = append(items, m)
 	}
-	if e = rows.Err(); e != nil {
-		return e
-	}
-	rows.Close()
 	older := ""
 	if len(items) > limit {
 		items = items[:limit]

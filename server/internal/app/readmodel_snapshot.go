@@ -165,6 +165,30 @@ func validatePresenceSnapshotRows(ctx context.Context, tx pgx.Tx, runtimeRole, p
 	return initializeFactLeafVacuum(ctx, tx, `public.readmodel_presence_snapshot_rows`, "readmodel_presence_snapshot_rows")
 }
 
+// Up to this many devices, pages compute the platforms live in well under a
+// second. The snapshot lives four seconds: keeping it warm for a small tenant
+// costs a constant share of the database, even when nobody opens the page.
+// shortcut: device count stands for read cost, revisit if a small fleet reads slowly.
+// Only tests change it.
+var livePresenceDevices = 100
+
+func refreshPresenceCache(ctx context.Context, pool *pgxpool.Pool, org string) (bool, error) {
+	tx, err := tenantTx(ctx, pool, org)
+	if err != nil {
+		return false, err
+	}
+	var small bool
+	err = tx.QueryRow(ctx, `SELECT count(id)<=$2 FROM (SELECT id FROM public.devices WHERE organization_id=$1 LIMIT $2+1) d`, org, livePresenceDevices).Scan(&small)
+	rollbackReadmodelWork(tx)
+	if err != nil {
+		return false, err
+	}
+	if small {
+		return false, collectPresenceHistory(ctx, pool, org)
+	}
+	return refreshCurrentPresenceSnapshot(ctx, pool, org)
+}
+
 func refreshCurrentPresenceSnapshot(ctx context.Context, pool *pgxpool.Pool, org string) (bool, error) {
 	if !readmodelUUIDPattern.MatchString(org) {
 		return false, errors.New("invalid presence snapshot scope")
@@ -206,16 +230,20 @@ func refreshCurrentPresenceSnapshot(ctx context.Context, pool *pgxpool.Pool, org
 	}
 	// Collect in a separate transaction: deleting old child rows before acquiring
 	// new source FK locks could deadlock against cascading source erasure.
+	return published, collectPresenceHistory(ctx, pool, org)
+}
+
+func collectPresenceHistory(ctx context.Context, pool *pgxpool.Pool, org string) error {
 	gc, err := tenantTx(ctx, pool, org)
 	if err != nil {
-		return published, err
+		return err
 	}
 	defer rollbackReadmodelWork(gc)
 	if err = boundStorageTransaction(ctx, gc); err != nil {
-		return published, err
+		return err
 	}
 	if _, err = gc.Exec(ctx, `SELECT public.purge_presence_history($1,5000)`, org); err != nil {
-		return published, err
+		return err
 	}
-	return published, gc.Commit(ctx)
+	return gc.Commit(ctx)
 }

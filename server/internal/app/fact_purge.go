@@ -3,10 +3,12 @@ package app
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const factPurgeBatchSize = 5000
@@ -65,10 +67,15 @@ func boundedFactPurgeSQL(table string) (string, error) {
 // Rows and their audit commit together. The shared privacy barrier and policy
 // row lock keep an administrative change from racing this bounded decision.
 func (a *App) purgeFactBatch(ctx context.Context, org, table string) (int64, error) {
+	return a.purgeFactRows(ctx, org, table, factPurgeBatchSize)
+}
+
+func (a *App) purgeFactRows(ctx context.Context, org, table string, limit int) (int64, error) {
 	query, err := boundedFactPurgeSQL(table)
 	if err != nil {
 		return 0, err
 	}
+	query = strings.Replace(query, " LIMIT 5000", " LIMIT "+strconv.Itoa(limit), 1)
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	tx, err := tenantTx(ctx, a.db, org)
@@ -127,12 +134,20 @@ func (a *App) purgeFactBatch(ctx context.Context, org, table string) (int64, err
 func (a *App) purgeExpiredFactBatches(ctx context.Context, org string) error {
 	// Purge dependents first so an independent shorter expiry is respected.
 	for _, table := range []string{"shadow_content", "dlp_decisions", "discovery_events", "detector_health", "shadow_events", "events", "audit"} {
+		limit := factPurgeBatchSize
 		for {
-			count, err := a.purgeFactBatch(ctx, org, table)
+			count, err := a.purgeFactRows(ctx, org, table, limit)
+			// Cascades make a full batch exceed the statement timeout on a slow
+			// disk. Shrink it: failing here would keep every expired row.
+			var timeout *pgconn.PgError
+			if errors.As(err, &timeout) && timeout.Code == "57014" && ctx.Err() == nil && limit > 40 {
+				limit /= 5
+				continue
+			}
 			if err != nil {
 				return err
 			}
-			if count < factPurgeBatchSize {
+			if count < int64(limit) {
 				break
 			}
 		}

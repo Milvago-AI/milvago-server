@@ -223,6 +223,10 @@ func TestTemporalStorageProductionHorizon(t *testing.T) {
 	// keeps its short SQL/lock limits independently.
 	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 	defer cancel()
+	// Preparation follows the configured retention, so ask for the longest one.
+	if _, err := p.admin.Exec(ctx, `UPDATE public.settings SET retention_days=$1`, maxDataRetentionDays); err != nil {
+		t.Fatal(err)
+	}
 	started := time.Now()
 	pool, err := OpenDatabase(ctx, p.a.config)
 	if err != nil {

@@ -42,10 +42,16 @@ func RunPartitionMaintenance(ctx context.Context, c Config, log *slog.Logger) er
 			err = maintainFuturePartitions(pass, pool, now)
 		}
 		if err == nil {
+			err = prepareRetainedPartitions(pass, pool, now)
+		}
+		if err == nil {
 			err = retireExpiredTemporalPartitions(pass, pool)
 		}
 		if err == nil {
 			err = retireExpiredFactGroups(pass, pool)
+		}
+		if err == nil {
+			err = dropEmptyPartitions(pass, pool, now)
 		}
 		if err == nil {
 			err = refreshTemporalStatistics(pass, pool)
@@ -179,6 +185,75 @@ func maintainFuturePartitions(ctx context.Context, pool *pgxpool.Pool, now time.
 	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 	for offset := 0; offset <= 3; offset++ {
 		if err = prepareFactStorageDay(ctx, pool, "audit", month.AddDate(0, offset, 0)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// partitionHorizonDays returns the longest retention of any organization: older
+// events are acknowledged without being stored, so they never need a partition.
+func partitionHorizonDays(ctx context.Context, pool *pgxpool.Pool) (int, error) {
+	tx, err := beginDatabaseTx(ctx, pool)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `SELECT id::text FROM public.organizations ORDER BY id`)
+	if err != nil {
+		return 0, err
+	}
+	organizations, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	horizon := 1
+	for _, org := range organizations {
+		var days int
+		if _, err = tx.Exec(ctx, `SELECT set_config('milvago.organization_id',$1,true)`, org); err != nil {
+			return 0, err
+		}
+		if err = tx.QueryRow(ctx, `SELECT coalesce(max(retention_days),1) FROM public.settings WHERE organization_id=$1`, org).Scan(&days); err != nil {
+			return 0, err
+		}
+		horizon = max(horizon, days)
+	}
+	return min(horizon, maxDataRetentionDays), tx.Commit(ctx)
+}
+
+// prepareRetainedPartitions adds the past days a longer retention makes writable
+// again. Until then ingestion answers storage_not_ready and devices retry. Recent
+// days come first, and the next pass resumes a long increase.
+func prepareRetainedPartitions(ctx context.Context, pool *pgxpool.Pool, today time.Time) error {
+	horizon, err := partitionHorizonDays(ctx, pool)
+	if err != nil {
+		return err
+	}
+	rows, err := pool.Query(ctx, `SELECT t.name,d.day FROM generate_series(1,$2::int) n(i)
+ CROSS JOIN LATERAL (SELECT ($1::timestamptz AT TIME ZONE 'UTC')::date-n.i AS day) d
+ CROSS JOIN unnest(ARRAY['shadow_events','shadow_content','events','dlp_decisions']) t(name)
+ WHERE to_regclass('milvago_storage.'||t.name||'_d'||to_char(d.day,'YYYYMMDD')) IS NULL ORDER BY n.i,t.name`, today, horizon)
+	if err != nil {
+		return err
+	}
+	type missing struct {
+		table string
+		day   time.Time
+	}
+	days, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (missing, error) {
+		var out missing
+		err := row.Scan(&out.table, &out.day)
+		return out, err
+	})
+	if err != nil {
+		return err
+	}
+	until := time.Now().Add(10 * time.Second)
+	for _, item := range days {
+		if time.Now().After(until) {
+			return nil
+		}
+		if err = prepareFactStorageDay(ctx, pool, item.table, item.day); err != nil {
 			return err
 		}
 	}

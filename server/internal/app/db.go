@@ -160,6 +160,13 @@ func resumeDatabaseStorage(ctx context.Context, m *pgxpool.Pool, c Config, parti
 	if e := resumeStorageBackfills(ctx, m); e != nil {
 		return e
 	}
+	// Empty partitions cost planning time on every read, so prepare only the days
+	// a device may still write. The copies below add the older days they need.
+	horizon, e := partitionHorizonDays(ctx, m)
+	if e != nil {
+		return fmt.Errorf("partition horizon: %w", e)
+	}
+	partitionDays = min(partitionDays, horizon)
 	if e := resumeTemporalStorage(ctx, m, pgx.Identifier{c.RuntimeRole}.Sanitize(), partitionDays); e != nil {
 		return fmt.Errorf("temporal storage: %w", e)
 	}

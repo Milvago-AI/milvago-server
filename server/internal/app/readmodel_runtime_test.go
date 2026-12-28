@@ -43,6 +43,7 @@ func TestReadmodelWorkerConfigurationLoadsOnlyProjectionCredentials(t *testing.T
 }
 
 func TestReadmodelWorkerProcessPublishesBackfillsAndStops(t *testing.T) {
+	keepPresenceCache(t)
 	p, pool := newRestrictedProjectorFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
