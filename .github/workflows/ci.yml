@@ -148,6 +148,11 @@ jobs:
 
   discovery-integration:
     runs-on: ubuntu-24.04
+    strategy:
+      # One failing part must not hide the result of the others.
+      fail-fast: false
+      matrix:
+        part: [concurrency, discovery, storage]
     # Package timeouts cover the entire serial suite, including database setup for every test.
     timeout-minutes: 100
     services:
@@ -198,22 +203,37 @@ jobs:
       - run: go run ../scripts/discovery-fixture.go
         working-directory: server
       - name: Check permission migrations, concurrency and tenant isolation on PostgreSQL 19
+        if: matrix.part == 'concurrency'
         working-directory: server
         run: >-
           go test -race ./internal/app
           -run '^(TestFixture.*|TestRoleRevisionAndFreshnessIntegration|TestAccessMigrationOnlyExpandsOnce|TestAccessConcurrentRoleRevisions|TestAccessDraftPublication|TestAccessUpgradeAndTenantIsolation|TestPrivacyConcurrentSessionWithdrawal|TestPrivacyConcurrentRoleWithdrawal|TestPrivacyAPIKeyLockOrder)$'
           -count=1 -timeout=10m -v
       - name: Verify native privacy pins and migration admission
+        if: matrix.part == 'concurrency'
         run: go test -race ./internal/app -run '^TestIdentityBindingNative|^TestIdentityBindingProtocol|^TestIdentityBindingIngest|^TestProductionConversationCustody' -count=1 -timeout=10m
         working-directory: server
       - name: Verify ingestion, retention and content regressions
+        if: matrix.part == 'concurrency'
         working-directory: server
         run: >-
           go test -race ./internal/app
           -run '^Test(ContentEnvelopeDirtyInsertExpiryAndDeleteRemainExact|ContentEnvelopeVersioning|ContentKeysParsing|DLPMatchReadsRejectMalformedScopeAndContractDrift|DatabaseDurabilityGuardKeepsTransactionsAndAutocommitsClosed|HistoricalEventSourceRetentionIncreaseCannotResurrectFrozenPrefix|HistoricalHealthSourceRetentionIncreaseCannotResurrectFrozenPrefix|HistoricalJobsErasureHTTPInvalidatesResultsAndWaitsForBoundedCleanup|HistoricalJobsErasureRefusesWeakenedInvalidatorBeforeAccepting|IdentityBindingBatchRejectsInvalidScopeAndTimes|IngestPipelineContractReadinessAndRepair|IngestQueryCountsKeepsBatchedPrivacyReadsInsideBudget|PrivacyProjections|ConversationGlobalSourceReadHTTPConversationsAndInventoryDeclinePhysicalFence|HealthSourceIndexBuildsOneProtectedLeafPerPassWithRuntimeWrites|HealthSourceIndexRejectsWrongDefinitionAndUnprotectedDefault|PartitionRetirementDrainsDecisionReferencesInBoundedBatches|DLPDecisionLookupResumesAcrossHashPartitions)$'
           -count=1 -timeout=10m
-      - run: MILVAGO_INVENTORY_LOAD=1 go test ./internal/app -run 'TestSafariConsentLifecycle|TestSafariReportingDLPStatusKeepsNativeFallbackAndDistinctPrivacy|TestDiscovery|TestPrivacyReadLevel|TestRetention|TestTemporalStorage|TestPartitionStatistics|TestIngestRegistry|TestFactStorage|TestHealthStorage|TestDetectorHealthReport|TestPartitionRetirement|TestLegacyStorage|TestIngestAdmission|TestDeviceRate|TestReadmodelOutbox|TestReadmodelWorker|TestPresenceReadmodel|TestBoundedFactPurge|TestBoundedAuxiliaryPurge|TestBoundedAggregateReport|TestBoundedAuthenticationCleanup|TestHeartbeat|TestLoginOutcomeCookie|TestDatabaseSecurityAndHTTP|TestDeviceAuthorizationDatabaseOutage|TestDefaultLanguageIntegration|TestMachineNamesIndependentOfPersonalIdentity|TestDLPMandatory|TestDLPStorage|TestDLPRegistry|TestStorageBackfillTransaction|TestAuditStorage|TestAuditRegistry|TestRuntimeRefusesTablePrivileges|TestEventFactTime|TestPartitionWorker|TestBusinessRetention|TestDLPPolicyAndHistoricalAttribution|TestEventIdentityRetention|TestEraseSubject|TestServingPool|TestEventRegistry|TestStorageBackfill|TestInventoryProjection|TestInventorySearch|TestLegacyConversationPage|TestPaginatedMetadata|TestSharedRate|TestSharedPublicQuota|TestRejectedIngest|TestUpdateReadOnlyResponses|TestAssociationGETEndsTransaction|TestHeartbeatValidationErrors|TestUpdateArtifactErrors|TestIngestionBatchPipeline|TestEventTransactionsPreserveAdmissionCapacity|TestDetectionBuiltin|TestDetectionCatalogPublish|TestPublisherClientDatabase' -count=1 -timeout=60m
+      # The two parts split one selection: what "discovery" runs is exactly what "storage" skips.
+      - name: Run the remaining PostgreSQL contracts
+        if: matrix.part != 'concurrency'
         working-directory: server
+        env:
+          MILVAGO_INVENTORY_LOAD: '1'
+          FIRST_PART: TestDiscovery|TestTemporalStorage
+          SELECTION: TestSafariConsentLifecycle|TestSafariReportingDLPStatusKeepsNativeFallbackAndDistinctPrivacy|TestDiscovery|TestPrivacyReadLevel|TestRetention|TestTemporalStorage|TestPartitionStatistics|TestIngestRegistry|TestFactStorage|TestHealthStorage|TestDetectorHealthReport|TestPartitionRetirement|TestLegacyStorage|TestIngestAdmission|TestDeviceRate|TestReadmodelOutbox|TestReadmodelWorker|TestPresenceReadmodel|TestBoundedFactPurge|TestBoundedAuxiliaryPurge|TestBoundedAggregateReport|TestBoundedAuthenticationCleanup|TestHeartbeat|TestLoginOutcomeCookie|TestDatabaseSecurityAndHTTP|TestDeviceAuthorizationDatabaseOutage|TestDefaultLanguageIntegration|TestMachineNamesIndependentOfPersonalIdentity|TestDLPMandatory|TestDLPStorage|TestDLPRegistry|TestStorageBackfillTransaction|TestAuditStorage|TestAuditRegistry|TestRuntimeRefusesTablePrivileges|TestEventFactTime|TestPartitionWorker|TestBusinessRetention|TestDLPPolicyAndHistoricalAttribution|TestEventIdentityRetention|TestEraseSubject|TestServingPool|TestEventRegistry|TestStorageBackfill|TestInventoryProjection|TestInventorySearch|TestLegacyConversationPage|TestPaginatedMetadata|TestSharedRate|TestSharedPublicQuota|TestRejectedIngest|TestUpdateReadOnlyResponses|TestAssociationGETEndsTransaction|TestHeartbeatValidationErrors|TestUpdateArtifactErrors|TestIngestionBatchPipeline|TestEventTransactionsPreserveAdmissionCapacity|TestDetectionBuiltin|TestDetectionCatalogPublish|TestPublisherClientDatabase
+        run: |
+          if [ '${{ matrix.part }}' = discovery ]; then
+            go test ./internal/app -run "$FIRST_PART" -count=1 -timeout=60m
+          else
+            go test ./internal/app -run "$SELECTION" -skip "$FIRST_PART" -count=1 -timeout=60m
+          fi
 
 
   # Long-running load profiles are explicitly dispatched in discovery-performance.yml.
