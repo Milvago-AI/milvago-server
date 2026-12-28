@@ -42,24 +42,26 @@ type privacyLevelTx struct {
 	pgx.Tx
 	results *privacyLevelResults
 	queued  []*pgx.QueuedQuery
-	ctx     context.Context
+	sent    func(context.Context)
 }
 
 func (tx *privacyLevelTx) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
-	tx.ctx = ctx
+	tx.sent(ctx)
 	tx.queued = append([]*pgx.QueuedQuery(nil), batch.QueuedQueries...)
 	return tx.results
+}
+
+type privacyLevelScenario struct {
+	name                      string
+	execErr, rowErr, closeErr error
+	wantRows                  int
+	wantError                 error
 }
 
 func TestPrivacyReadLevelKeepsTenantOrderDefaultsAndCheckedDrain(t *testing.T) {
 	queryFailure := errors.New("synthetic privacy read failure")
 	closeFailure := errors.New("synthetic privacy drain failure")
-	for _, scenario := range []struct {
-		name                      string
-		execErr, rowErr, closeErr error
-		wantRows                  int
-		wantError                 error
-	}{
+	for _, scenario := range []privacyLevelScenario{
 		{name: "exact_raw", wantRows: 1},
 		{name: "missing_policy_defaults", rowErr: pgx.ErrNoRows, wantRows: 1},
 		{name: "tenant_switch_error", execErr: queryFailure, closeErr: queryFailure, wantError: queryFailure},
@@ -70,28 +72,17 @@ func TestPrivacyReadLevelKeepsTenantOrderDefaultsAndCheckedDrain(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			results := &privacyLevelResults{execErr: scenario.execErr, rowErr: scenario.rowErr, closeErr: scenario.closeErr, raw: []byte(` {"pseudonymous":true,"k_anonymity":11} `)}
-			tx := &privacyLevelTx{results: results}
+			var sentContext context.Context
+			tx := &privacyLevelTx{results: results, sent: func(ctx context.Context) { sentContext = ctx }}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			raw, revision, err := readPrivacyLevel(ctx, tx, "synthetic-tenant")
 			if results.execs != 1 || results.rows != scenario.wantRows || results.closes != 1 {
 				t.Fatal("batch did not check exactly one complete drain", results.execs, results.rows, results.closes)
 			}
-			if tx.ctx != ctx || len(tx.queued) != 2 || tx.queued[0].SQL != sqlSetOrganizationContext || tx.queued[1].SQL != "SELECT configuration,revision FROM privacy_settings WHERE organization_id=$1" {
-				t.Fatal("tenant context/read SQL ordering changed")
-			}
-			for _, query := range tx.queued {
-				if len(query.Arguments) != 1 || query.Arguments[0] != "synthetic-tenant" {
-					t.Fatal("privacy level did not bind its organization")
-				}
-			}
+			requirePrivacyLevelStatements(t, tx.queued, sentContext == ctx)
 			if scenario.wantError != nil {
-				if !errors.Is(err, scenario.wantError) {
-					t.Fatal("query/drain failure lost", err)
-				}
-				if scenario.closeErr != nil && !errors.Is(err, scenario.closeErr) {
-					t.Fatal("distinct close failure lost", err)
-				}
+				requirePrivacyLevelFailure(t, scenario, err)
 				return
 			}
 			wantRaw, wantRevision := results.raw, int64(73)
@@ -102,5 +93,27 @@ func TestPrivacyReadLevelKeepsTenantOrderDefaultsAndCheckedDrain(t *testing.T) {
 				t.Fatal("privacy bytes or missing-row defaults changed", revision, err)
 			}
 		})
+	}
+}
+
+func requirePrivacyLevelStatements(t testing.TB, queued []*pgx.QueuedQuery, sameContext bool) {
+	t.Helper()
+	if !sameContext || len(queued) != 2 || queued[0].SQL != sqlSetOrganizationContext || queued[1].SQL != "SELECT configuration,revision FROM privacy_settings WHERE organization_id=$1" {
+		t.Fatal("tenant context/read SQL ordering changed")
+	}
+	for _, query := range queued {
+		if len(query.Arguments) != 1 || query.Arguments[0] != "synthetic-tenant" {
+			t.Fatal("privacy level did not bind its organization")
+		}
+	}
+}
+
+func requirePrivacyLevelFailure(t testing.TB, scenario privacyLevelScenario, err error) {
+	t.Helper()
+	if !errors.Is(err, scenario.wantError) {
+		t.Fatal("query/drain failure lost", err)
+	}
+	if scenario.closeErr != nil && !errors.Is(err, scenario.closeErr) {
+		t.Fatal("distinct close failure lost", err)
 	}
 }

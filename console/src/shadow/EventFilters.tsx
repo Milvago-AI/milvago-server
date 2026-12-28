@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { Context, Icon, useText } from '../ui';
 import type { Translate } from '../ui';
 import { periodCriteria, serializeCriteria, valueOf } from './filters';
-import { FilterPopover } from './FilterPopover';
+import { FilterPopover, focusOnMount } from './FilterPopover';
 import type { Criteria } from './types';
 import { criterionValues, formatEventQuery, parseEventQuery, regexFields, splitRegexSelections, usesRegex } from './eventQuery';
 import type { EventQueryError, QueryOperators } from './eventQuery';
@@ -24,12 +24,36 @@ function fields(t: Translate, commercial: boolean): SearchField[] {
     { key: 'dlp_outcome', label: t('dlpOutcome'), technical: true, options: [['matched', t('dlpMatched')], ['blocked', t('dlpBlocked')], ['prepared', t('dlpPrepared')], ['simulated', t('dlpSimulated')], ['unavailable', t('dlpUnavailable')], ['observed', t('dlpObserved')], ['overridden', t('dlpOverridden')], ['final_blocked', t('dlpFinalBlocked')], ['cancelled', t('dlpCancelled')], ['observed_after_send', t('dlpObservedAfterSend')]] },
   ];
 }
-const values = (criteria: Criteria, key: string): string[] => {
-  const value = criteria[key]; return (Array.isArray(value) ? value : value ? [value] : []).filter(Boolean);
-};
+const presetLabels: Record<number, 'period24h' | 'period7d' | 'period30d'> = { 24: 'period24h', 168: 'period7d', 720: 'period30d' };
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+function invalidLiteral(key: string, entry: string, field?: SearchField): boolean {
+  if (key === 'device_id' && !uuidPattern.test(entry)) return true;
+  if (key === 'actor_id' && entry !== 'unknown' && !uuidPattern.test(entry) && !/^os:[0-9a-f]{64}$/.test(entry)) return true;
+  return Boolean(field?.options && !field.options.some(([value]) => value === entry));
+}
 function localTime(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '' : new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+
+function entryProblem(key: string, entry: string, regex: boolean, field?: SearchField): 'limit' | 'invalid' | null {
+  if (new TextEncoder().encode(entry).length > (key === 'query' || key.startsWith('dlp_') ? 100 : 200) || entry.includes('\r') || entry.includes('\n') || entry.includes('\0')) return 'limit';
+  return !regex && invalidLiteral(key, entry, field) ? 'invalid' : null;
+}
+// Only the values this change adds are checked: applied ones were already accepted.
+function criteriaProblem(next: Criteria, applied: Criteria, visible: SearchField[]): EventQueryError | null {
+  for (const [key, entries] of Object.entries(next)) {
+    const field = visible.find(item => item.key === key);
+    if (!field && key !== 'query') continue;
+    const items = Array.isArray(entries) ? entries : [entries];
+    if (items.length > 20) return { kind: 'limit', value: field?.label };
+    const known = criterionValues(applied, key);
+    for (const entry of items.filter(item => !known.includes(item))) {
+      const kind = entryProblem(key, entry, usesRegex(next, key), field);
+      if (kind) return { kind, value: field?.label };
+    }
+  }
+  return null;
 }
 
 export function EventFilters({ criteria, change, views, children, extraCount = 0, configuration }: Readonly<{
@@ -61,9 +85,9 @@ export function EventFilters({ criteria, change, views, children, extraCount = 0
   useEffect(() => { setQuery(appliedQuery); setQueryError(null); }, [appliedQuery]);
   useEffect(() => { setEditing(null); }, [appliedScope]);
   const field = visible.find(item => item.key === editing);
-  const activeCount = visible.reduce((sum, item) => sum + values(criteria, item.key).length, extraCount);
+  const activeCount = visible.reduce((sum, item) => sum + criterionValues(criteria, item.key).length, extraCount);
   const hours = (Date.parse(valueOf(criteria, 'to')) - Date.parse(valueOf(criteria, 'from'))) / 3600000;
-  const shortPeriod = hours === 24 ? t('period24h') : hours === 168 ? t('period7d') : hours === 720 ? t('period30d') : t('custom');
+  const shortPeriod = t(presetLabels[hours] ?? 'custom');
   const fullPeriod = ['from', 'to'].map(key => {
     const date = new Date(valueOf(criteria, key));
     return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' }).format(date);
@@ -79,25 +103,15 @@ export function EventFilters({ criteria, change, views, children, extraCount = 0
     const parsed = parse(format(next), next, new Set(['query', ...available.map(item => item.key)]));
     if (!parsed.ok) return invalid(parsed.error);
     next = parsed.criteria;
-    for (const [key, entries] of Object.entries(next)) {
-      if (!visible.some(item => item.key === key) && key !== 'query') continue;
-      const items = Array.isArray(entries) ? entries : [entries];
-      const field = visible.find(item => item.key === key);
-      if (items.length > 20) return invalid({ kind: 'limit', value: field?.label });
-      for (const entry of items) {
-        if (criterionValues(criteria, key).includes(entry)) continue;
-        if (new TextEncoder().encode(entry).length > (key === 'query' || key.startsWith('dlp_') ? 100 : 200) || entry.includes('\r') || entry.includes('\n') || entry.includes('\0')) return invalid({ kind: 'limit', value: field?.label });
-        const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-        if ((!usesRegex(next, key) && ((key === 'device_id' && !uuid.test(entry)) || (key === 'actor_id' && entry !== 'unknown' && !uuid.test(entry) && !/^os:[0-9a-f]{64}$/.test(entry)))) || (!usesRegex(next, key) && field?.options && !field.options.some(([value]) => value === entry))) return invalid({ kind: 'invalid', value: field?.label });
-      }
-    }
+    const problem = criteriaProblem(next, criteria, visible);
+    if (problem) return invalid(problem);
     if ((configuration ? new URLSearchParams(Object.entries(next).flatMap(([key, value]) => (Array.isArray(value) ? value : [value]).map(entry => [key, entry]))).toString() : serializeCriteria(next)).length > 6200) return invalid({ kind: 'limit' });
     setQuery(format(next)); setQueryError(null); change(next); return true;
   }
   function edit(item: SearchField) { const next = readDraft(); if (next) { setEditing(item.key); setValue(valueOf(next, item.key)); } }
   function remove(key: string, index: number) {
     const next = readDraft(); if (!next) return;
-    const removed = values(criteria, key)[index]; const remaining = values(next, key).filter(entry => entry !== removed);
+    const removed = criterionValues(criteria, key)[index]; const remaining = criterionValues(next, key).filter(entry => entry !== removed);
     if (remaining.length) next[key] = remaining.length === 1 ? remaining[0] : remaining; else delete next[key];
     if (commit(next)) search.current?.focus();
   }
@@ -129,7 +143,10 @@ export function EventFilters({ criteria, change, views, children, extraCount = 0
       </FilterPopover>}
       <FilterPopover label={activeCount ? t('eventAddFilterCount', [activeCount]) : t('eventAddFilter')} align="end" onOpen={() => setEditing(null)} requestOpen={editRequest}>
         {close => field ? <form className="event-filter-editor" onSubmit={event => {
-          event.preventDefault(); const parsed = readDraft(); if (!parsed) return; const next = { ...parsed };
+          event.preventDefault();
+          const parsed = readDraft();
+          if (!parsed) return;
+          const next = { ...parsed };
           if (value !== valueOf(parsed, field.key)) {
             const selected = searchRegexFields.has(field.key) ? splitRegexSelections(value) : value.split(',').map(part => part.trim()).filter(Boolean);
             if (selected.length) next[field.key] = selected.length === 1 ? selected[0] : selected; else delete next[field.key];
@@ -137,12 +154,12 @@ export function EventFilters({ criteria, change, views, children, extraCount = 0
           }
           if (commit(next)) close();
         }}><button type="button" className="event-filter-back" onClick={() => setEditing(null)}><Icon name="chevron-right" size={14}/>{t('eventChooseFilter')}</button>
-          <label>{field.label}<input autoFocus value={value} maxLength={200} list={field.options ? queryId + '-values' : undefined} onChange={event => setValue(event.target.value)}/></label>
+          <label>{field.label}<input ref={focusOnMount} value={value} maxLength={200} list={field.options ? queryId + '-values' : undefined} onChange={event => setValue(event.target.value)}/></label>
           {field.options && <datalist id={queryId + '-values'}>{field.options.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</datalist>}
           <p className="event-filter-hint">{t('eventRegexValues')}</p>
           <div className="event-filter-actions"><button type="button" className="button secondary" onClick={close}>{t('cancel')}</button><button type="submit" className="button primary">{t('apply')}</button></div>
-        </form> : <><div className="event-filter-choices">{available.filter(item => !item.technical).map(item => <button type="button" key={item.key} onClick={() => edit(item)}>{item.label}{values(criteria, item.key).length > 0 && <Icon name="check" size={14}/>}</button>)}</div>
-          {available.some(item => item.technical) && <details className="event-technical-filters"><summary>{t('eventTechnicalFilters')}</summary><div className="event-filter-choices">{available.filter(item => item.technical).map(item => <button type="button" key={item.key} onClick={() => edit(item)}>{item.label}{values(criteria, item.key).length > 0 && <Icon name="check" size={14}/>}</button>)}</div></details>}</>}
+        </form> : <><div className="event-filter-choices">{available.filter(item => !item.technical).map(item => <button type="button" key={item.key} onClick={() => edit(item)}>{item.label}{criterionValues(criteria, item.key).length > 0 && <Icon name="check" size={14}/>}</button>)}</div>
+          {available.some(item => item.technical) && <details className="event-technical-filters"><summary>{t('eventTechnicalFilters')}</summary><div className="event-filter-choices">{available.filter(item => item.technical).map(item => <button type="button" key={item.key} onClick={() => edit(item)}>{item.label}{criterionValues(criteria, item.key).length > 0 && <Icon name="check" size={14}/>}</button>)}</div></details>}</>}
       </FilterPopover>
       {typeof views === 'function' ? views(next => { commit(next); }) : views}
     </div>
@@ -157,15 +174,25 @@ export function EventFilters({ criteria, change, views, children, extraCount = 0
       regex: t('eventQueryRegex'),
     })[queryError.kind]}</p>}
     {(activeCount > 0 || criteria.query || children || queryError) && <div className="event-filter-summary" aria-label={t('eventActiveFilters')}>
-      {criteria.query && <div className="event-filter-chip"><span>{t('eventCriterion', [t('search2'), valueOf(criteria, 'query')])}</span><button type="button" aria-label={t('eventRemoveFilter', [t('search2'), valueOf(criteria, 'query')])} onClick={() => { const next = readDraft(); if (!next) return; delete next.query; if (commit(next)) search.current?.focus(); }}><Icon name="close" size={12}/></button></div>}
-      {visible.flatMap(item => values(criteria, item.key).map((entry, index) => {
+      {criteria.query && <div className="event-filter-chip"><span>{t('eventCriterion', [t('search2'), valueOf(criteria, 'query')])}</span><button type="button" aria-label={t('eventRemoveFilter', [t('search2'), valueOf(criteria, 'query')])} onClick={() => {
+        const next = readDraft();
+        if (!next) return;
+        delete next.query;
+        if (commit(next)) search.current?.focus();
+      }}><Icon name="close" size={12}/></button></div>}
+      {visible.flatMap(item => criterionValues(criteria, item.key).map((entry, index) => {
         const label = item.options?.find(([key]) => key === entry)?.[1] ?? entry;
         return <div className="event-filter-chip" key={item.key + ':' + index}>
           <button type="button" className="event-chip-value" onClick={() => { edit(item); setEditRequest(current => current + 1); }}>{t('eventCriterion', [item.label, label])}</button><button type="button" aria-label={t('eventRemoveFilter', [item.label, label])} onClick={() => remove(item.key, index)}><Icon name="close" size={12}/></button>
         </div>;
       }))}
       {children}
-      {(activeCount > 0 || criteria.query || queryError) && <button type="button" className="event-filter-reset" onClick={() => { const next = { ...criteria, ...(showPeriod ? periodCriteria(24) : {}) }; for (const key of [...searchRegexFields, 'regex']) delete next[key]; commit(next); search.current?.focus(); }}>{t('reset')}</button>}
+      {(activeCount > 0 || criteria.query || queryError) && <button type="button" className="event-filter-reset" onClick={() => {
+        const next = { ...criteria, ...(showPeriod ? periodCriteria(24) : {}) };
+        for (const key of [...searchRegexFields, 'regex']) delete next[key];
+        commit(next);
+        search.current?.focus();
+      }}>{t('reset')}</button>}
     </div>}
   </section>;
 }

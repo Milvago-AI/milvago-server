@@ -136,6 +136,7 @@ func TestDiscoveryCompileMemoCancellationAndFailureCannotBecomePositiveFacts(t *
 	var cache discoveryCompileCache
 	key := discoveryCompileKey{organization: "tenant", digest: sha256.Sum256([]byte("catalog"))}
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	if err := cache.ensure(ctx, key, func() error { cancel(); return nil }); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled compile result: %v", err)
 	}

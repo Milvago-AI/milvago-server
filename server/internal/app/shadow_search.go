@@ -111,7 +111,7 @@ func shadowGlobalRegexWhere(patternArg, namesArg int) string {
 }
 
 func (a *App) requestShadowFilter(r *http.Request, tx pgx.Tx, s *Session) (shadowFilter, error) {
-	if !hasPermission(s.Permissions, "dlp.decisions.read") {
+	if !hasPermission(s.Permissions, permDLPDecisionsRead) {
 		q := r.URL.Query()
 		for _, field := range []string{"dlp_rule", "dlp_mode", "dlp_consequence", "dlp_outcome"} {
 			if q.Has(field) {
@@ -147,13 +147,7 @@ func (a *App) requestShadowFilter(r *http.Request, tx pgx.Tx, s *Session) (shado
 	return f, nil
 }
 
-func (a *App) resolveShadowDeviceNames(r *http.Request, tx pgx.Tx, s *Session, names []string, regex bool, globalPattern string) ([]string, []string, error) {
-	if r == nil || tx == nil || s == nil {
-		return nil, nil, errors.New(msgPrivacyContextMissing)
-	}
-	if err := requireIndividual(r); err != nil {
-		return nil, nil, err
-	}
+func compileShadowNamePatterns(names []string, regex bool, globalPattern string) ([]*regexp.Regexp, *regexp.Regexp, error) {
 	devicePatterns := []*regexp.Regexp{}
 	for _, pattern := range names {
 		if !regex {
@@ -165,13 +159,33 @@ func (a *App) resolveShadowDeviceNames(r *http.Request, tx pgx.Tx, s *Session, n
 		}
 		devicePatterns = append(devicePatterns, compiled)
 	}
-	var global *regexp.Regexp
-	var err error
-	if globalPattern != "" {
-		global, err = regexp.Compile("(?i)" + globalPattern)
-		if err != nil {
-			return nil, nil, invalidShadowRegex()
-		}
+	if globalPattern == "" {
+		return devicePatterns, nil, nil
+	}
+	global, err := regexp.Compile("(?i)" + globalPattern)
+	if err != nil {
+		return nil, nil, invalidShadowRegex()
+	}
+	return devicePatterns, global, nil
+}
+
+func (a *App) boundedMachineName(r *http.Request, s *Session, id, cipher string, bounded bool) (string, error) {
+	if !bounded && hasPermission(s.Permissions, permDevicesRead) && r.URL.Query().Get("identity") != "aliases" {
+		return "", errors.New("device name ciphertext exceeds its storage limit")
+	}
+	return a.machineName(r, s.OrganizationID, id, cipher)
+}
+
+func (a *App) resolveShadowDeviceNames(r *http.Request, tx pgx.Tx, s *Session, names []string, regex bool, globalPattern string) ([]string, []string, error) {
+	if r == nil || tx == nil || s == nil {
+		return nil, nil, errors.New(msgPrivacyContextMissing)
+	}
+	if err := requireIndividual(r); err != nil {
+		return nil, nil, err
+	}
+	devicePatterns, global, err := compileShadowNamePatterns(names, regex, globalPattern)
+	if err != nil {
+		return nil, nil, err
 	}
 	// Device names are encrypted at rest. Resolve the bounded tenant fleet once,
 	// then keep the event query on device UUIDs; never decrypt every event.
@@ -195,21 +209,15 @@ func (a *App) resolveShadowDeviceNames(r *http.Request, tx pgx.Tx, s *Session, n
 		if err := rows.Scan(&id, &bounded, &cipher); err != nil {
 			return nil, nil, err
 		}
-		if !bounded && hasPermission(s.Permissions, permDevicesRead) && r.URL.Query().Get("identity") != "aliases" {
-			return nil, nil, errors.New("device name ciphertext exceeds its storage limit")
-		}
-		name, err := a.machineName(r, s.OrganizationID, id, cipher)
+		name, err := a.boundedMachineName(r, s, id, cipher, bounded)
 		if err != nil {
 			return nil, nil, err
 		}
 		if name == "" {
 			continue
 		}
-		for _, pattern := range devicePatterns {
-			if pattern.MatchString(name) {
-				deviceIDs = append(deviceIDs, id)
-				break
-			}
+		if slices.ContainsFunc(devicePatterns, func(pattern *regexp.Regexp) bool { return pattern.MatchString(name) }) {
+			deviceIDs = append(deviceIDs, id)
 		}
 		if global != nil && global.MatchString(name) {
 			globalIDs = append(globalIDs, id)

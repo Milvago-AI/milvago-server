@@ -99,7 +99,9 @@ function UsageChart({ timeline, label }: Readonly<{ timeline: Overview['timeline
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault(); setKeyboard(true);
     const current = selected ? active! : timeline.length - 1;
-    setActive(event.key === 'Home' ? 0 : event.key === 'End' ? timeline.length - 1 : Math.max(0, Math.min(timeline.length - 1, current + (event.key === 'ArrowLeft' ? -1 : 1))));
+    if (event.key === 'Home') setActive(0);
+    else if (event.key === 'End') setActive(timeline.length - 1);
+    else setActive(Math.max(0, Math.min(timeline.length - 1, current + (event.key === 'ArrowLeft' ? -1 : 1))));
   }
   return <div className="usage-chart-interactive" role="group" aria-label={t('usageRhythm')} aria-describedby={selected ? tooltipId : undefined} tabIndex={0}
     onFocus={() => { setKeyboard(true); setActive(timeline.length - 1); }} onBlur={() => setActive(null)} onKeyDown={navigate}

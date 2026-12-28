@@ -54,7 +54,7 @@ func (a *App) registerHistoricalRoutesWithFamilies(keys *historicalKeyRing, rese
 	if families != (historicalFamilies{}) {
 		// The SQL entry and typed scope checks below authorize each family.
 		// A common AuditRead gate would incorrectly exclude Events-only readers.
-		permission = "history.query"
+		permission = permHistoryQuery
 	}
 	a.sessionOnly("GET /api/history/capabilities", permission, h.bounded(h.capabilities))
 	a.sessionOnly("POST /api/history/jobs", permission, h.bounded(h.prepare))
@@ -70,8 +70,43 @@ func (a *App) registerHistoricalRoutesWithFamilies(keys *historicalKeyRing, rese
 	return nil
 }
 
+// historicalDisclosures resolves identity before content, as each family reads them.
+func historicalDisclosures(r *http.Request, tx pgx.Tx, session *Session) (identity, content bool, err error) {
+	if hasPermission(session.Permissions, permIdentityReveal) {
+		if identity, err = identityReadFloorAvailable(r.Context(), tx); err != nil {
+			return false, false, err
+		}
+		if identity {
+			if _, err = historicalIdentityCutoff(r.Context(), tx); err != nil {
+				return false, false, err
+			}
+		}
+	}
+	if hasPermission(session.Permissions, permContentRead) {
+		if content, err = contentAccessAvailable(r.Context(), tx, session.OrganizationID, session.UserID); err != nil {
+			return false, false, err
+		}
+	}
+	return identity, content, nil
+}
+
+// activityFamilies lists the readable families that can disclose identity or content.
+func (h *historicalAuditHTTP) activityFamilies(r *http.Request, session *Session) []string {
+	families := []string{}
+	if requireIndividual(r) != nil {
+		return families
+	}
+	if h.families.events && hasPermission(session.Permissions, permEventsRead) {
+		families = append(families, "events")
+	}
+	if h.families.conversations && hasPermission(session.Permissions, permConversationsRead) {
+		families = append(families, "conversations")
+	}
+	return families
+}
+
 func (h *historicalAuditHTTP) capabilities(w http.ResponseWriter, r *http.Request, tx pgx.Tx, session *Session) error {
-	if !hasPermission(session.Permissions, "history.query") {
+	if !hasPermission(session.Permissions, permHistoryQuery) {
 		return forbidden()
 	}
 	if err := h.ready(r, tx); err != nil {
@@ -84,64 +119,30 @@ func (h *historicalAuditHTTP) capabilities(w http.ResponseWriter, r *http.Reques
 	if hasPermission(session.Permissions, permAuditRead) {
 		families = append(families, "audit")
 	}
-	if h.families.events && hasPermission(session.Permissions, permEventsRead) && requireIndividual(r) == nil {
-		families = append(families, "events")
-		if hasPermission(session.Permissions, permIdentityReveal) {
-			ready, err := identityReadFloorAvailable(r.Context(), tx)
-			if err != nil {
-				return err
-			}
-			if ready {
-				if _, err = historicalIdentityCutoff(r.Context(), tx); err != nil {
-					return err
-				}
-				identityFamilies = append(identityFamilies, "events")
-			}
+	activity := h.activityFamilies(r, session)
+	families = append(families, activity...)
+	if len(activity) > 0 {
+		identity, content, err := historicalDisclosures(r, tx, session)
+		if err != nil {
+			return err
 		}
-		if hasPermission(session.Permissions, permContentRead) {
-			allowed, err := contentAccessAvailable(r.Context(), tx, session.OrganizationID, session.UserID)
-			if err != nil {
-				return err
-			}
-			if allowed {
-				contentFamilies = append(contentFamilies, "events")
-			}
+		if identity {
+			identityFamilies = activity
 		}
-	}
-	if h.families.conversations && hasPermission(session.Permissions, "conversations.read") && requireIndividual(r) == nil {
-		families = append(families, "conversations")
-		if hasPermission(session.Permissions, permIdentityReveal) {
-			ready, e := identityReadFloorAvailable(r.Context(), tx)
-			if e != nil {
-				return e
-			}
-			if ready {
-				if _, e = historicalIdentityCutoff(r.Context(), tx); e != nil {
-					return e
-				}
-				identityFamilies = append(identityFamilies, "conversations")
-			}
-		}
-		if hasPermission(session.Permissions, permContentRead) {
-			allowed, e := contentAccessAvailable(r.Context(), tx, session.OrganizationID, session.UserID)
-			if e != nil {
-				return e
-			}
-			if allowed {
-				contentFamilies = append(contentFamilies, "conversations")
-			}
+		if content {
+			contentFamilies = activity
 		}
 	}
 	if h.families.health && hasPermission(session.Permissions, permPolicyManage) && requireIndividual(r) == nil {
 		families = append(families, "health")
 	}
-	if h.families.dlp && hasPermission(session.Permissions, "dlp.decisions.read") && requireIndividual(r) == nil {
+	if h.families.dlp && hasPermission(session.Permissions, permDLPDecisionsRead) && requireIndividual(r) == nil {
 		families = append(families, "dlp")
 	}
 	if h.families.discovery && hasPermission(session.Permissions, permDiscoveryRead) && discoveryDetails(r, session) == nil {
 		families = append(families, "discovery")
 	}
-	if h.families.inventory && hasPermission(session.Permissions, permPolicyManage) && hasPermission(session.Permissions, permDiscoveryRead) && hasPermission(session.Permissions, "devices.read") && requireIndividual(r) == nil {
+	if h.families.inventory && hasPermission(session.Permissions, permPolicyManage) && hasPermission(session.Permissions, permDiscoveryRead) && hasPermission(session.Permissions, permDevicesRead) && requireIndividual(r) == nil {
 		from, err := historicalInventoryAvailableFrom(r.Context(), tx, h.app.config.RuntimeRole, session)
 		if err != nil {
 			return err
@@ -197,7 +198,7 @@ func (h *historicalAuditHTTP) bounded(next apiHandler) apiHandler {
 	return func(w http.ResponseWriter, r *http.Request, tx pgx.Tx, session *Session) error {
 		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 		defer cancel()
-		if !hasPermission(session.Permissions, "history.query") {
+		if !hasPermission(session.Permissions, permHistoryQuery) {
 			return forbidden()
 		}
 		return historicalHTTPError(next(w, r.WithContext(ctx), tx, session))

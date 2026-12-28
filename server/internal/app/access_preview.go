@@ -34,54 +34,65 @@ func PreviewAccessMigration(ctx context.Context, conn *pgx.Conn) (map[string]int
 	}
 	stats["organizations"] = len(ids)
 	for _, org := range ids {
-		if _, err = tx.Exec(ctx, sqlSetOrganizationContext, org); err != nil {
+		if err = previewOrganizationAccess(ctx, tx, org, stats); err != nil {
 			return nil, err
 		}
-		rows, err = tx.Query(ctx, `SELECT name,permissions,builtin,false FROM public.roles WHERE organization_id=$1
- UNION ALL SELECT '',permissions,false,true FROM public.api_keys WHERE organization_id=$1 AND revoked_at IS NULL AND expires_at>now()`, org)
-		if err != nil {
-			return nil, err
-		}
-		found := map[string]bool{}
-		for rows.Next() {
-			var item accessRecord
-			var builtin bool
-			if err = rows.Scan(&item.Name, &item.Rights, &builtin, &item.Key); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rights, reserved := builtinRolePermissions[item.Name]
-			if reserved {
-				found[item.Name] = true
-			}
-			if builtin != reserved {
-				stats["blocked"]++
-				continue
-			}
-			if !builtin {
-				rights, err = migratedRights(item)
-				if err != nil {
-					stats["blocked"]++
-					continue
-				}
-			}
-			if item.Key && len(rights) == 0 {
-				stats["keys_revoked"]++
-				continue
-			}
-			slices.Sort(item.Rights)
-			if !slices.Equal(rights, item.Rights) {
-				if item.Key {
-					stats["keys_changed"]++
-				} else {
-					stats["roles_changed"]++
-				}
-			}
-		}
-		if err = rows.Err(); err != nil {
-			return nil, fmt.Errorf("read rights: %w", err)
-		}
-		stats["roles_changed"] += len(builtinRolePermissions) - len(found)
 	}
 	return stats, nil
+}
+
+func previewOrganizationAccess(ctx context.Context, tx pgx.Tx, org string, stats map[string]int) error {
+	if _, err := tx.Exec(ctx, sqlSetOrganizationContext, org); err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `SELECT name,permissions,builtin,false FROM public.roles WHERE organization_id=$1
+ UNION ALL SELECT '',permissions,false,true FROM public.api_keys WHERE organization_id=$1 AND revoked_at IS NULL AND expires_at>now()`, org)
+	if err != nil {
+		return err
+	}
+	found := map[string]bool{}
+	for rows.Next() {
+		var item accessRecord
+		var builtin bool
+		if err = rows.Scan(&item.Name, &item.Rights, &builtin, &item.Key); err != nil {
+			rows.Close()
+			return err
+		}
+		if _, reserved := builtinRolePermissions[item.Name]; reserved {
+			found[item.Name] = true
+		}
+		if outcome := previewAccessOutcome(item, builtin); outcome != "" {
+			stats[outcome]++
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return fmt.Errorf("read rights: %w", err)
+	}
+	stats["roles_changed"] += len(builtinRolePermissions) - len(found)
+	return nil
+}
+
+// previewAccessOutcome names the counter one role or key adds to, if any.
+func previewAccessOutcome(item accessRecord, builtin bool) string {
+	rights, reserved := builtinRolePermissions[item.Name]
+	if builtin != reserved {
+		return "blocked"
+	}
+	if !builtin {
+		var err error
+		if rights, err = migratedRights(item); err != nil {
+			return "blocked"
+		}
+	}
+	if item.Key && len(rights) == 0 {
+		return "keys_revoked"
+	}
+	slices.Sort(item.Rights)
+	if slices.Equal(rights, item.Rights) {
+		return ""
+	}
+	if item.Key {
+		return "keys_changed"
+	}
+	return "roles_changed"
 }

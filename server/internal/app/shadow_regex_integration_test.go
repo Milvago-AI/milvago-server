@@ -56,24 +56,7 @@ func TestShadowRegexHTTPAndTenantIsolation(t *testing.T) {
 		{url.Values{"device_id": {"^1111"}, "regex": {"device_id"}}, 4},
 		{url.Values{"query": {"chatgpt|claude"}, "regex": {"query"}}, 3},
 	} {
-		w := f.call("GET", "/api/shadow/events?"+test.q.Encode(), nil, "")
-		requireHTTP(t, w, 200)
-		var result struct {
-			Items []struct {
-				Device string `json:"device_id"`
-			} `json:"items"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
-			t.Fatal(err)
-		}
-		if len(result.Items) != test.count {
-			t.Fatalf("%s: %d events, want %d", test.q.Encode(), len(result.Items), test.count)
-		}
-		for _, item := range result.Items {
-			if item.Device != device {
-				t.Fatal("regex escaped tenant isolation")
-			}
-		}
+		requireRegexEvents(t, f, test.q, test.count, device)
 	}
 	saved := f.call("POST", "/api/shadow/filters", map[string]any{"name": "Synthetic regex view", "criteria": map[string]any{"provider": []string{"chatgpt"}, "regex": []string{"provider"}}}, f.csrf)
 	requireHTTP(t, saved, 201)
@@ -94,13 +77,40 @@ func TestShadowRegexHTTPAndTenantIsolation(t *testing.T) {
 		t.Fatal("saved view lost the validated regex scope")
 	}
 	for _, path := range []string{"/api/shadow/events?provider=%5B&regex=provider", "/api/shadow/conversations?provider=%5B&regex=provider", "/api/shadow/cartography?provider=%5B&regex=provider"} {
-		w := f.call("GET", path, nil, "")
-		requireHTTP(t, w, 400)
-		var result struct {
-			Code string `json:"error"`
+		requireInvalidSearchRegex(t, f, path)
+	}
+}
+
+func requireRegexEvents(t *testing.T, f *observabilityFixture, q url.Values, count int, device string) {
+	t.Helper()
+	w := f.call("GET", "/api/shadow/events?"+q.Encode(), nil, "")
+	requireHTTP(t, w, 200)
+	var result struct {
+		Items []struct {
+			Device string `json:"device_id"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Items) != count {
+		t.Fatalf("%s: %d events, want %d", q.Encode(), len(result.Items), count)
+	}
+	for _, item := range result.Items {
+		if item.Device != device {
+			t.Fatal("regex escaped tenant isolation")
 		}
-		if json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Code != "invalid_search_regex" {
-			t.Fatal("invalid regex did not return a stable localized error code")
-		}
+	}
+}
+
+func requireInvalidSearchRegex(t *testing.T, f *observabilityFixture, path string) {
+	t.Helper()
+	w := f.call("GET", path, nil, "")
+	requireHTTP(t, w, 400)
+	var result struct {
+		Code string `json:"error"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Code != "invalid_search_regex" {
+		t.Fatal("invalid regex did not return a stable localized error code")
 	}
 }

@@ -49,21 +49,40 @@ func TestDiscoveryEnvironmentEvidenceAndHistory(t *testing.T) {
 	foreignDevice := device(foreignOrg)
 	seed(foreignOrg, foreignDevice, "first", "container/shared", "wrong-tenant")
 	exec("SELECT set_config('milvago.organization_id',$1,false)", f.org)
-	type page struct {
-		Items []map[string]any `json:"items"`
-		Next  string           `json:"next_cursor"`
-	}
-	read := func(path string) page {
+	read := func(path string) discoveryEvidencePage {
 		t.Helper()
 		w := f.call("GET", path, nil, "")
 		requireHTTP(t, w, 200)
-		var value page
+		var value discoveryEvidencePage
 		if err := json.Unmarshal(w.Body.Bytes(), &value); err != nil {
 			t.Fatal(err)
 		}
 		return value
 	}
 	proofPath := "/api/discovery/environments/container%2Fshared/evidence?device_id=" + selected + "&scope=first"
+	requireDiscoveryEvidencePages(t, read, proofPath)
+	historyPath := "/api/discovery/events?device_id=" + selected + "&scope=first&entity_id=container%2Fshared"
+	requireDiscoveryHistoryPages(t, read, historyPath, selected)
+	if len(read("/api/discovery/events?device_id="+foreignDevice+"&scope=first&entity_id=container%2Fshared").Items) != 0 {
+		t.Fatal("foreign tenant history exposed")
+	}
+	requireHTTP(t, f.call("GET", "/api/discovery/environments/container%2Fshared/evidence?device_id="+foreignDevice+"&scope=first", nil, ""), 404)
+	requireHTTP(t, f.call("GET", proofPath+"&cursor="+discoveryCursor("image/png"), nil, ""), 400)
+	requireHTTP(t, f.call("GET", strings.Replace(proofPath, "scope=first", "scope=%3Cimg%3E", 1), nil, ""), 400)
+	requireHTTP(t, f.call("GET", "/api/discovery/events?entity_id=%3Cimg%3E", nil, ""), 400)
+	requireHTTP(t, f.call("GET", "/api/discovery/events?device_id=image%2Fpng", nil, ""), 400)
+}
+
+func TestDiscoveryEnvironmentEvidenceRequiresDevicePermission(t *testing.T) {
+	a := &App{}
+	r := httptest.NewRequest("GET", "/api/discovery/environments/container%2Ffixture/evidence", nil)
+	if err := a.discoveryEnvironmentEvidence(httptest.NewRecorder(), r, nil, &Session{Permissions: []string{permDiscoveryRead}}); err == nil {
+		t.Fatal("discovery.read alone exposed device evidence")
+	}
+}
+
+func requireDiscoveryEvidencePages(t testing.TB, read func(string) discoveryEvidencePage, proofPath string) {
+	t.Helper()
 	seen, cursor := map[string]bool{}, ""
 	for i := 0; i < 2; i++ {
 		value := read(proofPath + "&limit=1&cursor=" + url.QueryEscape(cursor))
@@ -88,9 +107,12 @@ func TestDiscoveryEnvironmentEvidenceAndHistory(t *testing.T) {
 	if len(seen) != 2 || cursor != "" {
 		t.Fatal("evidence continuation lost a source", seen, cursor)
 	}
-	historyPath := "/api/discovery/events?device_id=" + selected + "&scope=first&entity_id=container%2Fshared"
+}
+
+func requireDiscoveryHistoryPages(t testing.TB, read func(string) discoveryEvidencePage, historyPath, selected string) {
+	t.Helper()
 	events := map[string]bool{}
-	cursor = ""
+	cursor := ""
 	for i := 0; i < 2; i++ {
 		value := read(historyPath + "&limit=1&cursor=" + url.QueryEscape(cursor))
 		if len(value.Items) != 1 {
@@ -107,20 +129,9 @@ func TestDiscoveryEnvironmentEvidenceAndHistory(t *testing.T) {
 	if cursor != "" || len(events) != 2 {
 		t.Fatal("history continuation lost events")
 	}
-	if len(read("/api/discovery/events?device_id="+foreignDevice+"&scope=first&entity_id=container%2Fshared").Items) != 0 {
-		t.Fatal("foreign tenant history exposed")
-	}
-	requireHTTP(t, f.call("GET", "/api/discovery/environments/container%2Fshared/evidence?device_id="+foreignDevice+"&scope=first", nil, ""), 404)
-	requireHTTP(t, f.call("GET", proofPath+"&cursor="+discoveryCursor("image/png"), nil, ""), 400)
-	requireHTTP(t, f.call("GET", strings.Replace(proofPath, "scope=first", "scope=%3Cimg%3E", 1), nil, ""), 400)
-	requireHTTP(t, f.call("GET", "/api/discovery/events?entity_id=%3Cimg%3E", nil, ""), 400)
-	requireHTTP(t, f.call("GET", "/api/discovery/events?device_id=image%2Fpng", nil, ""), 400)
 }
 
-func TestDiscoveryEnvironmentEvidenceRequiresDevicePermission(t *testing.T) {
-	a := &App{}
-	r := httptest.NewRequest("GET", "/api/discovery/environments/container%2Ffixture/evidence", nil)
-	if err := a.discoveryEnvironmentEvidence(httptest.NewRecorder(), r, nil, &Session{Permissions: []string{permDiscoveryRead}}); err == nil {
-		t.Fatal("discovery.read alone exposed device evidence")
-	}
+type discoveryEvidencePage struct {
+	Items []map[string]any `json:"items"`
+	Next  string           `json:"next_cursor"`
 }

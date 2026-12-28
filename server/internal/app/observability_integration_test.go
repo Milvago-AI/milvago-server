@@ -63,21 +63,7 @@ func newObservabilityFixtureWithTracer(t *testing.T, tracer pgx.QueryTracer) *ob
 	if e != nil {
 		t.Fatal(e)
 	}
-	if tracer != nil {
-		// Migration/role validation finishes before choosing the final runtime
-		// pool. No App or background worker can retain the untraced pool.
-		runtimeConfig := pool.Config()
-		if runtimeConfig.ConnConfig.Tracer != nil {
-			pool.Close()
-			t.Fatal("fixture already has a runtime tracer")
-		}
-		runtimeConfig.ConnConfig.Tracer = tracer
-		pool.Close()
-		pool, e = pgxpool.NewWithConfig(ctx, runtimeConfig)
-		if e != nil {
-			t.Fatal(e)
-		}
-	}
+	pool = traceFixturePool(t, pool, tracer)
 	t.Cleanup(pool.Close)
 	a, e := New(ctx, cfg, pool, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if e != nil {
@@ -215,4 +201,26 @@ func TestDefaultLanguageIntegration(t *testing.T) {
 		t.Fatal("unauthorized language change")
 	}
 	checkCommunityObservability(t, f)
+}
+
+func traceFixturePool(t testing.TB, pool *pgxpool.Pool, tracer pgx.QueryTracer) *pgxpool.Pool {
+	t.Helper()
+	var e error
+	ctx := context.Background()
+	if tracer != nil {
+		// Migration/role validation finishes before choosing the final runtime
+		// pool. No App or background worker can retain the untraced pool.
+		runtimeConfig := pool.Config()
+		if runtimeConfig.ConnConfig.Tracer != nil {
+			pool.Close()
+			t.Fatal("fixture already has a runtime tracer")
+		}
+		runtimeConfig.ConnConfig.Tracer = tracer
+		pool.Close()
+		pool, e = pgxpool.NewWithConfig(ctx, runtimeConfig)
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	return pool
 }

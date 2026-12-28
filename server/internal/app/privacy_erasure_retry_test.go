@@ -170,64 +170,69 @@ func TestSubjectErasureOrdersAgainstConcurrentIngest(t *testing.T) {
 			name = "erase-before-retry"
 		}
 		t.Run(name, func(t *testing.T) {
-			x := newIngestBatchFixture(t)
-			ctx := context.Background()
-			event := x.events[50]
-			event.Prompt = &x.prompt
-			var subject string
-			if err := x.f.admin.QueryRow(ctx, "SELECT collaborator_id FROM device_collaborators WHERE device_id=$1", x.device).Scan(&subject); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := x.f.admin.Exec(ctx, "UPDATE sessions SET mfa_verified_at=clock_timestamp() WHERE token_hash=$1", hash(x.f.owner.Value)); err != nil {
-				t.Fatal(err)
-			}
-			if eraseFirst {
-				x.call(t, []V2Event{event}, 200)
-			}
-			holder := lockHolder(t)
-			defer holder.Exec(ctx, "ROLLBACK")
-			blockedTable := "shadow_events"
-			if eraseFirst {
-				blockedTable = "audit"
-			}
-			if _, err := holder.Exec(ctx, "LOCK TABLE "+blockedTable+" IN SHARE ROW EXCLUSIVE MODE"); err != nil {
-				t.Fatal(err)
-			}
-			raw, err := json.Marshal(map[string]any{"events": []V2Event{event}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			request := httptest.NewRequest("POST", "/v2/events", bytes.NewReader(raw))
-			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("Authorization", "Bearer "+x.credential)
-			ingested := make(chan *httptest.ResponseRecorder, 1)
-			erased := make(chan *httptest.ResponseRecorder, 1)
-			startIngest := func() {
-				go func() { w := httptest.NewRecorder(); x.f.a.Handler().ServeHTTP(w, request); ingested <- w }()
-			}
-			startErase := func() { go func() { erased <- x.f.call("DELETE", "/api/subjects/"+subject, nil, x.f.csrf) }() }
-			if eraseFirst {
-				startErase()
-			} else {
-				startIngest()
-			}
-			awaitLockWait(t, x.f, "relation")
-			if eraseFirst {
-				startIngest()
-			} else {
-				startErase()
-			}
-			awaitLockWait(t, x.f, "advisory")
-			if _, err := holder.Exec(ctx, "ROLLBACK"); err != nil {
-				t.Fatal(err)
-			}
-			requireHTTP(t, awaitPrivacyRequest(t, ingested), 200)
-			requireHTTP(t, awaitPrivacyRequest(t, erased), 200)
-			assertErasedEventAbsent(t, x, event.ID)
-			var markers int
-			if err := x.f.admin.QueryRow(ctx, "SELECT count(*) FROM shadow_erased_events WHERE organization_id=$1 AND device_id=$2 AND event_id=$3", x.f.org, x.device, event.ID).Scan(&markers); err != nil || markers != 1 {
-				t.Fatal("ordered erasure must preserve its replay marker", err)
-			}
+			requireSubjectErasureOrder(t, eraseFirst)
 		})
+	}
+}
+
+func requireSubjectErasureOrder(t *testing.T, eraseFirst bool) {
+	t.Helper()
+	x := newIngestBatchFixture(t)
+	ctx := context.Background()
+	event := x.events[50]
+	event.Prompt = &x.prompt
+	var subject string
+	if err := x.f.admin.QueryRow(ctx, "SELECT collaborator_id FROM device_collaborators WHERE device_id=$1", x.device).Scan(&subject); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.f.admin.Exec(ctx, "UPDATE sessions SET mfa_verified_at=clock_timestamp() WHERE token_hash=$1", hash(x.f.owner.Value)); err != nil {
+		t.Fatal(err)
+	}
+	if eraseFirst {
+		x.call(t, []V2Event{event}, 200)
+	}
+	holder := lockHolder(t)
+	defer holder.Exec(ctx, "ROLLBACK")
+	blockedTable := "shadow_events"
+	if eraseFirst {
+		blockedTable = "audit"
+	}
+	if _, err := holder.Exec(ctx, "LOCK TABLE "+blockedTable+" IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]any{"events": []V2Event{event}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest("POST", "/v2/events", bytes.NewReader(raw))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+x.credential)
+	ingested := make(chan *httptest.ResponseRecorder, 1)
+	erased := make(chan *httptest.ResponseRecorder, 1)
+	startIngest := func() {
+		go func() { w := httptest.NewRecorder(); x.f.a.Handler().ServeHTTP(w, request); ingested <- w }()
+	}
+	startErase := func() { go func() { erased <- x.f.call("DELETE", "/api/subjects/"+subject, nil, x.f.csrf) }() }
+	if eraseFirst {
+		startErase()
+	} else {
+		startIngest()
+	}
+	awaitLockWait(t, x.f, "relation")
+	if eraseFirst {
+		startIngest()
+	} else {
+		startErase()
+	}
+	awaitLockWait(t, x.f, "advisory")
+	if _, err := holder.Exec(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	requireHTTP(t, awaitPrivacyRequest(t, ingested), 200)
+	requireHTTP(t, awaitPrivacyRequest(t, erased), 200)
+	assertErasedEventAbsent(t, x, event.ID)
+	var markers int
+	if err := x.f.admin.QueryRow(ctx, "SELECT count(*) FROM shadow_erased_events WHERE organization_id=$1 AND device_id=$2 AND event_id=$3", x.f.org, x.device, event.ID).Scan(&markers); err != nil || markers != 1 {
+		t.Fatal("ordered erasure must preserve its replay marker", err)
 	}
 }

@@ -1,4 +1,9 @@
-use super::*;
+use super::{validate_evidence_fact, validate_snapshot};
+use crate::model::{
+    Catalog, Coverage, CoverageStatus, Entity, EntityDisplay, EntityKind, Evaluation, Evidence,
+    Expression, Fact, Field, Identification, Report, Signature, Snapshot, Source, State, VERSION,
+    identifier,
+};
 
 // Reproduce the former per-evidence path through a complete one-fact snapshot.
 fn legacy_evidence(evidence: &Evidence, kind: EntityKind, observed_at: i64) -> Result<(), String> {

@@ -156,6 +156,39 @@ func (a *App) deviceFirst(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func deviceCredentialDigest(r *http.Request) ([]byte, error) {
+	if verified, ok := requestDeviceDigest(r); ok {
+		return verified, nil
+	}
+	bearer := r.Header.Get("Authorization")
+	if !strings.HasPrefix(bearer, "Bearer ") || len(bearer) != 50 {
+		return nil, apiError{401, "device_unauthorized", msgDeviceCredentialRequired}
+	}
+	return hash(strings.TrimPrefix(bearer, "Bearer ")), nil
+}
+
+func (a *App) lookupDeviceIdentity(r *http.Request, digest []byte) (org, id string, err error) {
+	if err := a.checkPublicRequest(r, "device-auth", 6000, 60000); err != nil {
+		return "", "", err
+	}
+	// A live pgx pool can keep retrying connections during a database outage.
+	// Bound admission independently of the collector HTTP timeout.
+	lookup, cancelLookup := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancelLookup()
+	err = a.db.QueryRow(lookup, `SELECT organization_id,device_id FROM device_identity($1)`, digest).Scan(&org, &id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", apiError{401, "device_unauthorized", msgDeviceCredentialRequired}
+	}
+	if err != nil {
+		// Database outages must not revoke the agent's cached authorization.
+		if a.log != nil {
+			a.log.Warn("device identity lookup unavailable")
+		}
+		return "", "", apiError{503, "device_identity_unavailable", "Device authorization is temporarily unavailable."}
+	}
+	return org, id, nil
+}
+
 // identifyDevice checks the credential's shape, the public budget, the device and its
 // per-route budget, with no transaction held.
 func (a *App) identifyDevice(r *http.Request) (deviceIdentified, error) {
@@ -163,35 +196,15 @@ func (a *App) identifyDevice(r *http.Request) (deviceIdentified, error) {
 		return d, nil
 	}
 	var d deviceIdentified
-	if verified, ok := requestDeviceDigest(r); ok {
-		d.digest = verified
-	} else {
-		bearer := r.Header.Get("Authorization")
-		if !strings.HasPrefix(bearer, "Bearer ") || len(bearer) != 50 {
-			return d, apiError{401, "device_unauthorized", msgDeviceCredentialRequired}
-		}
-		d.digest = hash(strings.TrimPrefix(bearer, "Bearer "))
+	var err error
+	if d.digest, err = deviceCredentialDigest(r); err != nil {
+		return d, err
 	}
 	if cached, ok := a.deviceRouting.get(d.digest, time.Now()); ok {
 		d.org, d.id = cached.organization, cached.device
 	} else {
-		if err := a.checkPublicRequest(r, "device-auth", 6000, 60000); err != nil {
+		if d.org, d.id, err = a.lookupDeviceIdentity(r, d.digest); err != nil {
 			return d, err
-		}
-		// A live pgx pool can keep retrying connections during a database outage.
-		// Bound admission independently of the collector HTTP timeout.
-		lookup, cancelLookup := context.WithTimeout(r.Context(), 2*time.Second)
-		identityError := a.db.QueryRow(lookup, `SELECT organization_id,device_id FROM device_identity($1)`, d.digest).Scan(&d.org, &d.id)
-		cancelLookup()
-		if e := identityError; e != nil {
-			// Database outages must not revoke the agent's cached authorization.
-			if !errors.Is(e, pgx.ErrNoRows) {
-				if a.log != nil {
-					a.log.Warn("device identity lookup unavailable")
-				}
-				return d, apiError{503, "device_identity_unavailable", "Device authorization is temporarily unavailable."}
-			}
-			return d, apiError{401, "device_unauthorized", msgDeviceCredentialRequired}
 		}
 		a.deviceRouting.put(d.digest, d.org, d.id, time.Now())
 	}

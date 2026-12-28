@@ -125,7 +125,7 @@ it('retains the draft and exact revision on a publication conflict', async () =>
   fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), { target: { value: 'Changed draft' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
   expect((await publish(fetcher)).revision).toBe(7);
-  await screen.findByText('Revision changed');
+  await screen.findByText(/Someone saved a newer version/);
   expect(screen.queryByText('Catalogue published.')).not.toBeInTheDocument();
   fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
   fireEvent.click(screen.getByRole('button', { name: 'Changed draft' }));

@@ -17,29 +17,7 @@ func TestDiscoveryAuthorityInputsBatchMissingRowsCatalogAndTenantScope(t *testin
 	const device = "00000000-0000-4000-8000-000000000001"
 	check := func(org string, missing bool, expected json.RawMessage) {
 		t.Helper()
-		tx, err := tenantTx(ctx, f.a.db, f.org)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tx.Rollback(ctx)
-		revision, configuration, catalog, err := readDiscoveryReportInputs(ctx, tx, org, device)
-		if missing {
-			var denied apiError
-			if !errors.As(err, &denied) || denied.status != 409 || denied.code != "discovery_disabled" {
-				t.Fatal("missing or foreign settings changed its refusal", err)
-			}
-		} else if err != nil || revision != 700 || !configuration.Host || !bytes.Equal(catalog, expected) {
-			t.Fatal("fresh settings or exact current catalog changed", err)
-		}
-		// A missing row is not a SQL error: all unread results must be drained
-		// before the caller can issue another query on this same connection.
-		var ready int
-		if err = tx.QueryRow(ctx, `SELECT 1`).Scan(&ready); err != nil || ready != 1 {
-			t.Fatal("authority batch left an unread result or busy connection", err)
-		}
-		if err = tx.Rollback(ctx); err != nil {
-			t.Fatal(err)
-		}
+		requireDiscoveryAuthorityInputs(t, f, device, org, missing, expected)
 	}
 	check(f.org, true, nil)
 	if _, err := f.admin.Exec(ctx, `INSERT INTO discovery_settings(organization_id,revision,configuration) VALUES($1,700,'{"host":true,"interval_seconds":300}')`, f.org); err != nil {
@@ -84,18 +62,7 @@ func TestDiscoveryAuthorityInputsBatchMissingRowsCatalogAndTenantScope(t *testin
 	if _, _, _, err = readDiscoveryReportInputs(ctx, tx, f.org, device); err != nil {
 		t.Fatal(err)
 	}
-	for _, table := range []string{"discovery_settings", "discovery_catalogs"} {
-		probe, err := f.admin.Begin(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, queryErr := probe.Exec(ctx, "SELECT organization_id FROM "+table+" WHERE organization_id=$1 FOR UPDATE NOWAIT", f.org)
-		rollbackErr := probe.Rollback(ctx)
-		var locked *pgconn.PgError
-		if !errors.As(queryErr, &locked) || locked.Code != "55P03" || rollbackErr != nil {
-			t.Fatal("authority batch did not retain its configuration share lock", table, queryErr, rollbackErr)
-		}
-	}
+	requireDiscoveryConfigurationLocked(t, f)
 	var free bool
 	if err = f.admin.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,713905))`, f.org+"/"+device).Scan(&free); err != nil || free {
 		t.Fatal("authority batch did not retain the per-device lock", free, err)
@@ -140,4 +107,49 @@ func TestDiscoveryAuthorityInputsBatchReturnsLateServerDrainError(t *testing.T) 
 		t.Fatal(err)
 	}
 	requireDiscoveryResponsePoolReleased(t, f)
+}
+
+func requireDiscoveryAuthorityInputs(t testing.TB, f *observabilityFixture, device, org string, missing bool, expected json.RawMessage) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := tenantTx(ctx, f.a.db, f.org)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	revision, configuration, catalog, err := readDiscoveryReportInputs(ctx, tx, org, device)
+	if missing {
+		var denied apiError
+		if !errors.As(err, &denied) || denied.status != 409 || denied.code != "discovery_disabled" {
+			t.Fatal("missing or foreign settings changed its refusal", err)
+		}
+	} else if err != nil || revision != 700 || !configuration.Host || !bytes.Equal(catalog, expected) {
+		t.Fatal("fresh settings or exact current catalog changed", err)
+	}
+	// A missing row is not a SQL error: all unread results must be drained
+	// before the caller can issue another query on this same connection.
+	var ready int
+	if err = tx.QueryRow(ctx, `SELECT 1`).Scan(&ready); err != nil || ready != 1 {
+		t.Fatal("authority batch left an unread result or busy connection", err)
+	}
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireDiscoveryConfigurationLocked(t testing.TB, f *observabilityFixture) {
+	t.Helper()
+	ctx := context.Background()
+	for _, table := range []string{"discovery_settings", "discovery_catalogs"} {
+		probe, err := f.admin.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, queryErr := probe.Exec(ctx, "SELECT organization_id FROM "+table+" WHERE organization_id=$1 FOR UPDATE NOWAIT", f.org)
+		rollbackErr := probe.Rollback(ctx)
+		var locked *pgconn.PgError
+		if !errors.As(queryErr, &locked) || locked.Code != "55P03" || rollbackErr != nil {
+			t.Fatal("authority batch did not retain its configuration share lock", table, queryErr, rollbackErr)
+		}
+	}
 }

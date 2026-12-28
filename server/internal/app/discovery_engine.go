@@ -2,7 +2,7 @@ package app
 
 import (
 	"context"
-	_ "embed"
+	_ "embed" // Required by the go:embed directives.
 	"encoding/json"
 	"errors"
 	"sync"
@@ -64,7 +64,7 @@ func callDiscoveryEngine(ctx context.Context, request any, destination any, call
 	if err != nil {
 		return apiError{503, "discovery_unavailable", "Discovery evaluation is unavailable."}
 	}
-	defer module.Close(context.Background())
+	defer module.Close(context.WithoutCancel(ctx))
 	alloc, call := module.ExportedFunction("discovery_alloc"), module.ExportedFunction(callName)
 	if alloc == nil || call == nil || module.Memory() == nil {
 		return errors.New("invalid discovery engine exports")
@@ -85,6 +85,17 @@ func callDiscoveryEngine(ctx context.Context, request any, destination any, call
 	if !ok {
 		return errors.New("invalid discovery output")
 	}
+	if err := discoveryEngineRejection(output); err != nil {
+		return err
+	}
+	if destination != nil {
+		return json.Unmarshal(output, destination)
+	}
+	// Closing the instance reclaims both successful outputs and trap/error allocations.
+	return nil
+}
+
+func discoveryEngineRejection(output []byte) error {
 	var status struct {
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
@@ -92,15 +103,11 @@ func callDiscoveryEngine(ctx context.Context, request any, destination any, call
 	if json.Unmarshal(output, &status) != nil {
 		return errors.New("invalid discovery output")
 	}
-	if !status.OK {
-		if len(status.Error) > 200 {
-			status.Error = "Invalid discovery input."
-		}
-		return apiError{400, "discovery_invalid", status.Error}
+	if status.OK {
+		return nil
 	}
-	if destination != nil {
-		return json.Unmarshal(output, destination)
+	if len(status.Error) > 200 {
+		status.Error = "Invalid discovery input."
 	}
-	// Closing the instance reclaims both successful outputs and trap/error allocations.
-	return nil
+	return apiError{400, "discovery_invalid", status.Error}
 }

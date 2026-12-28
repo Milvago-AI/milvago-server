@@ -14,7 +14,7 @@ export function detectorName(t:Translate,detector:import('./types').DlpDetector)
 export function ruleName(t:Translate,rule:import('./types').DlpRule,policy:import('./types').DlpPolicy):string{
  if(!rule.id.startsWith('preset-')||rule.condition.op!=='matches')return rule.name;
  const detector=policy.detectors.find(d=>d.id===(rule.condition.op==='matches'?rule.condition.detector:''));
- if(!detector||detector.definition.kind!=='builtin'||!['mask','block'].includes(rule.consequence.action))return rule.name;
+ if(detector?.definition.kind!=='builtin'||!['mask','block'].includes(rule.consequence.action))return rule.name;
  const original=(rule.consequence.action==='mask'?'Mask: ':'Block: ')+detector.name;
  return rule.name===original?`${dlpAction(t,rule.consequence.action)} · ${builtinName(t,detector.definition.category)}`:rule.name;
 }

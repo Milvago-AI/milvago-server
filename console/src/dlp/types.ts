@@ -33,4 +33,4 @@ export type DlpTrace = { fingerprint: string; action: string; delivery: string; 
 
 export const emptyCondition = (): DlpExpr => ({ op: 'contains', field: 'prompt', value: '', ignore_case: true, whole_word: false });
 export const emptyScope = (): DlpExpr => ({ op: 'eq', field: 'channel', value: 'browser' });
-export const newRule = (_domain: DlpPolicy['domain'], name: string): DlpRule => ({ id: crypto.randomUUID(), revision: 1, name, mode: 'simulation', priority: 100, condition: { ...emptyCondition(), ...{ field: 'prompt' } }, scope: { op: 'eq', field: 'channel', value: 'browser' }, consequence: { action: 'block' }, review: false, message: '' });
+export const newRule = (_domain: DlpPolicy['domain'], name: string): DlpRule => ({ id: crypto.randomUUID(), revision: 1, name, mode: 'simulation', priority: 100, condition: emptyCondition(), scope: { op: 'eq', field: 'channel', value: 'browser' }, consequence: { action: 'block' }, review: false, message: '' });

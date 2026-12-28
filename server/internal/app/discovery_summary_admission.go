@@ -102,64 +102,7 @@ func (admission *discoverySummaryAdmission) acquire(ctx context.Context, organiz
 	}
 	admission.bound, admission.org = true, parsed.Bytes
 	admission.mu.Unlock()
-	admission.acquireOnce.Do(func() {
-		entry, bypass, err := admission.registry.join(parsed.Bytes)
-		if err != nil {
-			admission.mu.Lock()
-			admission.err = err
-			admission.mu.Unlock()
-			return
-		}
-		if bypass {
-			admission.mu.Lock()
-			admission.bypass = true
-			admission.mu.Unlock()
-			return
-		}
-		// This reference belongs to this acquisition until it hands off the
-		// permit. Close can signal a queued request but cannot drop its ref.
-		acquired, handedOff := false, false
-		defer func() {
-			if !handedOff {
-				if acquired {
-					<-entry.permit
-				}
-				admission.registry.leave(parsed.Bytes, entry)
-			}
-		}()
-		wait, cancel := context.WithTimeout(ctx, discoverySummaryWait)
-		defer cancel()
-		select {
-		case entry.permit <- struct{}{}:
-			acquired = true
-		case <-wait.Done():
-			err = ctx.Err()
-			if err == nil {
-				err = discoverySummaryBusy()
-			}
-		case <-admission.done:
-			err = context.Canceled
-		}
-		// A ready permit must not win a select against an already expired wait.
-		if err == nil && wait.Err() != nil {
-			err = ctx.Err()
-			if err == nil {
-				err = discoverySummaryBusy()
-			}
-		}
-		admission.mu.Lock()
-		defer admission.mu.Unlock()
-		if admission.closed {
-			err = context.Canceled
-		} else if current := ctx.Err(); current != nil {
-			err = current
-		}
-		admission.err = err
-		if err == nil {
-			admission.entry = entry
-			handedOff = true
-		}
-	})
+	admission.acquireOnce.Do(func() { admission.enter(ctx, parsed.Bytes) })
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -169,6 +112,69 @@ func (admission *discoverySummaryAdmission) acquire(ctx context.Context, organiz
 		return context.Canceled
 	}
 	return admission.err
+}
+
+func (admission *discoverySummaryAdmission) enter(ctx context.Context, org [16]byte) {
+	entry, bypass, err := admission.registry.join(org)
+	if err != nil {
+		admission.mu.Lock()
+		admission.err = err
+		admission.mu.Unlock()
+		return
+	}
+	if bypass {
+		admission.mu.Lock()
+		admission.bypass = true
+		admission.mu.Unlock()
+		return
+	}
+	// This reference belongs to this acquisition until it hands off the
+	// permit. Close can signal a queued request but cannot drop its ref.
+	acquired, handedOff := false, false
+	defer func() {
+		if !handedOff {
+			if acquired {
+				<-entry.permit
+			}
+			admission.registry.leave(org, entry)
+		}
+	}()
+	acquired, err = admission.awaitPermit(ctx, entry)
+	admission.mu.Lock()
+	defer admission.mu.Unlock()
+	if admission.closed {
+		err = context.Canceled
+	} else if current := ctx.Err(); current != nil {
+		err = current
+	}
+	admission.err = err
+	if err == nil {
+		admission.entry = entry
+		handedOff = true
+	}
+}
+
+// awaitPermit reports whether it took the permit, which the caller must return
+// even when an error comes with it.
+func (admission *discoverySummaryAdmission) awaitPermit(ctx context.Context, entry *discoverySummaryEntry) (bool, error) {
+	wait, cancel := context.WithTimeout(ctx, discoverySummaryWait)
+	defer cancel()
+	acquired := false
+	select {
+	case entry.permit <- struct{}{}:
+		acquired = true
+	case <-wait.Done():
+	case <-admission.done:
+		return false, context.Canceled
+	}
+	// A ready permit must not win a select against an already expired wait.
+	if wait.Err() == nil {
+		return acquired, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return acquired, err
+	}
+	return acquired, discoverySummaryBusy()
 }
 
 func (admission *discoverySummaryAdmission) close() {

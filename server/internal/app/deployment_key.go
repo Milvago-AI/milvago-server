@@ -110,7 +110,7 @@ func (a *App) targetOrganization(r *http.Request, tx pgx.Tx, s *Session, permiss
 }
 
 func (a *App) organizationKey(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
-	org, e := a.targetOrganization(r, tx, s, "deployment_keys.read")
+	org, e := a.targetOrganization(r, tx, s, permDeploymentKeysRead)
 	if e != nil {
 		return e
 	}
@@ -131,7 +131,7 @@ func (a *App) revokeOrganizationKey(w http.ResponseWriter, r *http.Request, tx p
 }
 
 func (a *App) changeDeploymentKey(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session, mint bool) error {
-	if !hasPermission(s.Permissions, "deployment_keys.read") {
+	if !hasPermission(s.Permissions, permDeploymentKeysRead) {
 		return forbidden()
 	}
 	if id := r.PathValue("id"); id != "" && id != s.OrganizationID {
@@ -139,7 +139,7 @@ func (a *App) changeDeploymentKey(w http.ResponseWriter, r *http.Request, tx pgx
 			return forbidden()
 		}
 		permissions, err := a.permissionsFor(r.Context(), tx, s, id)
-		if err != nil || !hasPermission(permissions, "deployment_keys.read") {
+		if err != nil || !hasPermission(permissions, permDeploymentKeysRead) {
 			return forbidden()
 		}
 	}

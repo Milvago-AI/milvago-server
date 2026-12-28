@@ -214,6 +214,15 @@ func historicalConversationResultPage(r *http.Request, tx pgx.Tx, role, id strin
 	return wire, nil
 }
 
+func historicalConversationMemberItem(member *historicalConversationMember, ordinal uint64, decisions bool) map[string]any {
+	f := member.Fact
+	var chars any
+	if f.CharactersKnown {
+		chars = f.Characters
+	}
+	return map[string]any{"ordinal": ordinal, "id": f.ID, "device_id": f.Device, "occurred_at": f.At, "kind": f.Kind, "source": f.Source, "tool": f.Tool, "provider": f.Provider, "model": f.Model, "effort": f.Effort, "session": f.Session, "action": f.Action, "characters": chars, "has_attachment": f.HasAttachment, "has_dlp": decisions && member.DLP != nil}
+}
+
 // The page/row pair selects a sealed header. The caller supplies only a bounded
 // ordinal, never an event UUID, raw conversation key or HMAC group address.
 func historicalConversationMemberPage(r *http.Request, tx pgx.Tx, role, id string, page uint32, row int, after uint64, ring *historicalKeyRing) (json.RawMessage, error) {
@@ -242,15 +251,10 @@ func historicalConversationMemberPage(r *http.Request, tx pgx.Tx, role, id strin
 			return nil, e
 		}
 		for i, value := range values {
-			f := value.Member.Fact
 			if dlp := value.Member.DLP; dlp != nil && (evidenceUntil.IsZero() || dlp.Until.Before(evidenceUntil)) {
 				evidenceUntil = dlp.Until
 			}
-			var chars any
-			if f.CharactersKnown {
-				chars = f.Characters
-			}
-			items = append(items, map[string]any{"ordinal": after + uint64(i) + 1, "id": f.ID, "device_id": f.Device, "occurred_at": f.At, "kind": f.Kind, "source": f.Source, "tool": f.Tool, "provider": f.Provider, "model": f.Model, "effort": f.Effort, "session": f.Session, "action": f.Action, "characters": chars, "has_attachment": f.HasAttachment, "has_dlp": canReadDecisions(r) && value.Member.DLP != nil})
+			items = append(items, historicalConversationMemberItem(value.Member, after+uint64(i)+1, canReadDecisions(r)))
 		}
 	}
 	next := after + count

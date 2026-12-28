@@ -2,7 +2,7 @@ package app
 
 import (
 	"context"
-	_ "embed"
+	_ "embed" // Required by the go:embed directives.
 	"encoding/json"
 	"errors"
 	"sync"
@@ -14,6 +14,8 @@ import (
 //go:generate node ../../../scripts/build-dlp.mjs
 //go:embed dlp_engine.wasm
 var dlpEngineBinary []byte
+
+var errDLPUnavailable = apiError{503, "dlp_unavailable", "DLP inspection is unavailable."}
 
 type dlpRuntime struct {
 	runtime  wazero.Runtime
@@ -52,7 +54,7 @@ func dlpEngine(ctx context.Context, request any, destination any) error {
 	}
 	runtime, err := sharedDLPRuntime()
 	if err != nil {
-		return apiError{503, "dlp_unavailable", "DLP inspection is unavailable."}
+		return errDLPUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -60,54 +62,61 @@ func dlpEngine(ctx context.Context, request any, destination any) error {
 	case runtime.capacity <- struct{}{}:
 		defer func() { <-runtime.capacity }()
 	case <-ctx.Done():
-		return apiError{503, "dlp_unavailable", "DLP inspection is unavailable."}
+		return errDLPUnavailable
 	}
 	module, err := runtime.runtime.InstantiateModule(ctx, runtime.compiled, wazero.NewModuleConfig().WithName("").WithStartFunctions())
 	if err != nil {
-		return apiError{503, "dlp_unavailable", "DLP inspection is unavailable."}
+		return errDLPUnavailable
 	}
-	defer module.Close(context.Background())
+	defer module.Close(context.WithoutCancel(ctx))
 	alloc, call, free := module.ExportedFunction("dlp_alloc"), module.ExportedFunction("dlp_call"), module.ExportedFunction("dlp_free")
 	if alloc == nil || call == nil || free == nil || module.Memory() == nil {
-		return apiError{503, "dlp_unavailable", "DLP inspection is unavailable."}
+		return errDLPUnavailable
 	}
 	address, err := alloc.Call(ctx, uint64(len(input)))
 	if err != nil || len(address) != 1 || address[0] == 0 || !module.Memory().Write(uint32(address[0]), input) {
-		return apiError{503, "dlp_unavailable", "DLP inspection is unavailable."}
+		return errDLPUnavailable
 	}
 	packed, err := call.Call(ctx, address[0], uint64(len(input)))
 	if err != nil || len(packed) != 1 {
-		return apiError{503, "dlp_unavailable", "DLP inspection is unavailable."}
+		return errDLPUnavailable
 	}
 	length, pointer := uint32(packed[0]>>32), uint32(packed[0])
 	if length == 0 || length > 1048576 {
-		return apiError{503, "dlp_unavailable", "DLP inspection is unavailable."}
+		return errDLPUnavailable
 	}
 	output, ok := module.Memory().Read(pointer, length)
 	if !ok {
-		return apiError{503, "dlp_unavailable", "DLP inspection is unavailable."}
+		return errDLPUnavailable
 	}
+	if err = dlpEngineRejection(output); err != nil {
+		return err
+	}
+	if destination != nil {
+		if err = json.Unmarshal(output, destination); err != nil {
+			return errDLPUnavailable
+		}
+	}
+	_, err = free.Call(ctx, uint64(pointer), uint64(length))
+	if err != nil {
+		return errDLPUnavailable
+	}
+	return nil
+}
+
+func dlpEngineRejection(output []byte) error {
 	var status struct {
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
 	}
 	if json.Unmarshal(output, &status) != nil {
-		return apiError{503, "dlp_unavailable", "DLP inspection is unavailable."}
+		return errDLPUnavailable
 	}
-	if !status.OK {
-		if len(status.Error) > 300 {
-			status.Error = "DLP input was rejected."
-		}
-		return apiError{400, "dlp_invalid", status.Error}
+	if status.OK {
+		return nil
 	}
-	if destination != nil {
-		if err = json.Unmarshal(output, destination); err != nil {
-			return apiError{503, "dlp_unavailable", "DLP inspection is unavailable."}
-		}
+	if len(status.Error) > 300 {
+		status.Error = "DLP input was rejected."
 	}
-	_, err = free.Call(ctx, uint64(pointer), uint64(length))
-	if err != nil {
-		return apiError{503, "dlp_unavailable", "DLP inspection is unavailable."}
-	}
-	return nil
+	return apiError{400, "dlp_invalid", status.Error}
 }

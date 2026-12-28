@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Icon } from '../ui';
 
+export const focusOnMount = (element: HTMLInputElement | null) => element?.focus();
+
 /** Non-modal controls keep the results available while closing on focus departure. */
 export function FilterPopover({ label, children, align = 'start', onOpen, requestOpen = 0 }: Readonly<{
   label: string; children: (close: () => void) => ReactNode; align?: 'start' | 'end'; onOpen?: () => void; requestOpen?: number;
@@ -22,7 +24,11 @@ export function FilterPopover({ label, children, align = 'start', onOpen, reques
   }, [open]);
   return <div className={'event-popover align-' + align} ref={ref}>
     <button ref={trigger} type="button" className="button secondary" aria-expanded={open} aria-controls={open ? id : undefined}
-      onClick={() => { restore.current = trigger.current; if (!open) onOpen?.(); setOpen(!open); }}>{label}<Icon name="chevron" size={13}/></button>
-    {open && <section id={id} className="event-popover-panel" role="region" aria-label={label}>{children(close)}</section>}
+      onClick={() => {
+        restore.current = trigger.current;
+        if (!open) onOpen?.();
+        setOpen(!open);
+      }}>{label}<Icon name="chevron" size={13}/></button>
+    {open && <section id={id} className="event-popover-panel" aria-label={label}>{children(close)}</section>}
   </div>;
 }

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -29,6 +30,16 @@ func (tx *discoveryStorageWrites) SendBatch(ctx context.Context, batch *pgx.Batc
 	return tx.Tx.SendBatch(ctx, batch)
 }
 
+func (tx *discoveryStorageWrites) inserts(table string) int {
+	n := 0
+	for _, sql := range tx.queries {
+		if strings.Contains(sql, "INSERT INTO "+table+"(") {
+			n++
+		}
+	}
+	return n
+}
+
 func TestDiscoveryEmptyStorageFamiliesDoNotWriteOrEraseExistingRows(t *testing.T) {
 	f := newObservabilityFixture(t)
 	ctx := context.Background()
@@ -43,39 +54,16 @@ func TestDiscoveryEmptyStorageFamiliesDoNotWriteOrEraseExistingRows(t *testing.T
 	}
 	defer tx.Rollback(ctx)
 	captured := &discoveryStorageWrites{Tx: tx}
-	now := time.Now().Unix()
-	raw, err := json.Marshal(map[string]any{
-		"version": 1, "scope": "endpoint", "sequence": 7, "observed_at": now,
-		"entities": []any{map[string]any{"id": "process/one", "kind": "process"}, map[string]any{"id": "process/two", "kind": "process"}},
-		"relations": []any{map[string]any{"from": "process/one", "to": "process/two", "kind": "parent", "source": "host-process"}},
-		"coverage": []any{map[string]any{"scope": "endpoint", "adapter": "fixture-empty", "status": "partial", "checked_at": now, "complete": false}},
-		"result": map[string]any{"identifications": []any{}, "communications": []any{map[string]any{"entity_id": "process/one", "provider": "openai", "evidence": map[string]any{"fact_id": "fact/one", "source": "host_flow", "observed_at": now, "fields": []string{"remote_host"}}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var report discoveryReport
-	if err = json.Unmarshal(raw, &report); err != nil {
-		t.Fatal(err)
-	}
+	report := emptyStorageReport(t)
 	r := httptest.NewRequest("POST", "/v1/discovery/reports", nil)
 	if err = f.a.storeDiscoveryReport(r, captured, f.org, device, &report); err != nil {
 		t.Fatal(err)
 	}
 	families := []string{"discovery_relations", "discovery_coverage", "discovery_communications"}
-	count := func(table string) int {
-		n := 0
-		for _, sql := range captured.queries {
-			if strings.Contains(sql, "INSERT INTO "+table+"(") {
-				n++
-			}
-		}
-		return n
-	}
 	// Prove that the instrumentation observes actual nonempty writes.
 	before := map[string]string{}
 	for _, table := range families {
-		if count(table) != 1 {
+		if captured.inserts(table) != 1 {
 			t.Fatalf("missing positive write control for %s", table)
 		}
 		var row string
@@ -92,22 +80,55 @@ func TestDiscoveryEmptyStorageFamiliesDoNotWriteOrEraseExistingRows(t *testing.T
 	if err = f.a.storeDiscoveryReport(r, captured, f.org, device, &report); err != nil {
 		t.Fatal(err)
 	}
-	if count("discovery_entities") != 1 {
+	if captured.inserts("discovery_entities") != 1 {
 		t.Fatal("the nonempty entity write was not exercised")
 	}
-	for _, table := range families {
-		if count(table) != 0 {
+	requireDiscoveryFamiliesUntouched(t, captured, f.org, device, before)
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	requireDiscoveryPartialBatchRolledBack(t, f, r, &report, device)
+}
+
+// A report with entities, one relation, one coverage row and one communication.
+func emptyStorageReport(t testing.TB) discoveryReport {
+	t.Helper()
+	now := time.Now().Unix()
+	raw, err := json.Marshal(map[string]any{
+		"version": 1, "scope": "endpoint", "sequence": 7, "observed_at": now,
+		"entities":  []any{map[string]any{"id": "process/one", "kind": "process"}, map[string]any{"id": "process/two", "kind": "process"}},
+		"relations": []any{map[string]any{"from": "process/one", "to": "process/two", "kind": "parent", "source": "host-process"}},
+		"coverage":  []any{map[string]any{"scope": "endpoint", "adapter": "fixture-empty", "status": "partial", "checked_at": now, "complete": false}},
+		"result":    map[string]any{"identifications": []any{}, "communications": []any{map[string]any{"entity_id": "process/one", "provider": "openai", "evidence": map[string]any{"fact_id": "fact/one", "source": "host_flow", "observed_at": now, "fields": []string{"remote_host"}}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report discoveryReport
+	if err = json.Unmarshal(raw, &report); err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+func requireDiscoveryFamiliesUntouched(t testing.TB, captured *discoveryStorageWrites, organization, device string, before map[string]string) {
+	t.Helper()
+	ctx := context.Background()
+	for table := range before {
+		if captured.inserts(table) != 0 {
 			t.Errorf("empty family sent a write: %s", table)
 		}
 		var rows int
 		var row string
-		if err = tx.QueryRow(ctx, "SELECT count(*),min(row_to_json(x)::text) FROM "+table+" x WHERE organization_id=$1 AND device_id=$2", f.org, device).Scan(&rows, &row); err != nil || rows != 1 || row != before[table] {
+		if err := captured.Tx.QueryRow(ctx, "SELECT count(*),min(row_to_json(x)::text) FROM "+table+" x WHERE organization_id=$1 AND device_id=$2", organization, device).Scan(&rows, &row); err != nil || rows != 1 || row != before[table] {
 			t.Fatalf("empty family changed existing rows in %s: count=%d err=%v", table, rows, err)
 		}
 	}
-	if err = tx.Rollback(ctx); err != nil {
-		t.Fatal(err)
-	}
+}
+
+func requireDiscoveryPartialBatchRolledBack(t testing.TB, f *observabilityFixture, r *http.Request, report *discoveryReport, device string) {
+	t.Helper()
+	ctx := context.Background()
 	// A later FK failure must be reported before the caller can commit any write.
 	failing, err := tenantTx(ctx, f.a.db, f.org)
 	if err != nil {
@@ -116,7 +137,7 @@ func TestDiscoveryEmptyStorageFamiliesDoNotWriteOrEraseExistingRows(t *testing.T
 	defer failing.Rollback(ctx)
 	report.Relations = report.Relations[:1]
 	report.Relations[0].To = "process/missing"
-	if err = f.a.storeDiscoveryReport(r, failing, f.org, device, &report); err == nil {
+	if err = f.a.storeDiscoveryReport(r, failing, f.org, device, report); err == nil {
 		t.Fatal("later write failure was hidden")
 	}
 	if err = failing.Rollback(ctx); err != nil {

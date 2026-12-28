@@ -15,7 +15,7 @@ type Governance={presence:Assessment;execution:Assessment;evaluated_at:string};
 const statusKeys:Record<string,TranslationKey>={allowed:'aiGovAllowed',deviation:'aiGovDeviation',no_rule:'aiGovNoRule',insufficient_evidence:'aiGovInsufficient',review_due:'aiGovReviewDue'};
 const localDate=(value:string)=>value?new Date(value).toISOString().slice(0,10):'';
 const isoDate=(value:string)=>value?new Date(`${value}T23:59:59Z`).toISOString():'';
-function assessmentText(t:Translate,status:unknown){const text=String(status??'');return Object.hasOwn(statusKeys,text)?t(statusKeys[text]):t('unknown');}
+function assessmentText(t:Translate,status:unknown){const text=typeof status==='string'?status:'';return Object.hasOwn(statusKeys,text)?t(statusKeys[text]):t('unknown');}
 
 // Recheck time-bound decisions while visible and immediately when returning to
 // the page. Leaving a view releases its timer and listeners with the resource.
@@ -49,7 +49,10 @@ export function AIGovernancePanel(){
 function PolicyEditor({initial,reload}:Readonly<{initial:Policy;reload:()=>void}>){
  const t=useText();const {session}=useContext(Context);const mutation=useMutation();const [document,setDocument]=useState(initial.document);const [reason,setReason]=useState('');const [source,setSource]=useState('');const [imported,setImported]=useState<Document>();
  const dirty=JSON.stringify(document)!==JSON.stringify(initial.document);const frozen=readOnly(session);const applicationList=useId();
- useEffect(()=>{if(!dirty)return;const warn=(event:BeforeUnloadEvent)=>event.preventDefault();window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);},[dirty]);
+ useEffect(()=>{
+  if(!dirty)return;
+  const warn=(event:BeforeUnloadEvent)=>event.preventDefault();window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);
+ },[dirty]);
  const update=(index:number,next:Rule)=>setDocument(current=>({...current,rules:current.rules.map((r,n)=>n===index?next:r)}));
  const add=()=>setDocument(current=>({...current,rules:[...current.rules,{id:crypto.randomUUID(),application_id:'',activity:'execution',scope:'organization',target_id:'',decision:'deny',mandatory:false,allow_exceptions:false,owner:'',purpose:'',review_due:new Date(Date.now()+90*86400000).toISOString()}]}));
  return <><form className="ai-governance-policy" onSubmit={event=>{event.preventDefault();void mutation.run('/api/ai-governance/policy','PUT',{revision:initial.revision,document,reason}).then(reload).catch(()=>undefined);}}><p>{t('revision')} {initial.revision} · {t('aiGovFreshMFA')}</p><p>{t('aiGovPublicationExceptions')}</p><fieldset disabled={mutation.pending||frozen}>
@@ -85,7 +88,8 @@ function FrameworkProfile(){
 
 function GovernanceHistory(){
  const t=useText();const [cursors,setCursors]=useState<string[]>(['']);const cursor=cursors.at(-1);
- const resource=useResource<{items:{id:string;action:string;created_at:string;details:{reason?:string;revision?:number}}[];next_cursor:string}>(`/api/ai-governance/history?limit=50${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`);
+ const after=cursor?`&cursor=${encodeURIComponent(cursor)}`:'';
+ const resource=useResource<{items:{id:string;action:string;created_at:string;details:{reason?:string;revision?:number}}[];next_cursor:string}>(`/api/ai-governance/history?limit=50${after}`);
  const actions:Record<string,TranslationKey>={'ai.governance.publish':'aiGovPublish','ai.governance.exception.approve':'aiGovApprove','ai.governance.exception.revoke':'aiGovRevoke','ai.governance.systems.update':'aiSystemsSave'};
  return <details><summary>{t('aiGovHistory')}</summary><p>{t('aiGovHistoryHelp')}</p><ResourceView resource={resource}>{data=><><ul>{data.items.map(item=><li key={item.id}>{t(Object.hasOwn(actions,item.action)?actions[item.action]:'unknown')} · <DateValue value={item.created_at}/>{typeof item.details.reason==='string'&&<p>{item.details.reason}</p>}{typeof item.details.revision==='number'&&<p>{t('revision')} {item.details.revision}</p>}</li>)}</ul><nav className="discovery-pagination" aria-label={t('pagination')}><button type="button" className="button secondary" disabled={cursors.length===1} onClick={()=>setCursors(value=>value.slice(0,-1))}>{t('previous')}</button><button type="button" className="button secondary" disabled={!data.next_cursor||cursors.length>=256} onClick={()=>setCursors(value=>[...value,data.next_cursor])}>{t('next')}</button></nav></>}</ResourceView></details>;
 }

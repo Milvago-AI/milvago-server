@@ -51,45 +51,59 @@ func dlpIdentifier(value string) bool {
 	return true
 }
 
-func (a *App) validateDLPEvent(r *http.Request, tx pgx.Tx, state *ingestBatchState, v V2Event) (DLPPolicy, error) {
-	var policy DLPPolicy
-	if v.DLP == nil {
-		return policy, nil
-	}
-	if !validDLPTrace(v.DLP) || v.Kind != "prompt" {
-		return policy, bad("Invalid DLP event metadata.")
-	}
+func deliveredDLPPolicy(r *http.Request, tx pgx.Tx, state *ingestBatchState, v V2Event) (DLPPolicy, error) {
 	key := v.DLP.Fingerprint + ":" + strconv.FormatInt(v.PolicyRevision, 10)
 	if cached, ok := state.dlpPolicies[key]; ok {
-		policy = cached
-	} else {
-		var raw []byte
-		err := tx.QueryRow(r.Context(), `SELECT p.policy FROM dlp_policy_snapshots p JOIN dlp_device_policy_history h USING(organization_id,fingerprint) WHERE h.device_id=$1 AND h.fingerprint=$2 AND h.revision=$3`, state.device, v.DLP.Fingerprint, v.PolicyRevision).Scan(&raw)
-		if err == pgx.ErrNoRows {
-			return policy, bad("The DLP policy was not delivered to this installation.")
-		}
-		if err != nil {
-			return policy, err
-		}
-		if json.Unmarshal(raw, &policy) != nil || policy.Domain != "endpoint" || !policy.Journal {
-			return policy, bad("DLP journaling was not authorized by the signed policy.")
-		}
-		if state.dlpPolicies == nil {
-			state.dlpPolicies = map[string]DLPPolicy{}
-		}
-		state.dlpPolicies[key] = policy
+		return cached, nil
+	}
+	var policy DLPPolicy
+	var raw []byte
+	err := tx.QueryRow(r.Context(), `SELECT p.policy FROM dlp_policy_snapshots p JOIN dlp_device_policy_history h USING(organization_id,fingerprint) WHERE h.device_id=$1 AND h.fingerprint=$2 AND h.revision=$3`, state.device, v.DLP.Fingerprint, v.PolicyRevision).Scan(&raw)
+	if err == pgx.ErrNoRows {
+		return policy, bad("The DLP policy was not delivered to this installation.")
+	}
+	if err != nil {
+		return policy, err
+	}
+	if json.Unmarshal(raw, &policy) != nil || policy.Domain != "endpoint" || !policy.Journal {
+		return policy, bad("DLP journaling was not authorized by the signed policy.")
+	}
+	if state.dlpPolicies == nil {
+		state.dlpPolicies = map[string]DLPPolicy{}
+	}
+	state.dlpPolicies[key] = policy
+	return policy, nil
+}
+
+func validateDLPAttribution(policy DLPPolicy, decision DLPDecision) error {
+	index := slices.IndexFunc(policy.Rules, func(rule DLPRule) bool { return rule.ID == decision.RuleID })
+	if index < 0 {
+		return bad("Unknown historical DLP rule.")
+	}
+	rule := policy.Rules[index]
+	var effect struct {
+		Action string `json:"action"`
+	}
+	if json.Unmarshal(rule.Consequence, &effect) != nil || rule.Revision != decision.RuleRevision || rule.Name != decision.RuleName || rule.Mode != decision.Mode || effect.Action != decision.Consequence {
+		return bad("DLP attribution does not match the delivered rule revision.")
+	}
+	return nil
+}
+
+func (a *App) validateDLPEvent(r *http.Request, tx pgx.Tx, state *ingestBatchState, v V2Event) (DLPPolicy, error) {
+	if v.DLP == nil {
+		return DLPPolicy{}, nil
+	}
+	if !validDLPTrace(v.DLP) || v.Kind != "prompt" {
+		return DLPPolicy{}, bad("Invalid DLP event metadata.")
+	}
+	policy, err := deliveredDLPPolicy(r, tx, state, v)
+	if err != nil {
+		return policy, err
 	}
 	for _, decision := range v.DLP.Decisions {
-		index := slices.IndexFunc(policy.Rules, func(rule DLPRule) bool { return rule.ID == decision.RuleID })
-		if index < 0 {
-			return policy, bad("Unknown historical DLP rule.")
-		}
-		rule := policy.Rules[index]
-		var effect struct {
-			Action string `json:"action"`
-		}
-		if json.Unmarshal(rule.Consequence, &effect) != nil || rule.Revision != decision.RuleRevision || rule.Name != decision.RuleName || rule.Mode != decision.Mode || effect.Action != decision.Consequence {
-			return policy, bad("DLP attribution does not match the delivered rule revision.")
+		if err := validateDLPAttribution(policy, decision); err != nil {
+			return policy, err
 		}
 	}
 	return policy, nil

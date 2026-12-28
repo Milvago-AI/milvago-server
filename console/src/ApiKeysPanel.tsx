@@ -2,10 +2,10 @@ import { Fragment, useContext, useState } from "react";
 import type { SubmitEvent } from "react";
 import { ApiError } from "./api";
 import type { ApiKey, ApiKeyCreated, ApiKeyExpiryDays } from "./api";
-import { can } from "./ui";
 import { EffectiveAccess,permLabel } from "./RolesPanel";
 import {
   Badge,
+  can,
   Card,
   Context,
   DateValue,

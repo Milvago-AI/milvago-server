@@ -266,63 +266,92 @@ func validRecoveryHumanGraph(graph recoveryHumanGraph) bool {
 	for _, v := range graph.Organizations {
 		orgs[v.ID] = true
 	}
-	principals := make(map[string]bool, len(graph.Principals))
-	identities := make(map[string]bool, len(graph.Principals))
-	for _, v := range graph.Principals {
+	principals, ok := recoveryHumanPrincipals(graph.Principals)
+	if !ok {
+		return false
+	}
+	roles, ok := recoveryHumanRoles(graph.Roles, orgs)
+	if !ok {
+		return false
+	}
+	rootOwner, ok := validRecoveryHumanMemberships(graph, orgs, principals, roles)
+	if !ok || graph.Bootstrap.Consumed && !rootOwner {
+		return false
+	}
+	return validRecoveryHumanDirectories(graph.Directories, orgs) && validRecoveryHumanDomains(graph.Domains, orgs)
+}
+
+func recoveryHumanPrincipals(values []recoveryHumanPrincipal) (map[string]bool, bool) {
+	principals := make(map[string]bool, len(values))
+	identities := make(map[string]bool, len(values))
+	for _, v := range values {
 		identity := v.Realm + "\x00" + v.Subject
 		if !recoveryHumanUUID(v.ID) || principals[v.ID] || identities[identity] || !recoveryHumanText(v.Realm, 128, true) ||
 			!ldapSubjectPattern.MatchString(v.Subject) || !recoveryHumanText(v.DisplayName, 4096, true) || !languageAllowed(v.Language) ||
 			!recoveryHumanText(v.Username, 254, true) || !recoveryHumanOptionalInstant(v.PendingInvitationUntil) ||
 			v.IdentityType != "local" && v.IdentityType != "sso" && v.IdentityType != "ldap" {
-			return false
+			return nil, false
 		}
 		if v.Email != "" {
 			if _, ok := plainAddress(v.Email); !ok {
-				return false
+				return nil, false
 			}
 		}
 		if v.Realm != "" && !ldapSubjectPattern.MatchString(v.Realm) {
-			return false
+			return nil, false
 		}
 		principals[v.ID] = true
 		identities[identity] = true
 	}
-	roles := make(map[string]bool, len(graph.Roles))
-	for _, v := range graph.Roles {
+	return principals, true
+}
+
+func recoveryHumanRoles(values []recoveryHumanRole, orgs map[string]bool) (map[string]bool, bool) {
+	roles := make(map[string]bool, len(values))
+	for _, v := range values {
 		key := v.Organization + "\x00" + v.Name
 		_, builtinName := builtinRolePermissions[v.Name]
 		if !orgs[v.Organization] || roles[key] || !recoveryHumanText(v.Name, 60, false) || !allHeld(append(slices.Clone(permissionCatalog), retiredPermissions...), v.Permissions) || builtinName != v.Builtin {
-			return false
+			return nil, false
 		}
 		roles[key] = true
 	}
+	return roles, true
+}
+
+// Reports whether the root organization has an owner, then whether every membership is valid.
+func validRecoveryHumanMemberships(graph recoveryHumanGraph, orgs, principals, roles map[string]bool) (rootOwner, valid bool) {
 	memberships := make(map[string]bool, len(graph.Memberships))
-	rootOwner := false
 	for _, v := range graph.Memberships {
 		key := v.Organization + "\x00" + v.Principal
 		if !orgs[v.Organization] || !principals[v.Principal] || memberships[key] || !roles[v.Organization+"\x00"+v.Role] || !recoveryHumanUUID(v.Generation) {
-			return false
+			return false, false
 		}
 		memberships[key] = true
 		if v.Organization == graph.Root && v.Role == "owner" {
 			rootOwner = true
 		}
 	}
-	if graph.Bootstrap.Consumed && !rootOwner {
-		return false
-	}
-	directories := make(map[string]bool, len(graph.Directories))
-	components := make(map[string]bool, len(graph.Directories))
-	for _, v := range graph.Directories {
+	return rootOwner, true
+}
+
+func validRecoveryHumanDirectories(values []recoveryHumanDirectory, orgs map[string]bool) bool {
+	directories := make(map[string]bool, len(values))
+	components := make(map[string]bool, len(values))
+	for _, v := range values {
 		if !orgs[v.Organization] || directories[v.Organization] || components[v.Component] || !validRecoveryHumanDirectory(v) {
 			return false
 		}
 		directories[v.Organization] = true
 		components[v.Component] = true
 	}
-	domains := make(map[string]bool, len(graph.Domains))
-	proven := make(map[string]bool, len(graph.Domains))
-	for _, v := range graph.Domains {
+	return true
+}
+
+func validRecoveryHumanDomains(values []recoveryHumanDomain, orgs map[string]bool) bool {
+	domains := make(map[string]bool, len(values))
+	proven := make(map[string]bool, len(values))
+	for _, v := range values {
 		key := v.Organization + "\x00" + v.Domain
 		if !orgs[v.Organization] || domains[key] || v.Domain != strings.ToLower(v.Domain) || !emailDomain(v.Domain) ||
 			utf8.RuneCountInString(v.Challenge) < 32 || !recoveryHumanText(v.Challenge, 64, false) || !recoveryHumanInstant(v.CreatedAt) || !recoveryHumanOptionalInstant(v.VerifiedAt) {

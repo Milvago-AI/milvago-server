@@ -50,12 +50,7 @@ func TestSQLAccessHealthWindowAvoidsUnrelatedHistory(t *testing.T) {
 			}
 		}
 		if node.Index != "" {
-			lookup := node.Index == "detector_health_window_lookup"
-			if !lookup {
-				if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_inherits i ON i.inhrelid=c.oid WHERE c.relname=$1 AND n.nspname='milvago_storage' AND i.inhparent='public.detector_health_window_lookup'::regclass)`, node.Index).Scan(&lookup); err != nil {
-					t.Fatal(err)
-				}
-			}
+			lookup := detectorHealthWindowIndex(t, tx, node.Index)
 			found = found || lookup
 		}
 		for _, child := range node.Children {
@@ -91,19 +86,7 @@ func TestSQLAccessMigrationBackfillsTenantsWithoutRewritingOnRestart(t *testing.
 		t.Fatal(err)
 	}
 	for _, tenant := range []string{f.org, neighbor} {
-		if _, err = tx.Exec(ctx, `SELECT set_config('milvago.organization_id',$1,true)`, tenant); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = tx.Exec(ctx, `INSERT INTO settings(organization_id) VALUES($1) ON CONFLICT DO NOTHING`, tenant); err != nil {
-			t.Fatal(err)
-		}
-		var device string
-		if err = tx.QueryRow(ctx, `INSERT INTO devices(organization_id,credential_hash,hostname,platform,version,status) VALUES($1,$2,'synthetic-health','test','0.7.0','approved') RETURNING id`, tenant, hash(randomToken())).Scan(&device); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = tx.Exec(ctx, `INSERT INTO detector_health(organization_id,device_id,id,payload) VALUES($1,$2,gen_random_uuid(),jsonb_build_object('window_start','2026-01-01T10:00:00+04:00','window_end','2026-01-01T10:15:00+04:00','providers','[]'::jsonb))`, tenant, device); err != nil {
-			t.Fatal(err)
-		}
+		seedDetectorHealthTenant(t, tx, tenant)
 	}
 	if _, err = tx.Exec(ctx, `ALTER TABLE detector_health ENABLE TRIGGER detector_health_window_times; SET LOCAL lock_timeout='150ms'; SET LOCAL statement_timeout='5s'`); err != nil {
 		t.Fatal(err)
@@ -112,27 +95,7 @@ func TestSQLAccessMigrationBackfillsTenantsWithoutRewritingOnRestart(t *testing.
 		t.Fatal(err)
 	}
 	for _, tenant := range []string{f.org, neighbor} {
-		if _, err = tx.Exec(ctx, `SELECT set_config('milvago.organization_id',$1,true)`, tenant); err != nil {
-			t.Fatal(err)
-		}
-		var start, end time.Time
-		var rowVersion string
-		if err = tx.QueryRow(ctx, `SELECT window_start,window_end,ctid::text FROM detector_health`).Scan(&start, &end, &rowVersion); err != nil {
-			t.Fatal(err)
-		}
-		if !start.Equal(time.Date(2026, 1, 1, 6, 0, 0, 0, time.UTC)) || !end.Equal(start.Add(15*time.Minute)) {
-			t.Fatal("migration changed the observation window")
-		}
-		if err = initializeSQLAccessIndexes(ctx, tx); err != nil {
-			t.Fatal(err)
-		}
-		var currentTenant, currentVersion, lock, statement string
-		if err = tx.QueryRow(ctx, `SELECT current_setting('milvago.organization_id'),ctid::text,current_setting('lock_timeout'),current_setting('statement_timeout') FROM detector_health`).Scan(&currentTenant, &currentVersion, &lock, &statement); err != nil {
-			t.Fatal(err)
-		}
-		if currentTenant != tenant || rowVersion != currentVersion || lock != "150ms" || statement != "5s" {
-			t.Fatal("restart rewrote a health report or changed caller scope/limits")
-		}
+		requireBackfilledHealthWindow(t, tx, tenant)
 	}
 }
 
@@ -169,5 +132,63 @@ func TestSQLAccessVacuumDefaultsKeepOperatorSettings(t *testing.T) {
 	}
 	if !slices.Equal(before, after) {
 		t.Fatal("migration replaced an explicit operator choice")
+	}
+}
+
+func detectorHealthWindowIndex(t testing.TB, tx pgx.Tx, index string) bool {
+	t.Helper()
+	ctx := context.Background()
+	lookup := index == "detector_health_window_lookup"
+	if !lookup {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_inherits i ON i.inhrelid=c.oid WHERE c.relname=$1 AND n.nspname='milvago_storage' AND i.inhparent='public.detector_health_window_lookup'::regclass)`, index).Scan(&lookup); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return lookup
+}
+
+func seedDetectorHealthTenant(t testing.TB, tx pgx.Tx, tenant string) {
+	t.Helper()
+	ctx := context.Background()
+	var err error
+	if _, err = tx.Exec(ctx, `SELECT set_config('milvago.organization_id',$1,true)`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO settings(organization_id) VALUES($1) ON CONFLICT DO NOTHING`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	var device string
+	if err = tx.QueryRow(ctx, `INSERT INTO devices(organization_id,credential_hash,hostname,platform,version,status) VALUES($1,$2,'synthetic-health','test','0.7.0','approved') RETURNING id`, tenant, hash(randomToken())).Scan(&device); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO detector_health(organization_id,device_id,id,payload) VALUES($1,$2,gen_random_uuid(),jsonb_build_object('window_start','2026-01-01T10:00:00+04:00','window_end','2026-01-01T10:15:00+04:00','providers','[]'::jsonb))`, tenant, device); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireBackfilledHealthWindow(t testing.TB, tx pgx.Tx, tenant string) {
+	t.Helper()
+	ctx := context.Background()
+	var err error
+	if _, err = tx.Exec(ctx, `SELECT set_config('milvago.organization_id',$1,true)`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	var start, end time.Time
+	var rowVersion string
+	if err = tx.QueryRow(ctx, `SELECT window_start,window_end,ctid::text FROM detector_health`).Scan(&start, &end, &rowVersion); err != nil {
+		t.Fatal(err)
+	}
+	if !start.Equal(time.Date(2026, 1, 1, 6, 0, 0, 0, time.UTC)) || !end.Equal(start.Add(15*time.Minute)) {
+		t.Fatal("migration changed the observation window")
+	}
+	if err = initializeSQLAccessIndexes(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	var currentTenant, currentVersion, lock, statement string
+	if err = tx.QueryRow(ctx, `SELECT current_setting('milvago.organization_id'),ctid::text,current_setting('lock_timeout'),current_setting('statement_timeout') FROM detector_health`).Scan(&currentTenant, &currentVersion, &lock, &statement); err != nil {
+		t.Fatal(err)
+	}
+	if currentTenant != tenant || rowVersion != currentVersion || lock != "150ms" || statement != "5s" {
+		t.Fatal("restart rewrote a health report or changed caller scope/limits")
 	}
 }

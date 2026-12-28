@@ -501,6 +501,21 @@ func (a *App) apiKeys(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sess
 	return nil
 }
 
+func validateAPIKeyPermissions(permissions []string) error {
+	if len(permissions) == 0 || len(permissions) > 64 {
+		return bad("Choose between 1 and 64 permissions for the key.")
+	}
+	for _, p := range permissions {
+		if !keyUsable(p) {
+			return bad("Permission unavailable for keys.")
+		}
+	}
+	if !validPermissions(permissions) {
+		return bad("Unknown permission.")
+	}
+	return nil
+}
+
 func (a *App) createAPIKey(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	var body struct {
 		Name          string   `json:"name"`
@@ -518,16 +533,8 @@ func (a *App) createAPIKey(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s 
 	if !apiKeyLifetimes[body.ExpiresInDays] {
 		return bad("Choose an expiry of 30, 90 or 365 days.")
 	}
-	if len(body.Permissions) == 0 || len(body.Permissions) > 64 {
-		return bad("Choose between 1 and 64 permissions for the key.")
-	}
-	for _, p := range body.Permissions {
-		if !keyUsable(p) {
-			return bad("Permission unavailable for keys.")
-		}
-	}
-	if !validPermissions(body.Permissions) {
-		return bad("Unknown permission.")
+	if e := validateAPIKeyPermissions(body.Permissions); e != nil {
+		return e
 	}
 	// A key may never exceed its creator. s.Permissions is the caller's live
 	// effective set for this organization, already resolved by console(). This

@@ -20,12 +20,12 @@ func TestAIGovernanceUUIDCasePreservesScopeAndExceptions(t *testing.T) {
 			r.Target = strings.ToUpper(group)
 		}
 		layer := aiGovernanceLayer{Organization: "o", Revision: 7, Document: AIGovernanceDocument{Version: 1, Rules: []AIGovernanceRule{r}}}
-		got := evaluateAIGovernance([]aiGovernanceLayer{layer}, nil, "o", device, group, "fixture", "execution", true, now)
+		got := evaluateAIGovernance([]aiGovernanceLayer{layer}, nil, aiGovernanceSubject{"o", device, group, "fixture"}, "execution", true, now)
 		if got.Status != "deviation" || got.Rule != rule.ID {
 			t.Fatalf("%s UUID spelling lost scope: %+v", scope, got)
 		}
 		exception := aiGovernanceException{ID: "exception", Device: device, Rule: rule.ID, Revision: 7, ExpiresAt: now.Add(time.Minute)}
-		got = evaluateAIGovernance([]aiGovernanceLayer{layer}, []aiGovernanceException{exception}, "o", strings.ToUpper(device), strings.ToUpper(group), "fixture", "execution", true, now)
+		got = evaluateAIGovernance([]aiGovernanceLayer{layer}, []aiGovernanceException{exception}, aiGovernanceSubject{"o", strings.ToUpper(device), strings.ToUpper(group), "fixture"}, "execution", true, now)
 		if got.Status != "allowed" || got.Exception != exception.ID {
 			t.Fatalf("%s UUID spelling lost exception: %+v", scope, got)
 		}
@@ -81,24 +81,7 @@ func TestAIGovernanceUUIDCaseAPI(t *testing.T) {
 	}
 	check := func(decision string, exception bool) {
 		t.Helper()
-		for _, spelling := range []string{device, strings.ToUpper(device)} {
-			url := "/api/ai-governance/effective?application_id=fixture&device_id=" + spelling
-			result := f.call("GET", url, nil, "")
-			requireHTTP(t, result, 200)
-			var body struct {
-				Device     string `json:"device_id"`
-				Governance struct {
-					Execution aiGovernanceAssessment `json:"execution"`
-				} `json:"governance"`
-			}
-			if err := json.Unmarshal(result.Body.Bytes(), &body); err != nil {
-				t.Fatal(err)
-			}
-			assessment := body.Governance.Execution
-			if body.Device != device || assessment.Rule != rule.ID || assessment.Decision != decision || (assessment.Exception != "") != exception || assessment.Status != "insufficient_evidence" {
-				t.Fatalf("UUID request changed authorization or invented evidence: %+v", body)
-			}
-		}
+		requireUUIDEffectiveGovernance(t, f, device, rule.ID, decision, exception)
 	}
 	check("deny", false)
 	options := f.call("GET", "/api/ai-governance/approval-options?application_id=fixture&device_id="+strings.ToUpper(device), nil, "")
@@ -167,7 +150,7 @@ func TestAIGovernanceScopeEvidenceAndExceptionScenarios(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := evaluateAIGovernance(tc.layers, tc.exceptions, "o", tc.device, tc.group, "fixture", tc.activity, tc.proven, now)
+			got := evaluateAIGovernance(tc.layers, tc.exceptions, aiGovernanceSubject{"o", tc.device, tc.group, "fixture"}, tc.activity, tc.proven, now)
 			if got.Status != tc.status || got.Decision != tc.decision || got.Rule != tc.rule || got.Enforcement != "detection_only" {
 				t.Fatalf("assessment %+v", got)
 			}
@@ -176,15 +159,8 @@ func TestAIGovernanceScopeEvidenceAndExceptionScenarios(t *testing.T) {
 	for _, kind := range []string{"expired", "revoked", "old revision"} {
 		t.Run(kind+" exception", func(t *testing.T) {
 			e := exception
-			switch kind {
-			case "expired":
-				e.ExpiresAt = past
-			case "revoked":
-				e.RevokedAt = &past
-			case "old revision":
-				e.Revision--
-			}
-			got := evaluateAIGovernance([]aiGovernanceLayer{layer(exceptional)}, []aiGovernanceException{e}, "o", "d", "g", "fixture", "execution", true, now)
+			weakenAIGovernanceException(&e, kind, past)
+			got := evaluateAIGovernance([]aiGovernanceLayer{layer(exceptional)}, []aiGovernanceException{e}, aiGovernanceSubject{"o", "d", "g", "fixture"}, "execution", true, now)
 			if got.Status != "deviation" {
 				t.Fatal(got)
 			}
@@ -193,15 +169,15 @@ func TestAIGovernanceScopeEvidenceAndExceptionScenarios(t *testing.T) {
 	parent := layer(mandatory)
 	allowedDevice := device
 	allowedDevice.Decision = "allow"
-	if got := evaluateAIGovernance([]aiGovernanceLayer{layer(exceptional, allowedDevice)}, []aiGovernanceException{exception}, "o", "d", "g", "fixture", "execution", true, now); got.Status != "allowed" || got.Rule != "device" || got.Exception != "e" || len(got.Exceptions) != 1 {
+	if got := evaluateAIGovernance([]aiGovernanceLayer{layer(exceptional, allowedDevice)}, []aiGovernanceException{exception}, aiGovernanceSubject{"o", "d", "g", "fixture"}, "execution", true, now); got.Status != "allowed" || got.Rule != "device" || got.Exception != "e" || len(got.Exceptions) != 1 {
 		t.Fatal("mandatory exception provenance lost behind a specific permission", got)
 	}
 	parent.Organization = "parent"
-	if got := evaluateAIGovernance([]aiGovernanceLayer{parent, layer(group)}, nil, "o", "d", "g", "fixture", "execution", true, now); got.Status != "deviation" || got.Organization != "parent" {
+	if got := evaluateAIGovernance([]aiGovernanceLayer{parent, layer(group)}, nil, aiGovernanceSubject{"o", "d", "g", "fixture"}, "execution", true, now); got.Status != "deviation" || got.Organization != "parent" {
 		t.Fatal("parent restriction relaxed", got)
 	}
 	parent.Document.Rules = []AIGovernanceRule{exceptional}
-	if got := evaluateAIGovernance([]aiGovernanceLayer{parent, layer(group)}, []aiGovernanceException{exception}, "o", "d", "g", "fixture", "execution", true, now); got.Status != "deviation" {
+	if got := evaluateAIGovernance([]aiGovernanceLayer{parent, layer(group)}, []aiGovernanceException{exception}, aiGovernanceSubject{"o", "d", "g", "fixture"}, "execution", true, now); got.Status != "deviation" {
 		t.Fatal("descendant approved parent exception", got)
 	}
 }
@@ -329,5 +305,38 @@ func TestAIGovernanceValidationLimits(t *testing.T) {
 	}
 	if (AIGovernanceDocument{Version: 1, Rules: make([]AIGovernanceRule, 257)}).validate(now) == nil {
 		t.Fatal("unbounded rule count")
+	}
+}
+
+func requireUUIDEffectiveGovernance(t *testing.T, f *observabilityFixture, device, ruleID, decision string, exception bool) {
+	t.Helper()
+	for _, spelling := range []string{device, strings.ToUpper(device)} {
+		url := "/api/ai-governance/effective?application_id=fixture&device_id=" + spelling
+		result := f.call("GET", url, nil, "")
+		requireHTTP(t, result, 200)
+		var body struct {
+			Device     string `json:"device_id"`
+			Governance struct {
+				Execution aiGovernanceAssessment `json:"execution"`
+			} `json:"governance"`
+		}
+		if err := json.Unmarshal(result.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		assessment := body.Governance.Execution
+		if body.Device != device || assessment.Rule != ruleID || assessment.Decision != decision || (assessment.Exception != "") != exception || assessment.Status != "insufficient_evidence" {
+			t.Fatalf("UUID request changed authorization or invented evidence: %+v", body)
+		}
+	}
+}
+
+func weakenAIGovernanceException(e *aiGovernanceException, kind string, past time.Time) {
+	switch kind {
+	case "expired":
+		e.ExpiresAt = past
+	case "revoked":
+		e.RevokedAt = &past
+	case "old revision":
+		e.Revision--
 	}
 }

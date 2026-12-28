@@ -60,7 +60,8 @@ func validRecoveryHumanDirectory(v recoveryHumanDirectory) bool {
 	return config.validate() == nil && config == v.Configuration
 }
 
-func validHumanChange(c recoveryHumanChange, root string) bool {
+// carriesOneValue requires exactly one value, or none for a removal.
+func (c recoveryHumanChange) carriesOneValue() bool {
 	count := 0
 	for _, present := range []bool{c.Bootstrap != nil, c.OrganizationValue != nil, c.Principal != nil, c.Role != nil, c.Membership != nil, c.Directory != nil, c.Domain != nil} {
 		if present {
@@ -68,87 +69,75 @@ func validHumanChange(c recoveryHumanChange, root string) bool {
 		}
 	}
 	if c.Remove {
-		if count != 0 {
-			return false
-		}
-	} else if count != 1 {
+		return count == 0
+	}
+	return count == 1
+}
+
+func blankOrPlainAddress(email string) bool {
+	if email == "" {
+		return true
+	}
+	_, ok := plainAddress(email)
+	return ok
+}
+
+func validHumanOrganization(c recoveryHumanChange) bool {
+	v := c.OrganizationValue
+	return v != nil && v.ID == c.Key && (v.Parent == "" || recoveryHumanUUID(v.Parent)) && recoveryHumanText(v.Name, 120, false)
+}
+
+func validHumanPrincipal(c recoveryHumanChange) bool {
+	v := c.Principal
+	if v == nil || v.ID != c.Key || !recoveryHumanText(v.Realm, 128, true) || v.Realm != "" && !ldapSubjectPattern.MatchString(v.Realm) || !ldapSubjectPattern.MatchString(v.Subject) || !recoveryHumanText(v.DisplayName, 4096, true) || !languageAllowed(v.Language) || !recoveryHumanText(v.Username, 254, true) || !recoveryHumanOptionalInstant(v.PendingInvitationUntil) || v.IdentityType != "local" && v.IdentityType != "sso" && v.IdentityType != "ldap" {
+		return false
+	}
+	return blankOrPlainAddress(v.Email)
+}
+
+func validHumanRole(c recoveryHumanChange) bool {
+	v := c.Role
+	if v == nil || v.Organization != c.Organization || v.Name != c.Key || len(v.Permissions) > 4*len(permissionCatalog) || !allHeld(append(slices.Clone(permissionCatalog), retiredPermissions...), v.Permissions) {
+		return false
+	}
+	_, builtin := builtinRolePermissions[v.Name]
+	return v.Builtin == builtin
+}
+
+func validHumanMembership(c recoveryHumanChange) bool {
+	v := c.Membership
+	return v != nil && v.Organization == c.Organization && v.Principal == c.Key && recoveryHumanText(v.Role, 60, false) && recoveryHumanUUID(v.Generation)
+}
+
+func validHumanDirectoryChange(c recoveryHumanChange) bool {
+	v := c.Directory
+	return v != nil && v.Organization == c.Organization && validRecoveryHumanDirectory(*v)
+}
+
+func validHumanDomain(c recoveryHumanChange) bool {
+	v := c.Domain
+	return v != nil && v.Organization == c.Organization && v.Domain == c.Key && utf8.RuneCountInString(v.Challenge) >= 32 && recoveryHumanText(v.Challenge, 64, false) && recoveryHumanInstant(v.CreatedAt) && recoveryHumanOptionalInstant(v.VerifiedAt)
+}
+
+func validHumanChange(c recoveryHumanChange, root string) bool {
+	if !c.carriesOneValue() {
 		return false
 	}
 	switch c.Kind {
 	case "bootstrap":
-		if c.Organization != root || c.Key != "" || c.Remove || c.Bootstrap == nil {
-			return false
-		}
-		if c.Bootstrap.Email != "" {
-			_, ok := plainAddress(c.Bootstrap.Email)
-			return ok
-		}
-		return true
+		return c.Organization == root && c.Key == "" && !c.Remove && c.Bootstrap != nil && blankOrPlainAddress(c.Bootstrap.Email)
 	case "organization":
-		if !recoveryHumanUUID(c.Organization) || c.Key != c.Organization {
-			return false
-		}
-		if c.Remove {
-			return true
-		}
-		v := c.OrganizationValue
-		return v != nil && v.ID == c.Key && (v.Parent == "" || recoveryHumanUUID(v.Parent)) && recoveryHumanText(v.Name, 120, false)
+		return recoveryHumanUUID(c.Organization) && c.Key == c.Organization && (c.Remove || validHumanOrganization(c))
 	case "principal":
-		if c.Organization != "" || !recoveryHumanUUID(c.Key) {
-			return false
-		}
-		if c.Remove {
-			return true
-		}
-		v := c.Principal
-		if v == nil || v.ID != c.Key || !recoveryHumanText(v.Realm, 128, true) || v.Realm != "" && !ldapSubjectPattern.MatchString(v.Realm) || !ldapSubjectPattern.MatchString(v.Subject) || !recoveryHumanText(v.DisplayName, 4096, true) || !languageAllowed(v.Language) || !recoveryHumanText(v.Username, 254, true) || !recoveryHumanOptionalInstant(v.PendingInvitationUntil) || v.IdentityType != "local" && v.IdentityType != "sso" && v.IdentityType != "ldap" {
-			return false
-		}
-		if v.Email != "" {
-			_, ok := plainAddress(v.Email)
-			return ok
-		}
-		return true
+		return c.Organization == "" && recoveryHumanUUID(c.Key) && (c.Remove || validHumanPrincipal(c))
 	case "role":
-		if !recoveryHumanUUID(c.Organization) || !recoveryHumanText(c.Key, 60, false) {
-			return false
-		}
-		if c.Remove {
-			return true
-		}
-		v := c.Role
-		if v == nil || v.Organization != c.Organization || v.Name != c.Key || len(v.Permissions) > 4*len(permissionCatalog) || !allHeld(append(slices.Clone(permissionCatalog), retiredPermissions...), v.Permissions) {
-			return false
-		}
-		_, builtin := builtinRolePermissions[v.Name]
-		return v.Builtin == builtin
+		return recoveryHumanUUID(c.Organization) && recoveryHumanText(c.Key, 60, false) && (c.Remove || validHumanRole(c))
 	case "membership":
-		if !recoveryHumanUUID(c.Organization) || !recoveryHumanUUID(c.Key) {
-			return false
-		}
-		if c.Remove {
-			return true
-		}
-		v := c.Membership
-		return v != nil && v.Organization == c.Organization && v.Principal == c.Key && recoveryHumanText(v.Role, 60, false) && recoveryHumanUUID(v.Generation)
+		return recoveryHumanUUID(c.Organization) && recoveryHumanUUID(c.Key) && (c.Remove || validHumanMembership(c))
 	case "directory":
-		if !recoveryHumanUUID(c.Organization) || c.Key != "" {
-			return false
-		}
-		if c.Remove {
-			return true
-		}
-		v := c.Directory
-		return v != nil && v.Organization == c.Organization && validRecoveryHumanDirectory(*v)
+		return recoveryHumanUUID(c.Organization) && c.Key == "" && (c.Remove || validHumanDirectoryChange(c))
 	case "domain":
-		if !recoveryHumanUUID(c.Organization) || c.Key != strings.ToLower(c.Key) || !emailDomain(c.Key) {
-			return false
-		}
-		if c.Remove {
-			return true
-		}
-		v := c.Domain
-		return v != nil && v.Organization == c.Organization && v.Domain == c.Key && utf8.RuneCountInString(v.Challenge) >= 32 && recoveryHumanText(v.Challenge, 64, false) && recoveryHumanInstant(v.CreatedAt) && recoveryHumanOptionalInstant(v.VerifiedAt)
+		return recoveryHumanUUID(c.Organization) && c.Key == strings.ToLower(c.Key) && emailDomain(c.Key) && (c.Remove || validHumanDomain(c))
 	default:
 		return false
 	}

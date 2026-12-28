@@ -78,19 +78,9 @@ func openHistoricalJobStorage(ctx context.Context, pool *pgxpool.Pool, limits *h
 	if _, err = tx.Exec(ctx, `SET LOCAL search_path=pg_catalog,pg_temp; SET LOCAL timezone='UTC'; SELECT pg_advisory_xact_lock(61006601)`); err != nil {
 		return nil, err
 	}
-	var count int
-	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname IN('historical_budget','historical_tenants','historical_jobs','historical_pages')`).Scan(&count); err != nil {
+	created, err := ensureHistoricalJobTables(ctx, tx, limits != nil)
+	if err != nil {
 		return nil, err
-	}
-	if count == 0 {
-		if limits == nil {
-			return nil, errHistoricalArtifactEvidence
-		}
-		if _, err = tx.Exec(ctx, historicalJobsSQL); err != nil {
-			return nil, err
-		}
-	} else if count != 4 {
-		return nil, errHistoricalArtifactEvidence
 	}
 	if err = lockHistoricalJobTables(ctx, tx); err != nil {
 		return nil, err
@@ -110,30 +100,20 @@ func openHistoricalJobStorage(ctx context.Context, pool *pgxpool.Pool, limits *h
 	}
 	upgrade := !bytes.Equal(expected, actual)
 	if upgrade {
-		// Only explicit installation may advance the exact previous catalog.
-		// Never repair an altered policy, constraint, grant or function.
-		if limits == nil {
-			return nil, errHistoricalArtifactEvidence
-		}
-		if _, err = tx.Exec(ctx, `ALTER TABLE pg_temp.historical_jobs DROP COLUMN reader_protocol`); err != nil {
+		if err = requirePreviousHistoricalJobCatalog(ctx, tx, actual, limits != nil); err != nil {
 			return nil, err
-		}
-		previous, err := historicalJobCatalog(ctx, tx, "pg_temp")
-		if err != nil || !bytes.Equal(previous, actual) {
-			return nil, errHistoricalArtifactEvidence
 		}
 	}
 	if err = historicalJobPrivateCatalog(ctx, tx); err != nil {
 		return nil, err
 	}
-	if count == 0 {
+	if created {
 		if _, err = tx.Exec(ctx, `INSERT INTO public.historical_budget VALUES(true,$1,$2,$3,$4,$5,$6,0,0,'')`, limits.Jobs, limits.Bytes, limits.OrganizationJobs, limits.OrganizationBytes, limits.ActorJobs, limits.ActorBytes); err != nil {
 			return nil, err
 		}
 	}
-	var stored historicalJobLimits
-	if err = tx.QueryRow(ctx, `SELECT max_jobs,max_bytes,org_jobs,org_bytes,actor_jobs,actor_bytes FROM public.historical_budget WHERE singleton`).Scan(&stored.Jobs, &stored.Bytes, &stored.OrganizationJobs, &stored.OrganizationBytes, &stored.ActorJobs, &stored.ActorBytes); err != nil || !stored.valid() || (limits != nil && stored != *limits) {
-		return nil, errHistoricalArtifactEvidence
+	if err = requireHistoricalJobLimits(ctx, tx, limits); err != nil {
+		return nil, err
 	}
 	if limits != nil {
 		if err = upgradeHistoricalJobAccess(ctx, tx); err != nil {
@@ -144,12 +124,8 @@ func openHistoricalJobStorage(ctx context.Context, pool *pgxpool.Pool, limits *h
 		return nil, err
 	}
 	if upgrade {
-		if _, err = tx.Exec(ctx, `ALTER TABLE public.historical_jobs ADD COLUMN reader_protocol smallint NOT NULL DEFAULT 1 CHECK(reader_protocol=1)`); err != nil {
+		if actual, err = upgradeHistoricalJobCatalog(ctx, tx, expected); err != nil {
 			return nil, err
-		}
-		actual, err = historicalJobCatalog(ctx, tx, "public")
-		if err != nil || !bytes.Equal(expected, actual) {
-			return nil, errHistoricalArtifactEvidence
 		}
 	}
 	// Temporary reference relations must not outlive this transaction on a pooled connection.
@@ -160,6 +136,58 @@ func openHistoricalJobStorage(ctx context.Context, pool *pgxpool.Pool, limits *h
 		return nil, err
 	}
 	return &historicalJobStore{pool: pool, catalog: actual}, nil
+}
+
+func ensureHistoricalJobTables(ctx context.Context, tx pgx.Tx, install bool) (created bool, err error) {
+	var count int
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname IN('historical_budget','historical_tenants','historical_jobs','historical_pages')`).Scan(&count); err != nil {
+		return false, err
+	}
+	if count == 4 {
+		return false, nil
+	}
+	if count != 0 || !install {
+		return false, errHistoricalArtifactEvidence
+	}
+	if _, err = tx.Exec(ctx, historicalJobsSQL); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Only explicit installation may advance the exact previous catalog.
+// Never repair an altered policy, constraint, grant or function.
+func requirePreviousHistoricalJobCatalog(ctx context.Context, tx pgx.Tx, actual []byte, install bool) error {
+	if !install {
+		return errHistoricalArtifactEvidence
+	}
+	if _, err := tx.Exec(ctx, `ALTER TABLE pg_temp.historical_jobs DROP COLUMN reader_protocol`); err != nil {
+		return err
+	}
+	previous, err := historicalJobCatalog(ctx, tx, "pg_temp")
+	if err != nil || !bytes.Equal(previous, actual) {
+		return errHistoricalArtifactEvidence
+	}
+	return nil
+}
+
+func requireHistoricalJobLimits(ctx context.Context, tx pgx.Tx, limits *historicalJobLimits) error {
+	var stored historicalJobLimits
+	if err := tx.QueryRow(ctx, `SELECT max_jobs,max_bytes,org_jobs,org_bytes,actor_jobs,actor_bytes FROM public.historical_budget WHERE singleton`).Scan(&stored.Jobs, &stored.Bytes, &stored.OrganizationJobs, &stored.OrganizationBytes, &stored.ActorJobs, &stored.ActorBytes); err != nil || !stored.valid() || (limits != nil && stored != *limits) {
+		return errHistoricalArtifactEvidence
+	}
+	return nil
+}
+
+func upgradeHistoricalJobCatalog(ctx context.Context, tx pgx.Tx, expected []byte) ([]byte, error) {
+	if _, err := tx.Exec(ctx, `ALTER TABLE public.historical_jobs ADD COLUMN reader_protocol smallint NOT NULL DEFAULT 1 CHECK(reader_protocol=1)`); err != nil {
+		return nil, err
+	}
+	actual, err := historicalJobCatalog(ctx, tx, "public")
+	if err != nil || !bytes.Equal(expected, actual) {
+		return nil, errHistoricalArtifactEvidence
+	}
+	return actual, nil
 }
 
 func historicalJobOwner(ctx context.Context, tx pgx.Tx) error {

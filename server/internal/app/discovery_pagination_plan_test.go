@@ -63,39 +63,51 @@ func TestDiscoveryPaginationPlansDoNotSortDisplayUUIDText(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(ctx)
-		for _, query := range captured {
-			var raw json.RawMessage
-			if err := tx.QueryRow(ctx, "EXPLAIN (FORMAT JSON, COSTS OFF) "+query.SQL, query.Args...).Scan(&raw); err != nil {
-				tx.Rollback(ctx)
-				t.Fatal(err)
-			}
-			var plan any
-			if json.Unmarshal(raw, &plan) != nil {
-				t.Fatal("invalid PostgreSQL plan")
-			}
-			var inspect func(any)
-			inspect = func(value any) {
-				switch node := value.(type) {
-				case []any:
-					for _, child := range node {
-						inspect(child)
-					}
-				case map[string]any:
-					for key, child := range node {
-						if key == "Sort Key" || key == "Presorted Key" {
-							encoded, _ := json.Marshal(child)
-							if uuidDisplayCast.Match(encoded) {
-								t.Errorf("%s sorts display text instead of the indexed UUID: %s", route, encoded)
-							}
-						}
-						inspect(child)
-					}
-				}
-			}
-			inspect(plan)
-		}
+		requireIndexedUUIDOrdering(t, tx, route, captured, uuidDisplayCast)
 		if err := tx.Rollback(ctx); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func requireIndexedUUIDOrdering(t testing.TB, tx pgx.Tx, route string, captured []pgx.TraceQueryStartData, uuidDisplayCast *regexp.Regexp) {
+	t.Helper()
+	ctx := context.Background()
+	for _, query := range captured {
+		var raw json.RawMessage
+		if err := tx.QueryRow(ctx, "EXPLAIN (FORMAT JSON, COSTS OFF) "+query.SQL, query.Args...).Scan(&raw); err != nil {
+			tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		var plan any
+		if json.Unmarshal(raw, &plan) != nil {
+			t.Fatal("invalid PostgreSQL plan")
+		}
+		inspectDisplaySortKeys(t, route, uuidDisplayCast, plan)
+	}
+}
+
+func inspectDisplaySortKeys(t testing.TB, route string, uuidDisplayCast *regexp.Regexp, value any) {
+	t.Helper()
+	switch node := value.(type) {
+	case []any:
+		for _, child := range node {
+			inspectDisplaySortKeys(t, route, uuidDisplayCast, child)
+		}
+	case map[string]any:
+		for key, child := range node {
+			if key == "Sort Key" || key == "Presorted Key" {
+				requireIndexedSortKey(t, route, uuidDisplayCast, child)
+			}
+			inspectDisplaySortKeys(t, route, uuidDisplayCast, child)
+		}
+	}
+}
+
+func requireIndexedSortKey(t testing.TB, route string, uuidDisplayCast *regexp.Regexp, key any) {
+	t.Helper()
+	encoded, _ := json.Marshal(key)
+	if uuidDisplayCast.Match(encoded) {
+		t.Errorf("%s sorts display text instead of the indexed UUID: %s", route, encoded)
 	}
 }

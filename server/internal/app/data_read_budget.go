@@ -22,7 +22,9 @@ func dataReadRequest(r *http.Request) (*http.Request, context.CancelFunc) {
 	read := (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/api/")
 	read = read || readOnlyPost(r)
 	if !read && r.URL.Path != mcpPath {
-		return r, func() {}
+		return r, func() {
+			// No deadline was installed, so there is nothing to release.
+		}
 	}
 	budget := dataReadBudget
 	if r.URL.Path == "/api/shadow/export" || strings.HasPrefix(r.URL.Path, "/api/installer/") {

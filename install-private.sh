@@ -359,14 +359,12 @@ select_public_origin() {
   public_origin_explicit=0
   [[ ! -v MILVAGO_PUBLIC_URL ]] || public_origin_explicit=1
   public_origin=${MILVAGO_PUBLIC_URL:-}
-  if [[ -z "$public_origin" && ! -v MILVAGO_PUBLIC_URL ]]; then
-    # Read only from the controlling terminal, never from the piped script.
-    if { : </dev/tty; } 2>/dev/null; then
-      printf 'Enter the public browser URL, or press Enter to keep an existing confirmed URL (localhost on first install).\n' >&2
-      read -r -p 'Milvago public URL [existing URL or http://localhost:4020]: ' public_origin </dev/tty ||
-        fail 'Cannot read the URL. Set MILVAGO_PUBLIC_URL explicitly (empty for localhost).'
-      [[ -z "$public_origin" ]] || public_origin_explicit=1
-    fi
+  # Read only from the controlling terminal, never from the piped script.
+  if [[ -z "$public_origin" && ! -v MILVAGO_PUBLIC_URL ]] && { : </dev/tty; } 2>/dev/null; then
+    printf 'Enter the public browser URL, or press Enter to keep an existing confirmed URL (localhost on first install).\n' >&2
+    read -r -p 'Milvago public URL [existing URL or http://localhost:4020]: ' public_origin </dev/tty ||
+      fail 'Cannot read the URL. Set MILVAGO_PUBLIC_URL explicitly (empty for localhost).'
+    [[ -z "$public_origin" ]] || public_origin_explicit=1
   fi
   public_origin=${public_origin:-http://localhost:4020}
   public_origin=${public_origin%/}
@@ -376,6 +374,7 @@ select_host_binding() {
   host_ip=''
   case "${public_origin,,}" in
     http://localhost:4020|http://127.0.0.1:4020) host_ip=127.0.0.1 ;;
+    *) ;; # any other origin is served on the detected address
   esac
   ensure_prerequisites
   [[ -n "$host_ip" ]] || host_ip=$(detect_host_ip)

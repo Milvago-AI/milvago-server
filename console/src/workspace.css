@@ -1,9 +1,9 @@
 /* Work surfaces share the website palette, while hierarchy comes from spacing. */
 .shell .main{--content-padding:24px;gap:24px;padding:0 32px 32px;min-width:0}
-.shell .pagebar{position:relative;top:auto;z-index:auto;margin:0;padding:28px 0 2px;min-height:72px;background:transparent;border:0;gap:16px;align-items:flex-start}
+.shell .pagebar{position:relative;top:auto;z-index:auto;margin:0 0 2px;padding:28px 0 18px;min-height:72px;background:transparent;border:0;border-bottom:1px solid var(--border);gap:16px;align-items:flex-start}
 .shell .pagebar-heading{display:block;flex:1 1 320px;min-width:0}
 .shell .pagebar-heading>div{min-width:0}
-.shell .page-title{font-size:25px;font-weight:600;line-height:1.3;letter-spacing:-.7px;overflow-wrap:anywhere}
+.shell .page-title{font-size:25px;font-weight:600;line-height:1.3;letter-spacing:-.65px;overflow-wrap:anywhere}
 .shell .pagebar>.actions{padding:1px 0 0;gap:8px;flex:0 1 auto}
 .page-help{margin-top:7px;max-width:76ch;min-width:0}
 .page-help>summary{display:flex;align-items:center;gap:7px;width:fit-content;max-width:100%;list-style:none;cursor:pointer;color:var(--text-2);font-size:12px;font-weight:400;line-height:1.5;border-radius:var(--radius-s)}
@@ -48,7 +48,7 @@
 .shell .provider-track{height:4px;border:0}
 
 /* Keep controls distinct without surrounding every toolbar with another card. */
-.shell .filter-bar{padding:0;border:0;border-radius:0;background:transparent;gap:12px}
+.shell .filter-bar{align-items:flex-end;padding:0;border:0;border-radius:0;background:transparent;gap:12px}
 .shell .filter-bar label{font-size:12px;font-weight:500}
 .shell .filter-bar>.button{height:38px}
 .shell input:not([type=checkbox]):not([type=radio]),.shell select,.shell textarea,
@@ -67,7 +67,7 @@
 
 /* Tables stay dense. Stable columns and calm headers improve comparison. */
 .shell table,.dialog table{font-size:13px;font-variant-numeric:tabular-nums}
-.shell th,.dialog th{height:38px;padding-block:10px;background:var(--surface);font-size:10px;line-height:1.5;letter-spacing:1px;color:var(--text-2);border-bottom:1px solid var(--border)}
+.shell th,.dialog th{height:38px;padding-block:10px;background:var(--surface-2);font-size:10px;font-weight:500;line-height:1.5;letter-spacing:1px;color:var(--text-2);border-bottom:1px solid var(--border)}
 .shell td,.dialog td{padding-top:13px;padding-bottom:13px;line-height:1.5}
 .shell td strong,.dialog td strong{font-weight:600}
 .shell tbody .text-link{color:var(--text);font-weight:500}
@@ -92,7 +92,7 @@
 
 /* Shared work drawers retain native dialog focus and discard protection. */
 .dialog{--dialog-padding:24px;--dialog-gap:20px;border-radius:var(--radius-l)}
-.dialog.drawer{border-radius:0;background:var(--surface)}
+.dialog.drawer{width:min(760px,100vw);max-width:100vw;border-radius:0;background:var(--surface)}
 .dialog-heading{padding:22px 24px;gap:16px}
 .dialog-heading h2{font-size:18px;line-height:1.4;letter-spacing:-.35px;overflow-wrap:anywhere}
 .dialog-heading>button{flex-shrink:0}
@@ -101,7 +101,7 @@
 .dialog :is(.dialog-body,.card-body)>dl:not(.dl){display:grid;grid-template-columns:minmax(110px,1fr) minmax(0,2fr);gap:10px 18px;font-size:13px;margin:0}
 .dialog dt{color:var(--text-2);font-size:12px}
 .dialog dd{margin:0;overflow-wrap:anywhere}
-.dialog .dialog-actions{padding:18px var(--dialog-padding);margin:var(--dialog-gap) calc(-1 * var(--dialog-padding)) calc(-1 * var(--dialog-padding));gap:10px;background:var(--surface)}
+.dialog .dialog-actions{padding:18px var(--dialog-padding);margin:var(--dialog-gap) calc(-1 * var(--dialog-padding)) calc(-1 * var(--dialog-padding));gap:10px;background:var(--surface);position:sticky;bottom:0}
 .dialog :is(.dialog-body,.form-grid)>.dialog-actions{margin-top:0}
 .dialog>.dialog-actions{margin:0}
 .object-drawer-actions{padding:18px 24px}
@@ -192,7 +192,7 @@
   .shell .main{--content-padding:18px;padding:0 16px 20px;gap:16px}
   .shell .pagebar{padding-top:20px;gap:12px;min-height:0}
   .shell .pagebar-heading{flex:1 1 auto;width:100%}
-  .shell .page-title{font-size:22px;letter-spacing:-.5px}
+  .shell .page-title{font-size:22px}
   .shell .pagebar>.actions{width:100%;padding:0}
   .shell .pagebar>.actions>.button{white-space:normal;height:auto;min-height:36px;line-height:1.5;padding:8px 12px}
   .shell .card-head,.shell .table-panel>.section-heading{padding-top:18px;padding-bottom:12px}
@@ -230,20 +230,13 @@
 /* Composition, rather than decoration, carries the work surface hierarchy. */
 .workspace-eyebrow{margin:0;font:600 10px/1.5 var(--mono);letter-spacing:1.3px;text-transform:uppercase;color:var(--text-2)}
 .is-blocked{color:var(--danger)}
-.shell .pagebar{padding-bottom:18px;border-bottom:1px solid var(--border);margin-bottom:2px}
-.shell .page-title{letter-spacing:-.65px}
 .shell .table-panel,.shell .card:has(table){border-color:var(--border);overflow:hidden}
-.shell th,.dialog th{background:var(--surface-2);font-weight:500}
 .shell td:first-child{font-weight:500}
 .shell tbody tr:hover td{background:var(--surface-2)}
 .shell .card:has(table)>.card-head{padding-block:20px}
-.shell .filter-bar{align-items:flex-end}
-.dialog.drawer{width:min(760px,100vw);max-width:100vw}
 .dialog.drawer .dialog-heading{padding:24px;border-bottom:1px solid var(--border)}
-.dialog.drawer .dialog-heading h2{font-size:20px}
+.dialog.drawer .dialog-heading h2{font-size:20px;flex:1}
 .dialog.drawer .dialog-heading::before{content:'';width:3px;height:24px;background:var(--accent);border-radius:var(--radius-s);flex-shrink:0}
-.dialog.drawer .dialog-heading h2{flex:1}
-.dialog .dialog-actions{position:sticky;bottom:0}
 .discovery-drawer-body .discovery-evidence{padding:16px;border:1px solid var(--border);border-radius:var(--radius-m);background:var(--surface-2);--text-3:var(--text-2)}
 .discovery-drawer-body .observation-entry{padding-bottom:4px}
 
@@ -443,7 +436,9 @@ button.flow-service-card:hover{border-color:var(--accent-text);background:var(--
 }
 @media(prefers-reduced-motion:reduce){button.flow-service-card{transition:none}}
 
-.shell .flow-column-search{height:32px!important;margin:0 0 10px;font-size:12px!important;padding:6px 9px;min-width:0;width:100%}
+.shell .flow-column-search{margin:0 0 10px;padding:6px 9px;min-width:0;width:100%}
+/* Outweighs the shell-wide input height while leaving the padding cascade as it is. */
+.shell input.flow-column-search[type=search]{height:32px;font-size:12px}
 
 /* Conversation controls reveal one criterion at a time, keeping the list in view. */
 .shell .event-filter-card{overflow:visible}
@@ -452,10 +447,9 @@ button.flow-service-card:hover{border-color:var(--accent-text);background:var(--
 .event-search{display:flex;align-items:center;flex:1 1 300px;gap:6px;min-width:0}
 .shell .event-search>label{display:flex;flex-direction:row;align-items:center;gap:10px;flex:1;min-width:0;padding:0 12px;background:var(--surface-2);border:1px solid var(--border-strong);border-radius:var(--radius-m)}
 .event-search>label>svg{flex-shrink:0;color:var(--text-2)}
-.shell .event-search input{border:0;background:transparent;min-width:0;width:100%;height:36px;padding:8px 0;font-size:13px;box-shadow:none}
+.shell .event-search input{border:0;background:transparent;min-width:0;width:100%;height:36px;padding:8px 0;font-size:13px;box-shadow:none;font-family:var(--mono)}
 .event-search>label:focus-within{outline:2px solid var(--accent-text);outline-offset:2px}
 .shell .event-search input:focus{outline:none;box-shadow:none}
-.shell .event-search input{font-family:var(--mono)}
 .event-query-assistance{display:flex;align-items:baseline;gap:16px;flex-wrap:wrap;margin-top:10px;font-size:12px;color:var(--text-2)}
 .event-query-assistance details{min-width:0}
 .event-query-assistance summary{width:fit-content;color:var(--text-2)}

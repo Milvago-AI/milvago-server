@@ -2,7 +2,7 @@ import { CertificateRecovery } from './CertificateRecovery';
 import { HistoricalJobs } from "./HistoricalJobs";
 import { UsageOverview } from './UsageOverview';
 import { useTheme } from './useTheme';
-import { EffectiveAccess } from "./RolesPanel";
+import { EffectiveAccess, RolesPanel } from "./RolesPanel";
 import { AIGovernancePanel } from "./AIGovernance";
 import { DlpPage } from "./dlp/DlpPage";
 import { AliasRotation } from "./AliasRotation";
@@ -19,7 +19,6 @@ import { ShadowAdministration, ScopedSettings, PurgeAction } from "./shadow/Shad
 import { DeviceUpdateStatus } from "./shadow/UpdateStatus";
 import { ConnectorRegistrationPanel } from "./ConnectorRegistrationPanel";
 import { DeploymentKeyPanel, InstallerDialog } from "./InstallerDialog";
-import { RolesPanel } from "./RolesPanel";
 import { ProfilePage } from "./ProfilePage";
 import { DirectoryCard } from "./DirectoryCard";
 import { SsoCard } from "./SsoCard";
@@ -309,7 +308,11 @@ export function App() {
   const [sessionError, setSessionError] = useState<unknown>();
   const [loading, setLoading] = useState(true);
   const [page, setPage] = useState<Page>(pageFromHash);
-  useEffect(()=>{if(!session?.access_version||page!=="overview"||can(session,"overview.read")||globalThis.location.hash)return; const first=([["conversations.read","events"],["cartography.read","map"],["reports.aggregate","reports"],["devices.read","devices"],["discovery.read","applications"],["dlp.read","dlp"],["policy.read","shadow"],["content.purge","shadow"],["governance.read","shadow"],["members.read","members"],["roles.read","roles"],["audit.read","audit"],["privacy.read","privacy"],["retention.read","settings"],["installers.download","settings"]] as [string,Page][]).find(([p,v])=>can(session,p)&&(!session.privacy?.aggregate_only||!["events","map","devices"].includes(v)));if(first)setPage(first[1])},[session,page]);
+  useEffect(()=>{
+    if(!session?.access_version||page!=="overview"||can(session,"overview.read")||globalThis.location.hash)return;
+    const first=([["conversations.read","events"],["cartography.read","map"],["reports.aggregate","reports"],["devices.read","devices"],["discovery.read","applications"],["dlp.read","dlp"],["policy.read","shadow"],["content.purge","shadow"],["governance.read","shadow"],["members.read","members"],["roles.read","roles"],["audit.read","audit"],["privacy.read","privacy"],["retention.read","settings"],["installers.download","settings"]] as [string,Page][]).find(([p,v])=>can(session,p)&&(!session.privacy?.aggregate_only||!["events","map","devices"].includes(v)));
+    if(first)setPage(first[1])
+  },[session,page]);
   const [switching, setSwitching] = useState(false);
   const [actionError, setActionError] = useState<unknown>();
   const t: Translate = (key, params) => translate(language, key, params);

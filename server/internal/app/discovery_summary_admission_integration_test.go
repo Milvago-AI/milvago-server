@@ -223,75 +223,7 @@ func summaryIndependentAdmin(t *testing.T, f *observabilityFixture) *pgxpool.Poo
 func TestDiscoverySummaryAdmissionRevalidatesQueuedBrowserSessions(t *testing.T) {
 	for _, mode := range []string{"deleted", "expired", "identity_expired", "trusted_signin_expired", "mfa_changed"} {
 		t.Run(mode, func(t *testing.T) {
-			f := newObservabilityFixture(t)
-			victim := discoveryLoadReaders(t, f, 1)[0]
-			admin := summaryIndependentAdmin(t, f)
-			if mode == "trusted_signin_expired" || mode == "mfa_changed" {
-				if _, err := admin.Exec(context.Background(), `UPDATE settings SET require_mfa=true WHERE organization_id=$1`, f.org); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if mode == "trusted_signin_expired" {
-				if _, err := admin.Exec(context.Background(), `UPDATE sessions SET mfa=false,login_trusted_until=now()+interval '1 hour' WHERE token_hash=$1`, hash(victim.owner.Value)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			preparation := summaryTestAdmission(&f.a.discoverySummaries)
-			defer preparation.close()
-			if err := preparation.acquire(context.Background(), f.org); err != nil {
-				t.Fatal(err)
-			}
-			locker := holdSummaryReviews(t, f)
-			defer locker.Rollback(context.Background())
-			owner := startSummaryHTTPRequest(t, f, "", nil)
-			awaitSummaryTestRefs(t, &f.a.discoverySummaries, f.org, 2)
-			preparation.close()
-			awaitSummaryFlight(t, f)
-			writer := &discoveryDeniedBlockingWriter{ResponseRecorder: httptest.NewRecorder(), entered: make(chan struct{}), proceed: make(chan struct{})}
-			var once sync.Once
-			release := func() { once.Do(func() { close(writer.proceed) }) }
-			t.Cleanup(release)
-			queued := startSummaryHTTPRequest(t, victim, "", writer)
-			// Ensure writer release runs before the HTTP worker cleanup on failure.
-			t.Cleanup(release)
-			awaitSummaryTestRefs(t, &f.a.discoverySummaries, f.org, 2)
-			sql := `DELETE FROM sessions WHERE token_hash=$1`
-			switch mode {
-			case "expired":
-				sql = `UPDATE sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE token_hash=$1`
-			case "identity_expired":
-				sql = `UPDATE sessions SET identity_expires_at=clock_timestamp()-interval '1 second' WHERE token_hash=$1`
-			case "trusted_signin_expired":
-				sql = `UPDATE sessions SET login_trusted_until=clock_timestamp()-interval '1 second' WHERE token_hash=$1`
-			case "mfa_changed":
-				sql = `UPDATE sessions SET mfa=false,login_trusted_until=NULL WHERE token_hash=$1`
-			}
-			if tag, err := admin.Exec(context.Background(), sql, hash(victim.owner.Value)); err != nil || tag.RowsAffected() != 1 {
-				t.Fatal("queued session mutation did not commit", err)
-			}
-			if err := locker.Commit(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			awaitSummaryHTTP(t, owner, 200)
-			select {
-			case <-writer.entered:
-			case <-time.After(5 * time.Second):
-				t.Fatal("queued credential refusal did not reach response I/O")
-			}
-			if _, entries, _ := summaryTestRefs(&f.a.discoverySummaries, f.org); entries != 0 {
-				t.Fatal("credential refusal held admission during I/O")
-			}
-			requireDiscoveryResponsePoolReleased(t, f)
-			release()
-			want := 401
-			if mode == "trusted_signin_expired" || mode == "mfa_changed" {
-				want = 403
-			}
-			awaitSummaryHTTP(t, queued, want)
-			var charged int
-			if err := admin.QueryRow(context.Background(), `SELECT coalesce(sum(hits),0)::integer FROM rate_counters WHERE family=1 AND key_hash=$1`, hash("person "+victim.user)).Scan(&charged); err != nil || charged != 1 {
-				t.Fatal("queued session changed durable quota", charged, err)
-			}
+			requireQueuedSummarySessionRevalidation(t, mode)
 		})
 	}
 }
@@ -299,50 +231,7 @@ func TestDiscoverySummaryAdmissionRevalidatesQueuedBrowserSessions(t *testing.T)
 func TestDiscoverySummaryAdmissionRevalidatesQueuedAPIKeys(t *testing.T) {
 	for _, mode := range []string{"revoked", "cancelled_after_touch"} {
 		t.Run(mode, func(t *testing.T) {
-			f := newObservabilityFixture(t)
-			admin := summaryIndependentAdmin(t, f)
-			secret := apiKeyPrefix + randomToken()
-			var keyID string
-			if err := admin.QueryRow(context.Background(), `INSERT INTO api_keys(organization_id,user_id,name,secret_hash,permissions,expires_at) VALUES($1,$2,'Synthetic queued summary key',$3,ARRAY[$4]::text[],now()+interval '1 day') RETURNING id`, f.org, f.user, hash(secret), permDiscoveryRead).Scan(&keyID); err != nil {
-				t.Fatal(err)
-			}
-			preparation := summaryTestAdmission(&f.a.discoverySummaries)
-			defer preparation.close()
-			if err := preparation.acquire(context.Background(), f.org); err != nil {
-				t.Fatal(err)
-			}
-			queued := startSummaryHTTPRequest(t, f, secret, nil)
-			awaitSummaryTestRefs(t, &f.a.discoverySummaries, f.org, 2)
-			var touched bool
-			if err := admin.QueryRow(context.Background(), `SELECT last_used_at IS NOT NULL FROM api_keys WHERE organization_id=$1 AND id=$2`, f.org, keyID).Scan(&touched); err != nil || !touched {
-				t.Fatal("admission happened before the short key usage transaction", touched, err)
-			}
-			if mode == "revoked" {
-				if _, err := admin.Exec(context.Background(), `UPDATE api_keys SET revoked_at=now() WHERE organization_id=$1 AND id=$2`, f.org, keyID); err != nil {
-					t.Fatal(err)
-				}
-				preparation.close()
-				awaitSummaryHTTP(t, queued, 401)
-			} else {
-				queued.cancel()
-				select {
-				case <-queued.done:
-				case <-time.After(5 * time.Second):
-					t.Fatal("cancelled key waiter did not stop")
-				}
-				if queued.response.Code == 200 {
-					t.Fatal("cancelled waiter returned a summary")
-				}
-				awaitSummaryTestRefs(t, &f.a.discoverySummaries, f.org, 1)
-				preparation.close()
-			}
-			var charged int
-			if err := admin.QueryRow(context.Background(), `SELECT coalesce(sum(hits),0)::integer FROM rate_counters WHERE family=1 AND key_hash=$1`, hash("apikey "+keyID)).Scan(&charged); err != nil || charged != 1 {
-				t.Fatal("key admission duplicated or refunded quota", charged, err)
-			}
-			if _, entries, _ := summaryTestRefs(&f.a.discoverySummaries, f.org); entries != 0 || f.a.db.Stat().AcquiredConns() != 0 {
-				t.Fatal("key refusal retained summary ownership")
-			}
+			requireQueuedSummaryKeyRevalidation(t, mode)
 		})
 	}
 }
@@ -415,5 +304,147 @@ func TestDiscoverySummaryAdmissionChildBarrierDoesNotBlockRoot(t *testing.T) {
 	awaitSummaryHTTP(t, blocked, 200)
 	if _, entries, _ := summaryTestRefs(&f.a.discoverySummaries, f.org); entries != 0 {
 		t.Fatal("tenant isolation test retained permits")
+	}
+}
+
+func requireQueuedSummarySessionRevalidation(t *testing.T, mode string) {
+	t.Helper()
+	f := newObservabilityFixture(t)
+	victim := discoveryLoadReaders(t, f, 1)[0]
+	admin := summaryIndependentAdmin(t, f)
+	prepareSummarySessionFactors(t, admin, f.org, victim.owner.Value, mode)
+	preparation := summaryTestAdmission(&f.a.discoverySummaries)
+	defer preparation.close()
+	if err := preparation.acquire(context.Background(), f.org); err != nil {
+		t.Fatal(err)
+	}
+	locker := holdSummaryReviews(t, f)
+	defer locker.Rollback(context.Background())
+	owner := startSummaryHTTPRequest(t, f, "", nil)
+	awaitSummaryTestRefs(t, &f.a.discoverySummaries, f.org, 2)
+	preparation.close()
+	awaitSummaryFlight(t, f)
+	writer := &discoveryDeniedBlockingWriter{ResponseRecorder: httptest.NewRecorder(), entered: make(chan struct{}), proceed: make(chan struct{})}
+	var once sync.Once
+	release := func() { once.Do(func() { close(writer.proceed) }) }
+	t.Cleanup(release)
+	queued := startSummaryHTTPRequest(t, victim, "", writer)
+	// Ensure writer release runs before the HTTP worker cleanup on failure.
+	t.Cleanup(release)
+	awaitSummaryTestRefs(t, &f.a.discoverySummaries, f.org, 2)
+	if tag, err := admin.Exec(context.Background(), summarySessionMutation(mode), hash(victim.owner.Value)); err != nil || tag.RowsAffected() != 1 {
+		t.Fatal("queued session mutation did not commit", err)
+	}
+	if err := locker.Commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	awaitSummaryHTTP(t, owner, 200)
+	awaitSummaryRefusalWrite(t, writer)
+	if _, entries, _ := summaryTestRefs(&f.a.discoverySummaries, f.org); entries != 0 {
+		t.Fatal("credential refusal held admission during I/O")
+	}
+	requireDiscoveryResponsePoolReleased(t, f)
+	release()
+	awaitSummaryHTTP(t, queued, summarySessionRefusal(mode))
+	var charged int
+	if err := admin.QueryRow(context.Background(), `SELECT coalesce(sum(hits),0)::integer FROM rate_counters WHERE family=1 AND key_hash=$1`, hash("person "+victim.user)).Scan(&charged); err != nil || charged != 1 {
+		t.Fatal("queued session changed durable quota", charged, err)
+	}
+}
+
+func prepareSummarySessionFactors(t testing.TB, admin *pgxpool.Pool, organization, session, mode string) {
+	t.Helper()
+	if mode == "trusted_signin_expired" || mode == "mfa_changed" {
+		if _, err := admin.Exec(context.Background(), `UPDATE settings SET require_mfa=true WHERE organization_id=$1`, organization); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mode == "trusted_signin_expired" {
+		if _, err := admin.Exec(context.Background(), `UPDATE sessions SET mfa=false,login_trusted_until=now()+interval '1 hour' WHERE token_hash=$1`, hash(session)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func summarySessionMutation(mode string) string {
+	switch mode {
+	case "expired":
+		return `UPDATE sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE token_hash=$1`
+	case "identity_expired":
+		return `UPDATE sessions SET identity_expires_at=clock_timestamp()-interval '1 second' WHERE token_hash=$1`
+	case "trusted_signin_expired":
+		return `UPDATE sessions SET login_trusted_until=clock_timestamp()-interval '1 second' WHERE token_hash=$1`
+	case "mfa_changed":
+		return `UPDATE sessions SET mfa=false,login_trusted_until=NULL WHERE token_hash=$1`
+	}
+	return `DELETE FROM sessions WHERE token_hash=$1`
+}
+
+func summarySessionRefusal(mode string) int {
+	if mode == "trusted_signin_expired" || mode == "mfa_changed" {
+		return 403
+	}
+	return 401
+}
+
+func awaitSummaryRefusalWrite(t testing.TB, writer *discoveryDeniedBlockingWriter) {
+	t.Helper()
+	select {
+	case <-writer.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued credential refusal did not reach response I/O")
+	}
+}
+
+func requireQueuedSummaryKeyRevalidation(t *testing.T, mode string) {
+	t.Helper()
+	f := newObservabilityFixture(t)
+	admin := summaryIndependentAdmin(t, f)
+	secret := apiKeyPrefix + randomToken()
+	var keyID string
+	if err := admin.QueryRow(context.Background(), `INSERT INTO api_keys(organization_id,user_id,name,secret_hash,permissions,expires_at) VALUES($1,$2,'Synthetic queued summary key',$3,ARRAY[$4]::text[],now()+interval '1 day') RETURNING id`, f.org, f.user, hash(secret), permDiscoveryRead).Scan(&keyID); err != nil {
+		t.Fatal(err)
+	}
+	preparation := summaryTestAdmission(&f.a.discoverySummaries)
+	defer preparation.close()
+	if err := preparation.acquire(context.Background(), f.org); err != nil {
+		t.Fatal(err)
+	}
+	queued := startSummaryHTTPRequest(t, f, secret, nil)
+	awaitSummaryTestRefs(t, &f.a.discoverySummaries, f.org, 2)
+	var touched bool
+	if err := admin.QueryRow(context.Background(), `SELECT last_used_at IS NOT NULL FROM api_keys WHERE organization_id=$1 AND id=$2`, f.org, keyID).Scan(&touched); err != nil || !touched {
+		t.Fatal("admission happened before the short key usage transaction", touched, err)
+	}
+	if mode == "revoked" {
+		if _, err := admin.Exec(context.Background(), `UPDATE api_keys SET revoked_at=now() WHERE organization_id=$1 AND id=$2`, f.org, keyID); err != nil {
+			t.Fatal(err)
+		}
+		preparation.close()
+		awaitSummaryHTTP(t, queued, 401)
+	} else {
+		requireCancelledSummaryWaiter(t, queued)
+		awaitSummaryTestRefs(t, &f.a.discoverySummaries, f.org, 1)
+		preparation.close()
+	}
+	var charged int
+	if err := admin.QueryRow(context.Background(), `SELECT coalesce(sum(hits),0)::integer FROM rate_counters WHERE family=1 AND key_hash=$1`, hash("apikey "+keyID)).Scan(&charged); err != nil || charged != 1 {
+		t.Fatal("key admission duplicated or refunded quota", charged, err)
+	}
+	if _, entries, _ := summaryTestRefs(&f.a.discoverySummaries, f.org); entries != 0 || f.a.db.Stat().AcquiredConns() != 0 {
+		t.Fatal("key refusal retained summary ownership")
+	}
+}
+
+func requireCancelledSummaryWaiter(t testing.TB, queued *summaryHTTPResult) {
+	t.Helper()
+	queued.cancel()
+	select {
+	case <-queued.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled key waiter did not stop")
+	}
+	if queued.response.Code == 200 {
+		t.Fatal("cancelled waiter returned a summary")
 	}
 }

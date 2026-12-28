@@ -76,14 +76,14 @@ var (
 )
 
 func (a *App) registerDirectoryRoutes() {
-	a.console("GET /api/settings/ldap", "ldap.manage", a.directory)
+	a.console("GET /api/settings/ldap", permLDAPManage, a.directory)
 	// Fresh second factor on all three, so session-only on the registration line (an API
 	// key cannot present one): deleting removes every account imported from the directory.
 	// No directory without a licence in Community (license.go); removing one stays
 	// possible.
-	a.sessionOnly("PUT /api/settings/ldap", "ldap.manage", a.licensed(a.putDirectory))
-	a.sessionOnly("DELETE /api/settings/ldap", "ldap.manage", a.deleteDirectory)
-	a.sessionOnly("POST /api/settings/ldap/test", "ldap.manage", a.licensed(a.testDirectory))
+	a.sessionOnly("PUT /api/settings/ldap", permLDAPManage, a.licensed(a.putDirectory))
+	a.sessionOnly("DELETE /api/settings/ldap", permLDAPManage, a.deleteDirectory)
+	a.sessionOnly("POST /api/settings/ldap/test", permLDAPManage, a.licensed(a.testDirectory))
 	a.console("GET /api/members/directory", "members.invite", a.licensed(a.searchDirectory))
 	a.console("POST /api/members/directory", "members.invite", a.licensed(a.importDirectoryMember))
 }
@@ -327,7 +327,7 @@ func saveDirectory(ctx context.Context, tx pgx.Tx, org, component string, d dire
 // child with that right. A pinned credential (API key) never configures sign-in.
 // Community has one organization.
 func identityConfigurator(ctx context.Context, tx pgx.Tx, s *Session) (bool, error) {
-	return identityConfiguratorFor(ctx, tx, s, "ldap.manage")
+	return identityConfiguratorFor(ctx, tx, s, permLDAPManage)
 }
 func identityConfiguratorFor(ctx context.Context, tx pgx.Tx, s *Session, p string) (bool, error) {
 	if Edition != "commercial" {
@@ -344,7 +344,7 @@ func identityConfiguratorFor(ctx context.Context, tx pgx.Tx, s *Session, p strin
 var errConfiguratorRequired = apiError{403, "direct_membership_required", "Only a member of this organization holding the directory permission in it can configure its sign-in."}
 
 func requireIdentityConfigurator(ctx context.Context, tx pgx.Tx, s *Session) error {
-	return requireIdentityConfiguratorFor(ctx, tx, s, "ldap.manage")
+	return requireIdentityConfiguratorFor(ctx, tx, s, permLDAPManage)
 }
 func requireIdentityConfiguratorFor(ctx context.Context, tx pgx.Tx, s *Session, p string) error {
 	direct, e := identityConfiguratorFor(ctx, tx, s, p)

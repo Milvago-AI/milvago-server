@@ -38,20 +38,7 @@ func TestDataReadGroupsSingleFleetPass(t *testing.T) {
 	if err = json.Unmarshal(raw, &plan); err != nil || len(plan) != 1 {
 		t.Fatal("missing group read plan")
 	}
-	scans := 0
-	var visit func(readPlan)
-	visit = func(node readPlan) {
-		if node.Relation == "devices" {
-			scans++
-			if node.Loops != 1 || node.Rows > 10000 {
-				t.Error("fleet rescanned once per group")
-			}
-		}
-		for _, child := range node.Children {
-			visit(child)
-		}
-	}
-	visit(plan[0].Plan)
+	scans := countFleetScans(t, plan[0].Plan)
 	if scans != 1 {
 		t.Fatalf("expected a single fleet scan, got%d", scans)
 	}
@@ -75,4 +62,23 @@ func TestDataReadGroupsSingleFleetPass(t *testing.T) {
 		}
 	}
 	t.Logf("group inventory: devices=10000 groups=200 fleet_scans=%d SQL=%.3fms", scans, plan[0].Time)
+}
+
+func countFleetScans(t testing.TB, root readPlan) int {
+	t.Helper()
+	scans := 0
+	var visit func(readPlan)
+	visit = func(node readPlan) {
+		if node.Relation == "devices" {
+			scans++
+			if node.Loops != 1 || node.Rows > 10000 {
+				t.Error("fleet rescanned once per group")
+			}
+		}
+		for _, child := range node.Children {
+			visit(child)
+		}
+	}
+	visit(root)
+	return scans
 }

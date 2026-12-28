@@ -291,16 +291,7 @@ func TestAccessUpgradeAndTenantIsolation(t *testing.T) {
 	}
 	preview := func() map[string]int {
 		t.Helper()
-		c, err := f.admin.Acquire(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Release()
-		stats, err := PreviewAccessMigration(ctx, c.Conn())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return stats
+		return previewAccessFixture(t, f)
 	}
 	reopen := func() error {
 		pool, err := openFixtureDatabase(ctx, f.a.config)
@@ -325,16 +316,9 @@ func TestAccessUpgradeAndTenantIsolation(t *testing.T) {
 	if err := reopen(); err == nil || !strings.Contains(err.Error(), "unknown legacy permission") {
 		t.Fatal("unexpected migration result", err)
 	}
-	checkState := func(migrated bool, wantConversation bool) {
+	checkState := func(migrated, wantConversation bool) {
 		t.Helper()
-		var marked, revoked, conversation bool
-		err := f.admin.QueryRow(ctx, `SELECT
- EXISTS(SELECT FROM schema_migrations WHERE version=20261215),
- (SELECT revoked_at IS NOT NULL FROM api_keys WHERE organization_id=$1 AND name='obsolete'),
- (SELECT 'conversations.read'=ANY(permissions) FROM roles WHERE organization_id=$1 AND name='legacy')`, f.org).Scan(&marked, &revoked, &conversation)
-		if err != nil || marked != migrated || revoked != migrated || conversation != wantConversation {
-			t.Fatal("incorrect migration state", marked, revoked, conversation, err)
-		}
+		requireAccessMigrationState(t, f, migrated, wantConversation)
 	}
 	checkState(false, false)
 	run("DELETE FROM roles WHERE organization_id=$1 AND name='invalid'", f.org)
@@ -356,6 +340,39 @@ func TestAccessUpgradeAndTenantIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	run("INSERT INTO dlp_drafts(organization_id,domain,kind,scope_id,body) VALUES($1,'endpoint','organization',$1,'{}')", f.org)
+	requireAccessTenantIsolation(t, f, other)
+}
+
+func requireAccessMigrationState(t testing.TB, f *observabilityFixture, migrated, wantConversation bool) {
+	t.Helper()
+	var marked, revoked, conversation bool
+	err := f.admin.QueryRow(t.Context(), `SELECT
+ EXISTS(SELECT FROM schema_migrations WHERE version=20261215),
+ (SELECT revoked_at IS NOT NULL FROM api_keys WHERE organization_id=$1 AND name='obsolete'),
+ (SELECT 'conversations.read'=ANY(permissions) FROM roles WHERE organization_id=$1 AND name='legacy')`, f.org).Scan(&marked, &revoked, &conversation)
+	if err != nil || marked != migrated || revoked != migrated || conversation != wantConversation {
+		t.Fatal("incorrect migration state", marked, revoked, conversation, err)
+	}
+}
+
+func previewAccessFixture(t testing.TB, f *observabilityFixture) map[string]int {
+	t.Helper()
+	ctx := t.Context()
+	c, err := f.admin.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Release()
+	stats, err := PreviewAccessMigration(ctx, c.Conn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stats
+}
+
+func requireAccessTenantIsolation(t testing.TB, f *observabilityFixture, other string) {
+	t.Helper()
+	ctx := t.Context()
 	tx, err := tenantTx(ctx, f.a.db, other)
 	if err != nil {
 		t.Fatal(err)

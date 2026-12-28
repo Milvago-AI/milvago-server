@@ -253,7 +253,10 @@ func validateDetectionProviders(c DetectionContent) error {
 }
 
 // Shared by every conversation-path check so the refusal text stays identical.
-const errInvalidConversationPath = "Invalid conversation path."
+const (
+	errInvalidConversationPath = "Invalid conversation path."
+	msgInvalidNetworkRule      = "Invalid network rule."
+)
 
 func validateDetectionProvider(p DetectionProvider, ids, domains, assetHosts map[string]bool) error {
 	if !detectionID.MatchString(p.ID) || slices.Contains([]string{"codex", "claude-code", "claude-desktop", "claude-desktop-agent"}, p.ID) || ids[p.ID] || !validMetadata(p.Label, 100) || len(p.Domains) == 0 || len(p.Domains)+len(p.Aliases) > 32 || len(p.Network) > 32 || p.ConversationSegment < 0 || p.ConversationSegment > 16 || len(p.AssetHosts) > 8 {
@@ -320,16 +323,16 @@ func validateDetectionNetwork(p DetectionProvider) error {
 
 func validateProviderNetworkRule(p DetectionProvider, n DetectionNetwork) error {
 	if !slices.Contains([]string{"POST", "PUT"}, n.Method) || !domainPattern.MatchString(n.Host) || (!slices.Contains(p.Domains, n.Host) && !slices.Contains(p.Aliases, n.Host)) || !detectionPath.MatchString(n.Path) || strings.Count(n.Path, "*") > 8 || !validDetectionJSONPath(n.TextPath) || !validDetectionTextPaths(n.TextPaths) || !validDetectionJSONPath(n.ModelPath) || !validDetectionJSONPath(n.EffortPath) || !validDetectionJSONPath(n.ConversationPath) {
-		return bad("Invalid network rule.")
+		return bad(msgInvalidNetworkRule)
 	}
 	if !validDetectionJSONPath(n.FilesPath) || len(n.JSONFields) > 4 || !slices.Contains([]string{"", "prompt", "file", "paste"}, n.Kind) || !slices.Contains([]string{"", "protobuf"}, n.BodyFormat) || !slices.Contains(eventSessions, n.Session) {
-		return bad("Invalid network rule.")
+		return bad(msgInvalidNetworkRule)
 	}
 	if e := validateNetworkJSONFields(n.JSONFields); e != nil {
 		return e
 	}
 	if len(n.AttachmentPaths) > 4 || slices.ContainsFunc(n.AttachmentPaths, func(a string) bool { return !slices.Contains(n.TextPaths, a) }) {
-		return bad("Invalid network rule.")
+		return bad(msgInvalidNetworkRule)
 	}
 	if n.ConversationURLSegment != nil && (*n.ConversationURLSegment < 0 || *n.ConversationURLSegment > 16) {
 		return bad("Invalid conversation segment.")

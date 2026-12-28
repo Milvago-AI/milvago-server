@@ -174,6 +174,142 @@ func runDiscoveryLoadProfile(t *testing.T, fleet, objectsPerDevice int, dnsHints
 	f := newObservabilityFixtureWithTracer(t, dbTiming)
 	failureSnapshot := newDiscoveryLoadFailureSnapshot(t)
 	t.Cleanup(func() { dbTiming.logEpoch(t) })
+	startDiscoveryLoadPools(t, f)
+	devices := seedDiscoveryLoadFleet(t, f, fleet, dnsHints)
+	callRaw := discoveryLoadHandler(f)
+	call := func(d discoveryLoadDevice, path string, body any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		method := "POST"
+		if body == nil {
+			method = "GET"
+		}
+		return callRaw(d, path, method, raw)
+	}
+	if seed != nil {
+		seed(f)
+	}
+	prepareDiscoveryLoadPolicies(t, devices, call)
+	seedDiscoveryLoadInventory(t, f, objectsPerDevice)
+	historicalRows, readPaths := discoveryLoadReadPlan(t, f, fleet, objectsPerDevice)
+	warmDiscoveryLoadReads(t, f, readPaths)
+	before := sampleDiscoveryLoadResources()
+	entities, matches, queries := discoveryLoadFacts(dnsHints)
+	reportTemplate, templateError := newDiscoveryLoadReportTemplate(entities, matches, queries)
+	if templateError != nil {
+		t.Fatal("invalid synthetic report template")
+	}
+	run := newDiscoveryLoadRun()
+	run.failureSnapshot = failureSnapshot
+	var workers sync.WaitGroup
+	// Independent agents are concurrent clients. Four serial clients would cap
+	// the generator at 4 / handler latency before the server's own admission.
+	// Keep both the client concurrency and queue bounded; WASM remains capped at 4.
+	// At 99 arrivals/s a 200 ms handler needs at least 20 concurrent clients.
+	// Bound the generator at 32 so it does not impose its own lower throughput.
+	for n := 0; n < 32; n++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for job := range run.work {
+				run.submit(t, job, devices[job.index], callRaw, reportTemplate)
+			}
+		}()
+	}
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	people := discoveryLoadReaders(t, f, 100)
+	walEpoch := failureSnapshot.beginWAL(t, f.a.db)
+	for n := 0; n < 10; n++ {
+		readers.Add(1)
+		go func(first int) {
+			defer readers.Done()
+			run.readLoop(t, first, people, readPaths, stop)
+		}(n)
+	}
+	cpuBefore := discoveryLoadCPUStats()
+	dbTiming.begin()
+	runtime.SetBlockProfileRate(1_000_000)
+	measurementStarted := time.Now()
+	minimumOffered := run.offerPhases(t, fleet, peakSeconds)
+	close(run.work)
+	workers.Wait()
+	close(stop)
+	readers.Wait()
+	dbTiming.end()
+	runtime.SetBlockProfileRate(0)
+	cpuAfter := discoveryLoadCPUStats()
+	quota, _ := os.ReadFile("/sys/fs/cgroup/cpu.max")
+	t.Logf("cgroup CPU: quota=%q wall=%s usage=%s throttled=%s throttled periods=%d/%d", strings.TrimSpace(string(quota)), time.Since(measurementStarted), time.Duration(cpuAfter["usage_usec"]-cpuBefore["usage_usec"])*time.Microsecond, time.Duration(cpuAfter["throttled_usec"]-cpuBefore["throttled_usec"])*time.Microsecond, cpuAfter["nr_throttled"]-cpuBefore["nr_throttled"], cpuAfter["nr_periods"]-cpuBefore["nr_periods"])
+	// All diagnostic producers have stopped; join its one owned worker before
+	// fixture cleanup. Its capture never holds the workload statistics mutex.
+	failureSnapshot.wait()
+	failureSnapshot.endWAL(t, walEpoch, run.ingest, run.reads, run.ingestCodes)
+	run.logCompleted(t)
+	t.Logf("BOUNDED LOCAL PROFILE: %d devices, %d seeded current objects, %d seeded historical rows, 100 facts per report; peak=%ds; %d ingest responses, %d interactive reads, %d failures", fleet, fleet*objectsPerDevice, historicalRows, peakSeconds, run.ingest, run.reads, run.failed)
+	t.Logf("admission rejected=%d, HTTP errors=%v, ingest >=1s=%d, reads >=500ms=%d >=1s=%d", run.rejectedAdmission, run.responseCodes, run.ingestSlow, run.readSlow500, run.readSlow1000)
+	t.Logf("HTTP errors by operation: ingest=%v reads=%v", run.ingestCodes, run.readCodes)
+	t.Logf("interactive failures by route=%v", run.readPathFailures)
+	if !run.abort.waitUntil(time.Now()) {
+		t.Error("load profile aborted after first HTTP failure or rejected admission; capacity is not qualified")
+		return
+	}
+	verifyDiscoveryLoadReaderAdmission(t, f, people)
+	run.requireTargets(t, readPaths, minimumOffered)
+	requireDiscoveryLoadDurable(t, f, run.acknowledged)
+	if dnsHints {
+		requireDiscoveryLoadDNSDedup(t, f, fleet, run.sent)
+	}
+	requireBoundedDiscoveryLoadResources(t, before)
+}
+
+type discoveryLoadDevice struct {
+	ID         string `json:"id"`
+	Credential string `json:"credential"`
+	Revision   int64  `json:"-"`
+	Peer       string `json:"-"`
+}
+
+type discoveryLoadCall func(d discoveryLoadDevice, path, method string, raw []byte) *httptest.ResponseRecorder
+
+type discoveryLoadJob struct {
+	index     int
+	sequence  int64
+	offered   time.Time
+	attempted time.Time
+}
+
+// Counters shared by the generator, the agent workers and the readers. The
+// mutex guards everything below it until all of them have drained.
+type discoveryLoadRun struct {
+	work                                                         chan discoveryLoadJob
+	abort                                                        *discoveryLoadAbort
+	sent                                                         int // owned by the generator
+	failureSnapshot                                              *discoveryLoadFailureSnapshot
+	activeIngest, activeReads                                    atomic.Int64
+	mutex                                                        sync.Mutex
+	acknowledged                                                 map[string]int64
+	ingest, ingestSlow, failed, reads, readSlow500, readSlow1000 int
+	rejectedAdmission                                            int
+	responseCodes, ingestCodes, readCodes                        map[int]int
+	serviceTimes, queueTimes                                     []time.Duration
+	readPathCounts, readPathSlow500, readPathSlow1000            map[string]int
+	readPathFailures                                             map[string]map[int]int
+}
+
+func newDiscoveryLoadRun() *discoveryLoadRun {
+	// Absorb a brief client scheduler pause at the 99/s spike without losing
+	// arrivals. This queue is bounded at under one second of peak traffic;
+	// latency still includes the original arrival time and must meet the SLO.
+	return &discoveryLoadRun{
+		work: make(chan discoveryLoadJob, 64), abort: newDiscoveryLoadAbort(), acknowledged: map[string]int64{},
+		responseCodes: map[int]int{}, ingestCodes: map[int]int{}, readCodes: map[int]int{},
+		readPathCounts: map[string]int{}, readPathSlow500: map[string]int{}, readPathSlow1000: map[string]int{},
+		readPathFailures: map[string]map[int]int{},
+	}
+}
+
+func startDiscoveryLoadPools(t testing.TB, f *observabilityFixture) {
+	t.Helper()
 	startup, cancelStartup := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := f.a.OpenServingPools(startup); err != nil {
 		cancelStartup()
@@ -187,16 +323,14 @@ func runDiscoveryLoadProfile(t *testing.T, fleet, objectsPerDevice int, dnsHints
 		t.Fatal("load fixture does not use the production connection budget")
 	}
 	t.Logf("RESOURCE PROFILE: CPUs=%d GOMAXPROCS=%d control_pool=%d read_pool=%d ingest_pool=%d business_slots=%d technical_slots=%d WASM_slots=4", runtime.NumCPU(), runtime.GOMAXPROCS(0), f.a.db.Config().MaxConns, f.a.readDB.Config().MaxConns, f.a.ingestDB.Config().MaxConns, businessSlots, technicalSlots)
+}
+
+func seedDiscoveryLoadFleet(t testing.TB, f *observabilityFixture, fleet int, dnsHints bool) []discoveryLoadDevice {
+	t.Helper()
 	ctx := context.Background()
-	type device struct {
-		ID         string `json:"id"`
-		Credential string `json:"credential"`
-		Revision   int64  `json:"-"`
-		Peer       string `json:"-"`
-	}
-	devices := make([]device, fleet)
+	devices := make([]discoveryLoadDevice, fleet)
 	for n := range devices {
-		devices[n] = device{ID: fmt.Sprintf("00000000-0000-4000-8000-%012d", n+1), Credential: randomToken(), Peer: fmt.Sprintf("10.%d.%d.%d:40000", (n+1)>>16, ((n+1)>>8)&255, (n+1)&255)}
+		devices[n] = discoveryLoadDevice{ID: fmt.Sprintf("00000000-0000-4000-8000-%012d", n+1), Credential: randomToken(), Peer: fmt.Sprintf("10.%d.%d.%d:40000", (n+1)>>16, ((n+1)>>8)&255, (n+1)&255)}
 	}
 	records := []map[string]string{}
 	for _, d := range devices {
@@ -214,7 +348,11 @@ func runDiscoveryLoadProfile(t *testing.T, fleet, objectsPerDevice int, dnsHints
 			t.Fatal(err)
 		}
 	}
-	callRaw := func(d device, path, method string, raw []byte) *httptest.ResponseRecorder {
+	return devices
+}
+
+func discoveryLoadHandler(f *observabilityFixture) discoveryLoadCall {
+	return func(d discoveryLoadDevice, path, method string, raw []byte) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(method, path, bytes.NewReader(raw))
 		// Model distinct socket peers. Sharing httptest's default address would
 		// measure the 6,000/minute single-peer abuse guard during preparation.
@@ -226,17 +364,11 @@ func runDiscoveryLoadProfile(t *testing.T, fleet, objectsPerDevice int, dnsHints
 		f.a.Handler().ServeHTTP(response, request)
 		return response
 	}
-	call := func(d device, path string, body any) *httptest.ResponseRecorder {
-		raw, _ := json.Marshal(body)
-		method := "POST"
-		if body == nil {
-			method = "GET"
-		}
-		return callRaw(d, path, method, raw)
-	}
-	if seed != nil {
-		seed(f)
-	}
+}
+
+func prepareDiscoveryLoadPolicies(t *testing.T, devices []discoveryLoadDevice, call func(discoveryLoadDevice, string, any) *httptest.ResponseRecorder) {
+	t.Helper()
+	fleet := len(devices)
 	// Preparation is sequential and bounded by the fleet. Artificial pacing here
 	// would add ten minutes to the five profiles before the measured arrivals.
 	for n := range devices {
@@ -260,6 +392,11 @@ func runDiscoveryLoadProfile(t *testing.T, fleet, objectsPerDevice int, dnsHints
 			t.Logf("Prepared %d/%d synthetic device identities; no agents installed", n+1, fleet)
 		}
 	}
+}
+
+func seedDiscoveryLoadInventory(t testing.TB, f *observabilityFixture, objectsPerDevice int) {
+	t.Helper()
+	ctx := context.Background()
 	for _, query := range []string{
 		`INSERT INTO discovery_entities(organization_id,device_id,scope,id,kind,sequence) SELECT $1,d.id,'endpoint','process/'||n,'process',1 FROM devices d CROSS JOIN generate_series(0,$2::integer)n WHERE d.organization_id=$1 AND d.id::text LIKE '00000000-0000-4000-8000-%'`,
 		`INSERT INTO discovery_identifications(organization_id,device_id,scope,entity_id,application_id,signature_id,signature_revision,state,evidence,sequence) SELECT $1,d.id,'endpoint','process/'||n,'openclaw','openclaw.process',1,'executed','[]',1 FROM devices d CROSS JOIN generate_series(0,$2::integer)n WHERE d.organization_id=$1 AND d.id::text LIKE '00000000-0000-4000-8000-%'`,
@@ -275,6 +412,12 @@ func runDiscoveryLoadProfile(t *testing.T, fleet, objectsPerDevice int, dnsHints
 			t.Fatal(err)
 		}
 	}
+}
+
+// Returns the seeded history volume and the interactive routes to measure.
+func discoveryLoadReadPlan(t testing.TB, f *observabilityFixture, fleet, objectsPerDevice int) (int64, []string) {
+	t.Helper()
+	ctx := context.Background()
 	historicalRows := int64(fleet * objectsPerDevice)
 	readPaths := []string{"/api/discovery/applications?limit=50"}
 	if os.Getenv("MILVAGO_DISCOVERY_HISTORY_10M") == "1" {
@@ -298,6 +441,11 @@ func runDiscoveryLoadProfile(t *testing.T, fleet, objectsPerDevice int, dnsHints
 			"/api/discovery/applications/openclaw/locations?limit=50", "/api/discovery/events?limit=50",
 			"/api/discovery/coverage?limit=50", "/api/discovery/environments?limit=50")
 	}
+	return historicalRows, readPaths
+}
+
+func warmDiscoveryLoadReads(t testing.TB, f *observabilityFixture, readPaths []string) {
+	t.Helper()
 	// Warm lazy DB/WASM/cache resources before comparing bounded resource use.
 	for _, path := range readPaths {
 		started := time.Now()
@@ -310,11 +458,9 @@ func runDiscoveryLoadProfile(t *testing.T, fleet, objectsPerDevice int, dnsHints
 			t.Fatalf("warmup failed for %s: HTTP %d, want 200", route, response.Code)
 		}
 	}
-	runtime.GC()
-	var memoryBefore runtime.MemStats
-	runtime.ReadMemStats(&memoryBefore)
-	goroutinesBefore := runtime.NumGoroutine()
-	fdBefore, _ := os.ReadDir("/proc/self/fd")
+}
+
+func discoveryLoadFacts(dnsHints bool) ([]any, []any, []any) {
 	entities := []any{}
 	matches := []any{}
 	observed := time.Now().Unix()
@@ -330,264 +476,236 @@ func runDiscoveryLoadProfile(t *testing.T, fleet, objectsPerDevice int, dnsHints
 			queries = append(queries, map[string]any{"entity_id": "host/dns", "provider": provider, "evidence": map[string]any{"fact_id": "fact/dns-" + provider, "source": "host_dns_query", "observed_at": observed, "fields": []string{"remote_host"}}})
 		}
 	}
-	reportTemplate, templateError := newDiscoveryLoadReportTemplate(entities, matches, queries)
-	if templateError != nil {
-		t.Fatal("invalid synthetic report template")
+	return entities, matches, queries
+}
+
+// One synthetic agent submission, measured from the arrival it was offered at.
+func (run *discoveryLoadRun) submit(t *testing.T, job discoveryLoadJob, d discoveryLoadDevice, callRaw discoveryLoadCall, reportTemplate discoveryLoadReportTemplate) {
+	t.Helper()
+	received := time.Now()
+	reportObserved := time.Now().Unix()
+	start := time.Now()
+	run.activeIngest.Add(1)
+	response := callRaw(d, "/v1/discovery/reports", "POST", reportTemplate.encode(d.Revision, job.sequence, reportObserved))
+	elapsed := time.Since(start)
+	run.activeIngest.Add(-1)
+	firstFailure, slowResponse := false, false
+	run.mutex.Lock()
+	run.serviceTimes = append(run.serviceTimes, elapsed)
+	run.queueTimes = append(run.queueTimes, start.Sub(job.offered))
+	run.ingest++
+	if time.Since(job.offered) >= time.Second {
+		run.ingestSlow++
+		slowResponse = true
 	}
-	type job struct {
-		index     int
-		sequence  int64
-		offered   time.Time
-		attempted time.Time
+	if response.Code != 200 {
+		run.failed++
+		run.responseCodes[response.Code]++
+		run.ingestCodes[response.Code]++
+		if run.abort.fail() {
+			firstFailure = true
+			t.Logf("first workload failure: ingest HTTP %d handler=%s offered_to_start=%s generator_attempt_lateness=%s worker_wait_after_attempt=%s report_build=%s queued_at_log=%d active_ingest_at_log=%d active_reads_at_log=%d; stop scheduling", response.Code, elapsed, start.Sub(job.offered), job.attempted.Sub(job.offered), received.Sub(job.attempted), start.Sub(received), len(run.work), run.activeIngest.Load(), run.activeReads.Load())
+		}
+	} else if job.sequence > run.acknowledged[d.ID] {
+		run.acknowledged[d.ID] = job.sequence
 	}
-	// Absorb a brief client scheduler pause at the 99/s spike without losing
-	// arrivals. This queue is bounded at under one second of peak traffic;
-	// latency still includes the original arrival time and must meet the SLO.
-	work := make(chan job, 64)
-	abort := newDiscoveryLoadAbort()
-	var workers sync.WaitGroup
-	var activeIngest, activeReads atomic.Int64
-	var mutex sync.Mutex
-	acknowledged := map[string]int64{}
-	var ingest, ingestSlow, failed, reads, readSlow500, readSlow1000 int
-	responseCodes := map[int]int{}
-	ingestCodes := map[int]int{}
-	readCodes := map[int]int{}
-	rejectedAdmission := 0
-	var serviceTimes, queueTimes []time.Duration
-	// Independent agents are concurrent clients. Four serial clients would cap
-	// the generator at 4 / handler latency before the server's own admission.
-	// Keep both the client concurrency and queue bounded; WASM remains capped at 4.
-	// At 99 arrivals/s a 200 ms handler needs at least 20 concurrent clients.
-	// Bound the generator at 32 so it does not impose its own lower throughput.
-	for n := 0; n < 32; n++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for job := range work {
-				received := time.Now()
-				d := devices[job.index]
-				reportObserved := time.Now().Unix()
-				start := time.Now()
-				activeIngest.Add(1)
-				response := callRaw(d, "/v1/discovery/reports", "POST", reportTemplate.encode(d.Revision, job.sequence, reportObserved))
-				elapsed := time.Since(start)
-				activeIngest.Add(-1)
-				firstFailure, slowResponse := false, false
-				mutex.Lock()
-				serviceTimes = append(serviceTimes, elapsed)
-				queueTimes = append(queueTimes, start.Sub(job.offered))
-				ingest++
-				if time.Since(job.offered) >= time.Second {
-					ingestSlow++
-					slowResponse = true
-				}
-				if response.Code != 200 {
-					failed++
-					responseCodes[response.Code]++
-					ingestCodes[response.Code]++
-					if abort.fail() {
-						firstFailure = true
-						t.Logf("first workload failure: ingest HTTP %d handler=%s offered_to_start=%s generator_attempt_lateness=%s worker_wait_after_attempt=%s report_build=%s queued_at_log=%d active_ingest_at_log=%d active_reads_at_log=%d; stop scheduling", response.Code, elapsed, start.Sub(job.offered), job.attempted.Sub(job.offered), received.Sub(job.attempted), start.Sub(received), len(work), activeIngest.Load(), activeReads.Load())
-					}
-				} else if job.sequence > acknowledged[d.ID] {
-					acknowledged[d.ID] = job.sequence
-				}
-				mutex.Unlock()
-				if firstFailure {
-					failureSnapshot.trigger(t, "http_failure")
-				} else if response.Code == 200 && slowResponse {
-					failureSnapshot.trigger(t, "slow_response")
-				}
-			}
-		}()
+	run.mutex.Unlock()
+	run.captureFailure(t, firstFailure, response.Code == 200 && slowResponse)
+}
+
+func (run *discoveryLoadRun) captureFailure(t *testing.T, firstFailure, slow bool) {
+	t.Helper()
+	if firstFailure {
+		run.failureSnapshot.trigger(t, "http_failure")
+	} else if slow {
+		run.failureSnapshot.trigger(t, "slow_response")
 	}
-	stop := make(chan struct{})
-	readPathCounts, readPathSlow500, readPathSlow1000 := map[string]int{}, map[string]int{}, map[string]int{}
-	readPathFailures := map[string]map[int]int{}
-	var readers sync.WaitGroup
-	people := discoveryLoadReaders(t, f, 100)
-	walEpoch := failureSnapshot.beginWAL(t, f.a.db)
-	// Each real synthetic person reads once every ten seconds; quotas stay active.
-	for n := 0; n < 10; n++ {
-		readers.Add(1)
-		go func(first int) {
-			defer readers.Done()
-			turn := first
-			personIndex := first
-			ticker := time.NewTicker(time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stop:
-					return
-				case <-abort.done:
-					return
-				case offered := <-ticker.C:
-					start := time.Now()
-					path := readPaths[turn%len(readPaths)]
-					turn++
-					person := people[personIndex]
-					personIndex = (personIndex + 10) % len(people)
-					activeReads.Add(1)
-					response := person.call("GET", path, nil, "")
-					elapsed := time.Since(start)
-					activeReads.Add(-1)
-					firstFailure := false
-					mutex.Lock()
-					reads++
-					readPathCounts[path]++
-					if elapsed >= 500*time.Millisecond {
-						readPathSlow500[path]++
-					}
-					if elapsed >= time.Second {
-						readPathSlow1000[path]++
-					}
-					if elapsed >= 500*time.Millisecond {
-						readSlow500++
-					}
-					if elapsed >= time.Second {
-						readSlow1000++
-					}
-					if response.Code != 200 {
-						failed++
-						responseCodes[response.Code]++
-						readCodes[response.Code]++
-						if readPathFailures[path] == nil {
-							readPathFailures[path] = map[int]int{}
-						}
-						readPathFailures[path][response.Code]++
-						if abort.fail() {
-							firstFailure = true
-							t.Logf("first workload failure: interactive HTTP %d route=%s elapsed=%s reader_tick_lateness=%s queued_at_log=%d active_ingest_at_log=%d active_reads_at_log=%d; stop scheduling", response.Code, path, elapsed, start.Sub(offered), len(work), activeIngest.Load(), activeReads.Load())
-						}
-					}
-					mutex.Unlock()
-					if firstFailure {
-						failureSnapshot.trigger(t, "http_failure")
-					} else if response.Code == 200 && elapsed >= time.Second {
-						failureSnapshot.trigger(t, "slow_response")
-					}
-				}
-			}
-		}(n)
+}
+
+func (run *discoveryLoadRun) read(t *testing.T, person *observabilityFixture, path string, offered time.Time) {
+	t.Helper()
+	start := time.Now()
+	run.activeReads.Add(1)
+	response := person.call("GET", path, nil, "")
+	elapsed := time.Since(start)
+	run.activeReads.Add(-1)
+	firstFailure := false
+	run.mutex.Lock()
+	run.reads++
+	run.readPathCounts[path]++
+	if elapsed >= 500*time.Millisecond {
+		run.readPathSlow500[path]++
 	}
-	sent := 0
+	if elapsed >= time.Second {
+		run.readPathSlow1000[path]++
+	}
+	if elapsed >= 500*time.Millisecond {
+		run.readSlow500++
+	}
+	if elapsed >= time.Second {
+		run.readSlow1000++
+	}
+	if response.Code != 200 {
+		run.failed++
+		run.responseCodes[response.Code]++
+		run.readCodes[response.Code]++
+		if run.readPathFailures[path] == nil {
+			run.readPathFailures[path] = map[int]int{}
+		}
+		run.readPathFailures[path][response.Code]++
+		if run.abort.fail() {
+			firstFailure = true
+			t.Logf("first workload failure: interactive HTTP %d route=%s elapsed=%s reader_tick_lateness=%s queued_at_log=%d active_ingest_at_log=%d active_reads_at_log=%d; stop scheduling", response.Code, path, elapsed, start.Sub(offered), len(run.work), run.activeIngest.Load(), run.activeReads.Load())
+		}
+	}
+	run.mutex.Unlock()
+	run.captureFailure(t, firstFailure, response.Code == 200 && elapsed >= time.Second)
+}
+
+// Each real synthetic person reads once every ten seconds; quotas stay active.
+func (run *discoveryLoadRun) readLoop(t *testing.T, first int, people []*observabilityFixture, readPaths []string, stop <-chan struct{}) {
+	t.Helper()
+	turn := first
+	personIndex := first
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-run.abort.done:
+			return
+		case offered := <-ticker.C:
+			path := readPaths[turn%len(readPaths)]
+			turn++
+			person := people[personIndex]
+			personIndex = (personIndex + 10) % len(people)
+			run.read(t, person, path, offered)
+		}
+	}
+}
+
+// Queues one arrival without blocking; a full queue is a rejected admission.
+func (run *discoveryLoadRun) offer(t *testing.T, fleet int, sequence int64, offered time.Time) {
+	t.Helper()
+	// Timestamp the enqueue attempt, not a claimed exact channel-send instant.
+	// The original offered time remains the end-to-end latency/SLO origin.
+	attempted := time.Now()
+	select {
+	case run.work <- discoveryLoadJob{index: run.sent % fleet, sequence: sequence + int64(run.sent), offered: offered, attempted: attempted}:
+		run.sent++
+	default:
+		firstFailure := false
+		run.mutex.Lock()
+		run.failed++
+		run.rejectedAdmission++
+		if run.abort.fail() {
+			firstFailure = true
+			t.Logf("first workload failure: admission rejected generator_attempt_lateness=%s queued_at_log=%d active_ingest_at_log=%d active_reads_at_log=%d; stop scheduling", attempted.Sub(offered), len(run.work), run.activeIngest.Load(), run.activeReads.Load())
+		}
+		run.mutex.Unlock()
+		if firstFailure {
+			run.failureSnapshot.trigger(t, "admission")
+		}
+	}
+}
+
+// Returns the number of arrivals the started phases were meant to offer.
+func (run *discoveryLoadRun) offerPhases(t *testing.T, fleet, peakSeconds int) int {
+	t.Helper()
 	sequence := time.Now().UnixMilli()
 	rates := []int{33, 33, 33}
 	if fleet == 10000 {
 		rates[1] = 99 // Short x3 spike, followed by recovery at the nominal rate.
 	}
 	minimumOffered := 0
-	cpuBefore := discoveryLoadCPUStats()
-	dbTiming.begin()
-	runtime.SetBlockProfileRate(1_000_000)
-	measurementStarted := time.Now()
-phases:
 	for phase, rate := range rates {
 		seconds := 20
 		if phase == 1 {
 			seconds = peakSeconds
 		}
 		phaseStarted := time.Now()
-		mutex.Lock()
-		serviceFrom, queueFrom, rejectedFrom := len(serviceTimes), len(queueTimes), rejectedAdmission
-		mutex.Unlock()
+		run.mutex.Lock()
+		serviceFrom, queueFrom, rejectedFrom := len(run.serviceTimes), len(run.queueTimes), run.rejectedAdmission
+		run.mutex.Unlock()
 		minimumOffered += rate * seconds
 		// Absolute arrival times retain every offered request when the scheduler
 		// is briefly delayed. Ticker drops would otherwise hide generator loss.
 		for arrival := 0; arrival < rate*seconds; arrival++ {
 			offered := phaseStarted.Add(time.Duration(arrival+1) * time.Second / time.Duration(rate))
-			if !abort.waitUntil(offered) {
-				break phases
+			if !run.abort.waitUntil(offered) {
+				return minimumOffered
 			}
 			if arrival > 0 && arrival%(rate*60) == 0 {
-				var sample runtime.MemStats
-				runtime.ReadMemStats(&sample)
-				fds, _ := os.ReadDir("/proc/self/fd")
-				t.Logf("resource sample phase=%d second=%d: heap=%d bytes goroutines=%d fd=%d", phase+1, arrival/rate, sample.HeapAlloc, runtime.NumGoroutine(), len(fds))
+				logDiscoveryLoadSample(t, phase, arrival/rate)
 			}
-			// Timestamp the enqueue attempt, not a claimed exact channel-send instant.
-			// The original offered time remains the end-to-end latency/SLO origin.
-			attempted := time.Now()
-			select {
-			case work <- job{index: sent % fleet, sequence: sequence + int64(sent), offered: offered, attempted: attempted}:
-				sent++
-			default:
-				firstFailure := false
-				mutex.Lock()
-				failed++
-				rejectedAdmission++
-				if abort.fail() {
-					firstFailure = true
-					t.Logf("first workload failure: admission rejected generator_attempt_lateness=%s queued_at_log=%d active_ingest_at_log=%d active_reads_at_log=%d; stop scheduling", attempted.Sub(offered), len(work), activeIngest.Load(), activeReads.Load())
-				}
-				mutex.Unlock()
-				if firstFailure {
-					failureSnapshot.trigger(t, "admission")
-				}
-			}
+			run.offer(t, fleet, sequence, offered)
 		}
-		mutex.Lock()
-		services := append([]time.Duration(nil), serviceTimes[serviceFrom:]...)
-		queues := append([]time.Duration(nil), queueTimes[queueFrom:]...)
-		rejections := rejectedAdmission - rejectedFrom
-		mutex.Unlock()
-		sort.Slice(services, func(i, j int) bool { return services[i] < services[j] })
-		sort.Slice(queues, func(i, j int) bool { return queues[i] < queues[j] })
-		if len(services) > 0 {
-			t.Logf("phase %d: offered %d/s for %s; completed %d; handler p95=%s max=%s; generator queue p95=%s max=%s; pending=%d; rejected=%d", phase+1, rate, time.Since(phaseStarted), len(services), services[(len(services)-1)*95/100], services[len(services)-1], queues[(len(queues)-1)*95/100], queues[len(queues)-1], len(work), rejections)
-		}
+		run.logPhase(t, phase, rate, phaseStarted, serviceFrom, queueFrom, rejectedFrom)
 	}
-	close(work)
-	workers.Wait()
-	close(stop)
-	readers.Wait()
-	dbTiming.end()
-	runtime.SetBlockProfileRate(0)
-	cpuAfter := discoveryLoadCPUStats()
-	quota, _ := os.ReadFile("/sys/fs/cgroup/cpu.max")
-	t.Logf("cgroup CPU: quota=%q wall=%s usage=%s throttled=%s throttled periods=%d/%d", strings.TrimSpace(string(quota)), time.Since(measurementStarted), time.Duration(cpuAfter["usage_usec"]-cpuBefore["usage_usec"])*time.Microsecond, time.Duration(cpuAfter["throttled_usec"]-cpuBefore["throttled_usec"])*time.Microsecond, cpuAfter["nr_throttled"]-cpuBefore["nr_throttled"], cpuAfter["nr_periods"]-cpuBefore["nr_periods"])
-	// All diagnostic producers have stopped; join its one owned worker before
-	// fixture cleanup. Its capture never holds the workload statistics mutex.
-	failureSnapshot.wait()
-	failureSnapshot.endWAL(t, walEpoch, ingest, reads, ingestCodes)
-	// A break out of phases skips its per-phase log. Always report completed
-	// requests after draining, including an aborted peak, without changing SLOs.
-	sort.Slice(serviceTimes, func(i, j int) bool { return serviceTimes[i] < serviceTimes[j] })
-	sort.Slice(queueTimes, func(i, j int) bool { return queueTimes[i] < queueTimes[j] })
-	if len(serviceTimes) > 0 {
-		t.Logf("all completed workload: count=%d handler p95=%s max=%s; offered-to-handler-start p95=%s max=%s; queued=%d active_ingest=%d active_reads=%d", len(serviceTimes), serviceTimes[(len(serviceTimes)-1)*95/100], serviceTimes[len(serviceTimes)-1], queueTimes[(len(queueTimes)-1)*95/100], queueTimes[len(queueTimes)-1], len(work), activeIngest.Load(), activeReads.Load())
+	return minimumOffered
+}
+
+func logDiscoveryLoadSample(t testing.TB, phase, second int) {
+	t.Helper()
+	var sample runtime.MemStats
+	runtime.ReadMemStats(&sample)
+	fds, _ := os.ReadDir("/proc/self/fd")
+	t.Logf("resource sample phase=%d second=%d: heap=%d bytes goroutines=%d fd=%d", phase+1, second, sample.HeapAlloc, runtime.NumGoroutine(), len(fds))
+}
+
+func (run *discoveryLoadRun) logPhase(t testing.TB, phase, rate int, phaseStarted time.Time, serviceFrom, queueFrom, rejectedFrom int) {
+	t.Helper()
+	run.mutex.Lock()
+	services := append([]time.Duration(nil), run.serviceTimes[serviceFrom:]...)
+	queues := append([]time.Duration(nil), run.queueTimes[queueFrom:]...)
+	rejections := run.rejectedAdmission - rejectedFrom
+	run.mutex.Unlock()
+	sort.Slice(services, func(i, j int) bool { return services[i] < services[j] })
+	sort.Slice(queues, func(i, j int) bool { return queues[i] < queues[j] })
+	if len(services) > 0 {
+		t.Logf("phase %d: offered %d/s for %s; completed %d; handler p95=%s max=%s; generator queue p95=%s max=%s; pending=%d; rejected=%d", phase+1, rate, time.Since(phaseStarted), len(services), services[(len(services)-1)*95/100], services[len(services)-1], queues[(len(queues)-1)*95/100], queues[len(queues)-1], len(run.work), rejections)
 	}
-	t.Logf("BOUNDED LOCAL PROFILE: %d devices, %d seeded current objects, %d seeded historical rows, 100 facts per report; peak=%ds; %d ingest responses, %d interactive reads, %d failures", fleet, fleet*objectsPerDevice, historicalRows, peakSeconds, ingest, reads, failed)
-	t.Logf("admission rejected=%d, HTTP errors=%v, ingest >=1s=%d, reads >=500ms=%d >=1s=%d", rejectedAdmission, responseCodes, ingestSlow, readSlow500, readSlow1000)
-	t.Logf("HTTP errors by operation: ingest=%v reads=%v", ingestCodes, readCodes)
-	t.Logf("interactive failures by route=%v", readPathFailures)
-	if !abort.waitUntil(time.Now()) {
-		t.Error("load profile aborted after first HTTP failure or rejected admission; capacity is not qualified")
-		return
+}
+
+// A break out of phases skips its per-phase log. Always report completed
+// requests after draining, including an aborted peak, without changing SLOs.
+func (run *discoveryLoadRun) logCompleted(t testing.TB) {
+	t.Helper()
+	sort.Slice(run.serviceTimes, func(i, j int) bool { return run.serviceTimes[i] < run.serviceTimes[j] })
+	sort.Slice(run.queueTimes, func(i, j int) bool { return run.queueTimes[i] < run.queueTimes[j] })
+	if len(run.serviceTimes) > 0 {
+		t.Logf("all completed workload: count=%d handler p95=%s max=%s; offered-to-handler-start p95=%s max=%s; queued=%d active_ingest=%d active_reads=%d", len(run.serviceTimes), run.serviceTimes[(len(run.serviceTimes)-1)*95/100], run.serviceTimes[len(run.serviceTimes)-1], run.queueTimes[(len(run.queueTimes)-1)*95/100], run.queueTimes[len(run.queueTimes)-1], len(run.work), run.activeIngest.Load(), run.activeReads.Load())
 	}
-	verifyDiscoveryLoadReaderAdmission(t, f, people)
-	t.Logf("interactive route counts=%v slow500ms=%v slow1s=%v", readPathCounts, readPathSlow500, readPathSlow1000)
+}
+
+func (run *discoveryLoadRun) requireTargets(t testing.TB, readPaths []string, minimumOffered int) {
+	t.Helper()
+	t.Logf("interactive route counts=%v slow500ms=%v slow1s=%v", run.readPathCounts, run.readPathSlow500, run.readPathSlow1000)
 	for _, path := range readPaths {
-		count := readPathCounts[path]
-		if count == 0 || readPathSlow500[path]*100 > count*5 || readPathSlow1000[path]*100 > count {
-			t.Errorf("interactive route latency target failed: %s count=%d slow500ms=%d slow1s=%d", path, count, readPathSlow500[path], readPathSlow1000[path])
+		count := run.readPathCounts[path]
+		if count == 0 || run.readPathSlow500[path]*100 > count*5 || run.readPathSlow1000[path]*100 > count {
+			t.Errorf("interactive route latency target failed: %s count=%d slow500ms=%d slow1s=%d", path, count, run.readPathSlow500[path], run.readPathSlow1000[path])
 		}
 	}
 
-	if failed != 0 {
-		t.Errorf("load smoke lost admission or returned errors: %d", failed)
+	if run.failed != 0 {
+		t.Errorf("load smoke lost admission or returned errors: %d", run.failed)
 	}
-	if ingest < minimumOffered-80 {
-		t.Errorf("offered nominal rate was not maintained: %d requests", ingest)
+	if run.ingest < minimumOffered-80 {
+		t.Errorf("offered nominal rate was not maintained: %d requests", run.ingest)
 	}
-	if ingestSlow*100 > ingest*5 {
-		t.Errorf("ingest p95 exceeded one second: %d/%d", ingestSlow, ingest)
+	if run.ingestSlow*100 > run.ingest*5 {
+		t.Errorf("ingest p95 exceeded one second: %d/%d", run.ingestSlow, run.ingest)
 	}
-	if reads == 0 || readSlow500*100 > reads*5 || readSlow1000*100 > reads {
-		t.Errorf("interactive latency targets failed: >=500ms %d, >=1s %d, total %d", readSlow500, readSlow1000, reads)
+	if run.reads == 0 || run.readSlow500*100 > run.reads*5 || run.readSlow1000*100 > run.reads {
+		t.Errorf("interactive latency targets failed: >=500ms %d, >=1s %d, total %d", run.readSlow500, run.readSlow1000, run.reads)
 	}
+}
+
+func requireDiscoveryLoadDurable(t testing.TB, f *observabilityFixture, acknowledged map[string]int64) {
+	t.Helper()
+	ctx := context.Background()
 	rows, err := f.admin.Query(ctx, `SELECT device_id::text,sequence,finalized FROM discovery_scans WHERE organization_id=$1`, f.org)
 	if err != nil {
 		t.Fatal(err)
@@ -614,21 +732,38 @@ phases:
 		t.Fatal("acknowledged device scans are missing", len(acknowledged))
 	}
 	rows.Close()
-	if dnsHints {
-		var queries, contacts int
-		if err := f.admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM discovery_events WHERE organization_id=$1 AND kind='provider_domain_queried'),(SELECT count(*) FROM discovery_communications WHERE organization_id=$1)`, f.org).Scan(&queries, &contacts); err != nil || queries != 4*min(fleet, sent) || contacts != 0 {
-			t.Fatal("DNS load deduplication/contact separation", queries, contacts, err)
-		}
-		t.Logf("DNS load: %d daily provider hints retained; repeated requests created no contacts", queries)
+}
+
+func requireDiscoveryLoadDNSDedup(t testing.TB, f *observabilityFixture, fleet, sent int) {
+	t.Helper()
+	ctx := context.Background()
+	var queries, contacts int
+	if err := f.admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM discovery_events WHERE organization_id=$1 AND kind='provider_domain_queried'),(SELECT count(*) FROM discovery_communications WHERE organization_id=$1)`, f.org).Scan(&queries, &contacts); err != nil || queries != 4*min(fleet, sent) || contacts != 0 {
+		t.Fatal("DNS load deduplication/contact separation", queries, contacts, err)
 	}
-	// This is a short regression bound, not a proof of long-term leak freedom.
+	t.Logf("DNS load: %d daily provider hints retained; repeated requests created no contacts", queries)
+}
+
+type discoveryLoadResources struct {
+	heap            uint64
+	goroutines, fds int
+}
+
+func sampleDiscoveryLoadResources() discoveryLoadResources {
 	runtime.GC()
-	var memoryAfter runtime.MemStats
-	runtime.ReadMemStats(&memoryAfter)
-	fdAfter, _ := os.ReadDir("/proc/self/fd")
-	goroutinesAfter := runtime.NumGoroutine()
-	t.Logf("short resource sample: live heap %d -> %d bytes; goroutines %d -> %d; FD %d -> %d", memoryBefore.HeapAlloc, memoryAfter.HeapAlloc, goroutinesBefore, goroutinesAfter, len(fdBefore), len(fdAfter))
-	if memoryAfter.HeapAlloc > memoryBefore.HeapAlloc+128*1024*1024 || goroutinesAfter > goroutinesBefore+32 || len(fdAfter) > len(fdBefore)+32 {
+	var memory runtime.MemStats
+	runtime.ReadMemStats(&memory)
+	goroutines := runtime.NumGoroutine()
+	fds, _ := os.ReadDir("/proc/self/fd")
+	return discoveryLoadResources{heap: memory.HeapAlloc, goroutines: goroutines, fds: len(fds)}
+}
+
+// This is a short regression bound, not a proof of long-term leak freedom.
+func requireBoundedDiscoveryLoadResources(t testing.TB, before discoveryLoadResources) {
+	t.Helper()
+	after := sampleDiscoveryLoadResources()
+	t.Logf("short resource sample: live heap %d -> %d bytes; goroutines %d -> %d; FD %d -> %d", before.heap, after.heap, before.goroutines, after.goroutines, before.fds, after.fds)
+	if after.heap > before.heap+128*1024*1024 || after.goroutines > before.goroutines+32 || after.fds > before.fds+32 {
 		t.Fatal("short load exceeded bounded retained resources")
 	}
 }

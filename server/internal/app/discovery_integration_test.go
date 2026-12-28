@@ -50,21 +50,8 @@ func discoveryIngestionPagesConsentAndVMEvidence(t *testing.T, history bool) {
 	}
 	signed := call("GET", "/v1/discovery/policy", nil)
 	requireHTTP(t, signed, 200)
-	var envelope map[string]string
-	if json.Unmarshal(signed.Body.Bytes(), &envelope) != nil {
-		t.Fatal("invalid policy envelope")
-	}
-	payload, _ := base64.StdEncoding.DecodeString(envelope["payload"])
-	signature, _ := base64.StdEncoding.DecodeString(envelope["signature"])
-	if !ed25519.Verify(f.a.policyKey(f.org).Public().(ed25519.PublicKey), payload, signature) {
-		t.Fatal("discovery policy signature is invalid")
-	}
-	var delivered struct {
-		Revision int64 `json:"revision"`
-	}
-	if json.Unmarshal(payload, &delivered) != nil || delivered.Revision <= 0 {
-		t.Fatal("missing discovery authorization revision")
-	}
+	envelope, delivered := requireSignedDiscoveryPolicy(t, f, signed)
+	var payload []byte
 	now := time.Now().Unix()
 	base := map[string]any{"version": 1, "catalog_revision": discoveryFixtureCatalogRevision, "settings_revision": delivered.Revision, "run_id": nil, "scope": "endpoint", "sequence": 100, "page": 0, "pages": 2, "observed_at": now, "complete": true, "coverage": []any{}, "relations": []any{}}
 	base["entities"] = []any{map[string]string{"id": "process/1/start-1", "kind": "process"}}
@@ -89,13 +76,7 @@ func discoveryIngestionPagesConsentAndVMEvidence(t *testing.T, history bool) {
 	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM discovery_entities WHERE id='process/old'`).Scan(&old); err != nil || old != 0 {
 		t.Fatal("complete snapshot did not retire old entities", old, err)
 	}
-	var identified, communications int
-	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM discovery_identifications WHERE entity_id='vm/hidden'`).Scan(&identified); err != nil || identified != 0 {
-		t.Fatal("network-only VM became an application", identified, err)
-	}
-	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM discovery_communications WHERE entity_id='vm/hidden' AND provider='openai'`).Scan(&communications); err != nil || communications != 1 {
-		t.Fatal("VM communication missing", communications, err)
-	}
+	requireDiscoveryNetworkOnlyVM(t, f)
 	requireHTTP(t, f.call("GET", "/api/discovery/applications", nil, ""), 200)
 	requireHTTP(t, f.call("GET", "/api/discovery/environments", nil, ""), 200)
 	environment := f.call("GET", "/api/discovery/environments/vm%2Fhidden?device_id="+device+"&scope=endpoint", nil, "")
@@ -104,11 +85,7 @@ func discoveryIngestionPagesConsentAndVMEvidence(t *testing.T, history bool) {
 		t.Fatal("environment display metadata was not retained")
 	}
 	if history {
-		var total, stamped int
-		if err := f.admin.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE admitted_xid>'3'::xid8)
- FROM public.discovery_events WHERE organization_id=$1 AND device_id=$2`, f.org, device).Scan(&total, &stamped); err != nil || total != 2 || stamped != total {
-			t.Fatal("real report ingress lost idempotency or top-level XID", total, stamped, err)
-		}
+		requireDiscoveryHistoryAdmission(t, f, device)
 	}
 	historyView := f.call("GET", "/api/discovery/events", nil, "")
 	requireHTTP(t, historyView, 200)
@@ -170,27 +147,7 @@ func TestDiscoveryEnvironmentScopeAndRelationshipPagination(t *testing.T) {
 	cursor := ""
 	seen := map[string]bool{}
 	for page := 0; page < 3; page++ {
-		response := f.call("GET", path+"&scope=first&limit=50&cursor="+cursor, nil, "")
-		requireHTTP(t, response, 200)
-		var body struct {
-			Relations []struct {
-				To string `json:"to"`
-			} `json:"relations"`
-			Next string `json:"relations_next_cursor"`
-		}
-		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-			t.Fatal(err)
-		}
-		if len(body.Relations) > 50 {
-			t.Fatal("unbounded relationship page")
-		}
-		for _, row := range body.Relations {
-			if seen[row.To] {
-				t.Fatal("duplicate relationship across cursor pages")
-			}
-			seen[row.To] = true
-		}
-		cursor = body.Next
+		cursor = readDiscoveryRelationPage(t, f, path, cursor, seen)
 		if (page < 2) != (cursor != "") {
 			t.Fatal("incorrect relationship continuation")
 		}
@@ -261,4 +218,73 @@ func TestDiscoverySensitiveChangesRequireFreshMFAAndKeepAuditReason(t *testing.T
 	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM audit WHERE organization_id=$1 AND action='discovery.catalog.publish' AND details->>'reason'='Synthetic catalogue publication' AND (details->>'revision')::bigint>0`, f.org).Scan(&count); err != nil || count != 1 {
 		t.Fatal("publication reason/revision not audited", count, err)
 	}
+}
+
+type discoveryDeliveredRevision struct {
+	Revision int64 `json:"revision"`
+}
+
+func requireSignedDiscoveryPolicy(t testing.TB, f *observabilityFixture, signed *httptest.ResponseRecorder) (map[string]string, discoveryDeliveredRevision) {
+	t.Helper()
+	var envelope map[string]string
+	if json.Unmarshal(signed.Body.Bytes(), &envelope) != nil {
+		t.Fatal("invalid policy envelope")
+	}
+	payload, _ := base64.StdEncoding.DecodeString(envelope["payload"])
+	signature, _ := base64.StdEncoding.DecodeString(envelope["signature"])
+	if !ed25519.Verify(f.a.policyKey(f.org).Public().(ed25519.PublicKey), payload, signature) {
+		t.Fatal("discovery policy signature is invalid")
+	}
+	var delivered discoveryDeliveredRevision
+	if json.Unmarshal(payload, &delivered) != nil || delivered.Revision <= 0 {
+		t.Fatal("missing discovery authorization revision")
+	}
+	return envelope, delivered
+}
+
+func requireDiscoveryNetworkOnlyVM(t testing.TB, f *observabilityFixture) {
+	t.Helper()
+	ctx := context.Background()
+	var identified, communications int
+	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM discovery_identifications WHERE entity_id='vm/hidden'`).Scan(&identified); err != nil || identified != 0 {
+		t.Fatal("network-only VM became an application", identified, err)
+	}
+	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM discovery_communications WHERE entity_id='vm/hidden' AND provider='openai'`).Scan(&communications); err != nil || communications != 1 {
+		t.Fatal("VM communication missing", communications, err)
+	}
+}
+
+func requireDiscoveryHistoryAdmission(t testing.TB, f *observabilityFixture, device string) {
+	t.Helper()
+	ctx := context.Background()
+	var total, stamped int
+	if err := f.admin.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE admitted_xid>'3'::xid8)
+ FROM public.discovery_events WHERE organization_id=$1 AND device_id=$2`, f.org, device).Scan(&total, &stamped); err != nil || total != 2 || stamped != total {
+		t.Fatal("real report ingress lost idempotency or top-level XID", total, stamped, err)
+	}
+}
+
+func readDiscoveryRelationPage(t *testing.T, f *observabilityFixture, path, cursor string, seen map[string]bool) string {
+	t.Helper()
+	response := f.call("GET", path+"&scope=first&limit=50&cursor="+cursor, nil, "")
+	requireHTTP(t, response, 200)
+	var body struct {
+		Relations []struct {
+			To string `json:"to"`
+		} `json:"relations"`
+		Next string `json:"relations_next_cursor"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Relations) > 50 {
+		t.Fatal("unbounded relationship page")
+	}
+	for _, row := range body.Relations {
+		if seen[row.To] {
+			t.Fatal("duplicate relationship across cursor pages")
+		}
+		seen[row.To] = true
+	}
+	return body.Next
 }

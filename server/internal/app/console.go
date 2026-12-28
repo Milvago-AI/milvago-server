@@ -392,6 +392,57 @@ func (a *App) updateInstanceSettings(r *http.Request, tx pgx.Tx, s *Session, bod
 	return state, nil
 }
 
+// retentionDays returns the event retention to store, once this session is allowed to
+// make the requested retention changes and their values are valid.
+func (body settingsUpdate) retentionDays(s *Session, currentDays, currentAuditDays int) (int, error) {
+	days := currentDays
+	if body.Days != nil {
+		days = *body.Days
+	}
+	if !hasPermission(s.Permissions, "retention.manage") && (days != currentDays || body.AuditDays != nil && *body.AuditDays != currentAuditDays) {
+		return 0, forbidden()
+	}
+	if len(body.Name) < 1 || len(body.Name) > 120 || days < 1 || days > maxDataRetentionDays {
+		return 0, bad("Name must contain 1 to 120 characters and retention must be between 1 and 1095 days.")
+	}
+	if body.AuditDays != nil && (*body.AuditDays < 730 || *body.AuditDays > maxDataRetentionDays) {
+		return 0, bad("Audit retention must be between 730 and 1095 days.")
+	}
+	return days, nil
+}
+
+type retentionPeriods struct{ events, audit int }
+
+func (a *App) guardRetentionChange(r *http.Request, tx pgx.Tx, s *Session, current, next retentionPeriods) error {
+	if next.events != current.events && next.events > 180 {
+		p, e := a.readPrivacy(r.Context(), tx, s.OrganizationID)
+		if e != nil {
+			return e
+		}
+		if len(strings.TrimSpace(p.Config.Justification)) < 8 {
+			return bad("Retention exceeding 180 days requires justification.")
+		}
+	}
+	// Shortening retention deletes history within the hour, prompts retained with it
+	// by cascade: the same irreversible deletion the content purge guards with a fresh
+	// second factor, so it gets the same guard here (audit of 2026-09-24).
+	if next.events < current.events || next.audit < current.audit {
+		return a.requireFreshPerson(r, tx, s)
+	}
+	return nil
+}
+
+func (a *App) commitSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	if a.recoveryJournal == nil {
+		return tx.Commit(r.Context())
+	}
+	if err := a.recoveryJournal.commitRetentionFloor(r.Context(), tx, s.OrganizationID, "business"); err != nil {
+		w.Header().Set("Retry-After", "2")
+		return apiError{503, "recovery_journal_unavailable", "Retention change could not be confirmed. Refresh before retrying."}
+	}
+	return nil
+}
+
 func (a *App) putSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	if !hasPermission(s.Permissions, permSettingsManage) && !hasPermission(s.Permissions, "retention.manage") && !hasPermission(s.Permissions, permOrganizationsManage) {
 		return forbidden()
@@ -410,18 +461,9 @@ func (a *App) putSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 		return e
 	}
 
-	days := currentDays
-	if body.Days != nil {
-		days = *body.Days
-	}
-	if !hasPermission(s.Permissions, "retention.manage") && (days != currentDays || body.AuditDays != nil && *body.AuditDays != currentAuditDays) {
-		return forbidden()
-	}
-	if len(body.Name) < 1 || len(body.Name) > 120 || days < 1 || days > maxDataRetentionDays {
-		return bad("Name must contain 1 to 120 characters and retention must be between 1 and 1095 days.")
-	}
-	if body.AuditDays != nil && (*body.AuditDays < 730 || *body.AuditDays > maxDataRetentionDays) {
-		return bad("Audit retention must be between 730 and 1095 days.")
+	days, e := body.retentionDays(s, currentDays, currentAuditDays)
+	if e != nil {
+		return e
 	}
 	// Renaming the organization requires organizations.manage (owner); admins with
 	// settings.manage may change retention but not the organization name.
@@ -439,25 +481,11 @@ func (a *App) putSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	if _, e := tx.Exec(r.Context(), `UPDATE organizations SET name=$1 WHERE id=$2`, body.Name, s.OrganizationID); e != nil {
 		return e
 	}
-	if days != currentDays && days > 180 {
-		p, e := a.readPrivacy(r.Context(), tx, s.OrganizationID)
-		if e != nil {
-			return e
-		}
-		if len(strings.TrimSpace(p.Config.Justification)) < 8 {
-			return bad("Retention exceeding 180 days requires justification.")
-		}
-	}
-	// Shortening retention deletes history within the hour, prompts retained with it
-	// by cascade: the same irreversible deletion the content purge guards with a fresh
-	// second factor, so it gets the same guard here (audit of 2026-09-24).
 	if body.AuditDays == nil {
 		body.AuditDays = &currentAuditDays
 	}
-	if days < currentDays || *body.AuditDays < currentAuditDays {
-		if e := a.requireFreshPerson(r, tx, s); e != nil {
-			return e
-		}
+	if e := a.guardRetentionChange(r, tx, s, retentionPeriods{currentDays, currentAuditDays}, retentionPeriods{days, *body.AuditDays}); e != nil {
+		return e
 	}
 	if _, e := tx.Exec(r.Context(), `UPDATE settings SET retention_days=$1,audit_retention_days=$3 WHERE organization_id=$2`, days, s.OrganizationID, *body.AuditDays); e != nil {
 		return e
@@ -465,12 +493,7 @@ func (a *App) putSettings(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *
 	if e := audit(r.Context(), tx, s.OrganizationID, s.UserID, "settings.update", s.OrganizationID); e != nil {
 		return e
 	}
-	if a.recoveryJournal != nil {
-		if err := a.recoveryJournal.commitRetentionFloor(r.Context(), tx, s.OrganizationID, "business"); err != nil {
-			w.Header().Set("Retry-After", "2")
-			return apiError{503, "recovery_journal_unavailable", "Retention change could not be confirmed. Refresh before retrying."}
-		}
-	} else if e := tx.Commit(r.Context()); e != nil {
+	if e := a.commitSettings(w, r, tx, s); e != nil {
 		return e
 	}
 	response := map[string]any{"name": body.Name, "event_retention_days": days, "audit_retention_days": *body.AuditDays, "public_url": instance.URL, "public_url_confirmed": instance.Confirmed, "public_url_editable": instance.Editable, "default_language": instance.Language, "default_language_editable": instance.Editable}

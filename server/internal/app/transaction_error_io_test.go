@@ -82,6 +82,56 @@ func TestUpdateArtifactErrorsReleaseOwnedResourcesBeforeIO(t *testing.T) {
 			t.Fatal("missing artifact changed its error")
 		}
 	})
+	sha := publishArtifactOffer(t, f, directory)
+	t.Run("download_slots_busy", func(t *testing.T) {
+		if len(artifactSlots) != 0 {
+			t.Fatal("artifact fixture requires initially unused global slots")
+		}
+		reserved := holdArtifactSlots(t)
+		response := call(t, sha, func() {
+			if _, owned := artifactHolders.Load(device); owned {
+				t.Fatal("busy artifact response retained its own device holder during I/O")
+			}
+			if len(artifactSlots) != reserved {
+				t.Fatal("busy response released another request's artifact slot")
+			}
+		})
+		requireHTTP(t, response, http.StatusServiceUnavailable)
+		if !strings.Contains(response.Body.String(), `"download_busy"`) || !strings.Contains(response.Body.String(), "Try the release download again shortly.") {
+			t.Fatal("busy artifact changed its retryable error")
+		}
+	})
+}
+
+// Takes every global download slot and gives them back when the calling test ends.
+func holdArtifactSlots(t *testing.T) int {
+	t.Helper()
+	reserved := 0
+	t.Cleanup(func() {
+		for reserved > 0 {
+			select {
+			case <-artifactSlots:
+				reserved--
+			default:
+				t.Error("fixture's reserved artifact slots disappeared")
+				return
+			}
+		}
+	})
+	for reserved < cap(artifactSlots) {
+		select {
+		case artifactSlots <- struct{}{}:
+			reserved++
+		default:
+			t.Fatal("could not reserve the fixture's artifact slots")
+		}
+	}
+	return reserved
+}
+
+// Enables updates and writes a signed Linux offer with its artifact; returns the digest.
+func publishArtifactOffer(t *testing.T, f *observabilityFixture, directory string) string {
+	t.Helper()
 	config := defaultShadowConfig()
 	config.Operations.Updates.Enabled = true
 	config.Operations.Updates.Percentage = 100
@@ -107,41 +157,5 @@ func TestUpdateArtifactErrorsReleaseOwnedResourcesBeforeIO(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeReadOnlyResponseFixture(t, directory, "community-linux-update.json", signedEnvelope{Payload: base64.StdEncoding.EncodeToString(payload), Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(key, payload))})
-	t.Run("download_slots_busy", func(t *testing.T) {
-		if len(artifactSlots) != 0 {
-			t.Fatal("artifact fixture requires initially unused global slots")
-		}
-		reserved := 0
-		defer func() {
-			for reserved > 0 {
-				select {
-				case <-artifactSlots:
-					reserved--
-				default:
-					t.Error("fixture's reserved artifact slots disappeared")
-					return
-				}
-			}
-		}()
-		for reserved < cap(artifactSlots) {
-			select {
-			case artifactSlots <- struct{}{}:
-				reserved++
-			default:
-				t.Fatal("could not reserve the fixture's artifact slots")
-			}
-		}
-		response := call(t, sha, func() {
-			if _, owned := artifactHolders.Load(device); owned {
-				t.Fatal("busy artifact response retained its own device holder during I/O")
-			}
-			if len(artifactSlots) != reserved {
-				t.Fatal("busy response released another request's artifact slot")
-			}
-		})
-		requireHTTP(t, response, http.StatusServiceUnavailable)
-		if !strings.Contains(response.Body.String(), `"download_busy"`) || !strings.Contains(response.Body.String(), "Try the release download again shortly.") {
-			t.Fatal("busy artifact changed its retryable error")
-		}
-	})
+	return sha
 }

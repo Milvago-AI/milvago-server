@@ -2,7 +2,7 @@ package app
 
 import (
 	"context"
-	_ "embed"
+	_ "embed" // Required by the go:embed directives.
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -20,6 +20,8 @@ const (
 	permDiscoveryManage        = "discovery.manage"
 	permDiscoveryCatalogManage = "discovery.catalog.manage"
 	permDiscoveryRun           = "discovery.run"
+
+	msgInvalidApplication = "Invalid application."
 )
 
 //go:embed discovery_migration.sql
@@ -176,15 +178,15 @@ func discoveryPage(r *http.Request) (int, []string, error) {
 	cursor := []string{}
 	if raw := r.URL.Query().Get("cursor"); raw != "" {
 		if len(raw) > 1024 {
-			return 0, nil, bad("Invalid cursor.")
+			return 0, nil, bad(msgInvalidCursor)
 		}
 		bytes, err := base64.RawURLEncoding.DecodeString(raw)
 		if err != nil || json.Unmarshal(bytes, &cursor) != nil || len(cursor) > 4 {
-			return 0, nil, bad("Invalid cursor.")
+			return 0, nil, bad(msgInvalidCursor)
 		}
 		for _, part := range cursor {
 			if len(part) > 200 {
-				return 0, nil, bad("Invalid cursor.")
+				return 0, nil, bad(msgInvalidCursor)
 			}
 		}
 	}
@@ -247,7 +249,7 @@ func (a *App) discoveryApplication(w http.ResponseWriter, r *http.Request, tx pg
 	}
 	id := r.PathValue("id")
 	if !discoveryID(id) {
-		return bad("Invalid application.")
+		return bad(msgInvalidApplication)
 	}
 	var count int
 	var status string
@@ -273,7 +275,7 @@ func (a *App) discoveryInstances(w http.ResponseWriter, r *http.Request, tx pgx.
 	}
 	id := r.PathValue("id")
 	if !discoveryID(id) {
-		return bad("Invalid application.")
+		return bad(msgInvalidApplication)
 	}
 	limit, cursor, err := discoveryPage(r)
 	if err != nil {
@@ -335,7 +337,7 @@ func (a *App) discoveryReview(w http.ResponseWriter, r *http.Request, tx pgx.Tx,
 	}
 	id := r.PathValue("id")
 	if !discoveryID(id) {
-		return bad("Invalid application.")
+		return bad(msgInvalidApplication)
 	}
 	var body struct {
 		Status string `json:"status"`

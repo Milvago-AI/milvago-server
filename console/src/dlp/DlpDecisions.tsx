@@ -13,9 +13,15 @@ export function DlpTraceView({trace, compact=false,device}:Readonly<{trace?:DlpT
 }
 function IconShield(){return <span aria-hidden="true">◈</span>;}
 
+function decisionTone(decision: DlpDecision) {
+  if (decision.outcome.includes('blocked')) return 'danger';
+  return decision.mode === 'simulation' ? 'warning' : 'neutral';
+}
+
 export function DlpDecisionList({ decisions, manage = false, device }: Readonly<{ decisions: DlpDecision[]; manage?: boolean;device?:string }>) {
   const t = useText();
   const outcome = (value:string)=>dlpOutcome(t,value);
-  return <div className="dlp-decision-list">{decisions.map(decision => <article className="dlp-decision" key={`${decision.rule_id}:${decision.rule_revision}`}><div><strong>{decision.rule_name}</strong><Badge tone={decision.outcome.includes('blocked') ? 'danger' : decision.mode === 'simulation' ? 'warning' : 'neutral'}>{outcome(decision.outcome)}</Badge></div><code className="cell-detail" aria-label={t('dlpRuleIdentifier')}>{decision.rule_id}</code><p>{t('dlpRuleRevision', [decision.rule_revision])} · {t(decision.mode==='simulation'?'dlpSimulation':'dlpActive')} · {dlpAction(t,decision.consequence)} · {t('dlpOccurrenceCount', [decision.occurrences])}</p><small>{t('dlpConditionState')} : {dlpTruth(t,decision.condition)} · {t('dlpScopeState')} : {dlpTruth(t,decision.scope)}</small>{manage && <a className="button ghost small" href={`#dlp?${device?`device=${encodeURIComponent(device)}&`:''}rule=${encodeURIComponent(decision.rule_id)}`}>{t('dlpOpenRule')}</a>}</article>)}</div>;
+  const onDevice = device?`device=${encodeURIComponent(device)}&`:'';
+  return <div className="dlp-decision-list">{decisions.map(decision => <article className="dlp-decision" key={`${decision.rule_id}:${decision.rule_revision}`}><div><strong>{decision.rule_name}</strong><Badge tone={decisionTone(decision)}>{outcome(decision.outcome)}</Badge></div><code className="cell-detail" aria-label={t('dlpRuleIdentifier')}>{decision.rule_id}</code><p>{t('dlpRuleRevision', [decision.rule_revision])} · {t(decision.mode==='simulation'?'dlpSimulation':'dlpActive')} · {dlpAction(t,decision.consequence)} · {t('dlpOccurrenceCount', [decision.occurrences])}</p><small>{t('dlpConditionState')} : {dlpTruth(t,decision.condition)} · {t('dlpScopeState')} : {dlpTruth(t,decision.scope)}</small>{manage && <a className="button ghost small" href={`#dlp?${onDevice}rule=${encodeURIComponent(decision.rule_id)}`}>{t('dlpOpenRule')}</a>}</article>)}</div>;
 }
 

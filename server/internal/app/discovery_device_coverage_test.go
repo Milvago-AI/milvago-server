@@ -22,47 +22,11 @@ func TestDiscoveryDeviceCoverageFiltersBeforePaginationAndRetainsUnknownVisibili
 			t.Fatal(err)
 		}
 	}
-	type row struct {
-		Device   string `json:"device_id"`
-		Adapter  string `json:"adapter"`
-		Status   string `json:"status"`
-		Reason   string `json:"reason"`
-		Complete bool   `json:"complete"`
-	}
-	read := func(device, cursor string) ([]row, string) {
+	read := func(device, cursor string) ([]discoveryCoverageRow, string) {
 		t.Helper()
-		response := f.call("GET", "/api/discovery/coverage?limit=1&device_id="+url.QueryEscape(device)+"&cursor="+url.QueryEscape(cursor), nil, "")
-		requireHTTP(t, response, 200)
-		var page struct {
-			Items []row  `json:"items"`
-			Next  string `json:"next_cursor"`
-		}
-		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
-			t.Fatal(err)
-		}
-		for _, item := range page.Items {
-			if item.Device != strings.ToLower(device) || item.Status != "unavailable" || item.Complete {
-				t.Fatalf("coverage escaped its device or invented visibility: %+v", item)
-			}
-		}
-		return page.Items, page.Next
+		return readDiscoveryCoverage(t, f, device, cursor)
 	}
-	first, cursor := read(strings.ToUpper(ids[2]), "")
-	if len(first) != 1 || first[0].Adapter != "guest-tools" || cursor == "" {
-		t.Fatal("filter was applied after pagination", first, cursor)
-	}
-	second, end := read(ids[2], cursor)
-	if len(second) != 1 || second[0].Adapter != "network" || end != "" {
-		t.Fatal("filtered page lost its source", second, end)
-	}
-	missing, end := read(ids[0], "")
-	if len(missing) != 1 || missing[0].Reason != "source_coverage_missing" || end != "" {
-		t.Fatal("missing reports must remain explicit", missing, end)
-	}
-	unknown, end := read("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "")
-	if len(unknown) != 0 || end != "" {
-		t.Fatal("unknown device returned another device's coverage")
-	}
+	cursor := requireDiscoveryCoveragePages(t, f, ids)
 	var foreignOrg string
 	foreignDevice := "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 	if err := f.admin.QueryRow(ctx, `INSERT INTO organizations(name,parent_id) VALUES('Synthetic foreign coverage',$1) RETURNING id`, f.org).Scan(&foreignOrg); err != nil {
@@ -92,4 +56,56 @@ func TestDiscoveryDeviceCoverageFiltersBeforePaginationAndRetainsUnknownVisibili
 		t.Fatal(err)
 	}
 	requireHTTP(t, f.call("GET", "/api/discovery/coverage?device_id="+ids[2], nil, ""), 403)
+}
+
+type discoveryCoverageRow struct {
+	Device   string `json:"device_id"`
+	Adapter  string `json:"adapter"`
+	Status   string `json:"status"`
+	Reason   string `json:"reason"`
+	Complete bool   `json:"complete"`
+}
+
+func readDiscoveryCoverage(t *testing.T, f *observabilityFixture, device, cursor string) ([]discoveryCoverageRow, string) {
+	t.Helper()
+	response := f.call("GET", "/api/discovery/coverage?limit=1&device_id="+url.QueryEscape(device)+"&cursor="+url.QueryEscape(cursor), nil, "")
+	requireHTTP(t, response, 200)
+	var page struct {
+		Items []discoveryCoverageRow `json:"items"`
+		Next  string                 `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range page.Items {
+		if item.Device != strings.ToLower(device) || item.Status != "unavailable" || item.Complete {
+			t.Fatalf("coverage escaped its device or invented visibility: %+v", item)
+		}
+	}
+	return page.Items, page.Next
+}
+
+func requireDiscoveryCoveragePages(t *testing.T, f *observabilityFixture, ids []string) string {
+	t.Helper()
+	read := func(device, cursor string) ([]discoveryCoverageRow, string) {
+		t.Helper()
+		return readDiscoveryCoverage(t, f, device, cursor)
+	}
+	first, cursor := read(strings.ToUpper(ids[2]), "")
+	if len(first) != 1 || first[0].Adapter != "guest-tools" || cursor == "" {
+		t.Fatal("filter was applied after pagination", first, cursor)
+	}
+	second, end := read(ids[2], cursor)
+	if len(second) != 1 || second[0].Adapter != "network" || end != "" {
+		t.Fatal("filtered page lost its source", second, end)
+	}
+	missing, end := read(ids[0], "")
+	if len(missing) != 1 || missing[0].Reason != "source_coverage_missing" || end != "" {
+		t.Fatal("missing reports must remain explicit", missing, end)
+	}
+	unknown, end := read("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "")
+	if len(unknown) != 0 || end != "" {
+		t.Fatal("unknown device returned another device's coverage")
+	}
+	return cursor
 }

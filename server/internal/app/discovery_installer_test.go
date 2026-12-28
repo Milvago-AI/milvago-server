@@ -86,26 +86,7 @@ func TestDiscoveryInstallerRPMCarriesProtectedComponent(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := "/opt/milvago-" + Edition + "/"
-	checked := map[string]bool{}
-	for _, line := range strings.Split(strings.TrimSpace(string(metadata)), "\n") {
-		fields := strings.Split(line, "|")
-		if len(fields) != 4 {
-			t.Fatal("invalid RPM file metadata")
-		}
-		name := strings.TrimPrefix(fields[0], root)
-		want, ok := modes[name]
-		if !ok {
-			continue
-		}
-		mode, err := strconv.ParseUint(fields[3], 8, 32)
-		if err != nil || mode&07777 != uint64(want) || fields[1] != "root" || fields[2] != "root" {
-			t.Fatalf("unprotected discovery RPM asset: %s", name)
-		}
-		checked[name] = true
-	}
-	if len(checked) != len(resources) {
-		t.Fatal("discovery RPM assets missing")
-	}
+	requireDiscoveryRPMModes(t, metadata, root, modes, len(resources))
 	archive, err := exec.Command("rpm2cpio", artifact).Output()
 	if err != nil {
 		t.Fatal(err)
@@ -120,29 +101,8 @@ func TestDiscoveryInstallerRPMCarriesProtectedComponent(t *testing.T) {
 	if err := unpack.Run(); err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range resources {
-		body, err := os.ReadFile(filepath.Join(extracted, "opt", "milvago-"+Edition, filepath.FromSlash(name)))
-		if err != nil || !bytes.Equal(body, want) {
-			t.Fatalf("discovery RPM asset changed: %s", name)
-		}
-	}
-	scripts, err := exec.Command("rpm", "-qp", "--scripts", artifact).Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	provision := root + "provision.json"
-	if Edition == "commercial" {
-		provision = "/etc/milvago-commercial/provision.json"
-	}
-	for _, hook := range []string{
-		"python3 " + root + "install-discovery.py " + provision + " " + Edition + " || exit 1",
-		"python3 " + root + "install-discovery.py --remove " + Edition,
-		`if [ "$1" = 1 ] && [ "${MILVAGO_DISCOVERY_MANAGED:-0}" != 1 ]; then`,
-	} {
-		if !bytes.Contains(scripts, []byte(hook)) {
-			t.Fatal("discovery RPM installation/removal guard missing")
-		}
-	}
+	requireDiscoveryRPMBodies(t, extracted, resources)
+	requireDiscoveryRPMHooks(t, artifact, root)
 }
 
 func TestRPMDiscoveryStateBeforeEnrollment(t *testing.T) {
@@ -175,5 +135,60 @@ func TestRPMDiscoveryStateBeforeEnrollment(t *testing.T) {
 				t.Fatal("missing service ownership rule")
 			}
 		})
+	}
+}
+
+func requireDiscoveryRPMModes(t testing.TB, metadata []byte, root string, modes map[string]os.FileMode, expected int) {
+	t.Helper()
+	checked := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(string(metadata)), "\n") {
+		fields := strings.Split(line, "|")
+		if len(fields) != 4 {
+			t.Fatal("invalid RPM file metadata")
+		}
+		name := strings.TrimPrefix(fields[0], root)
+		want, ok := modes[name]
+		if !ok {
+			continue
+		}
+		mode, err := strconv.ParseUint(fields[3], 8, 32)
+		if err != nil || mode&07777 != uint64(want) || fields[1] != "root" || fields[2] != "root" {
+			t.Fatalf("unprotected discovery RPM asset: %s", name)
+		}
+		checked[name] = true
+	}
+	if len(checked) != expected {
+		t.Fatal("discovery RPM assets missing")
+	}
+}
+
+func requireDiscoveryRPMBodies(t testing.TB, extracted string, resources map[string][]byte) {
+	t.Helper()
+	for name, want := range resources {
+		body, err := os.ReadFile(filepath.Join(extracted, "opt", "milvago-"+Edition, filepath.FromSlash(name)))
+		if err != nil || !bytes.Equal(body, want) {
+			t.Fatalf("discovery RPM asset changed: %s", name)
+		}
+	}
+}
+
+func requireDiscoveryRPMHooks(t testing.TB, artifact, root string) {
+	t.Helper()
+	scripts, err := exec.Command("rpm", "-qp", "--scripts", artifact).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	provision := root + "provision.json"
+	if Edition == "commercial" {
+		provision = "/etc/milvago-commercial/provision.json"
+	}
+	for _, hook := range []string{
+		"python3 " + root + "install-discovery.py " + provision + " " + Edition + " || exit 1",
+		"python3 " + root + "install-discovery.py --remove " + Edition,
+		`if [ "$1" = 1 ] && [ "${MILVAGO_DISCOVERY_MANAGED:-0}" != 1 ]; then`,
+	} {
+		if !bytes.Contains(scripts, []byte(hook)) {
+			t.Fatal("discovery RPM installation/removal guard missing")
+		}
 	}
 }

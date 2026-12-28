@@ -48,7 +48,7 @@ func TestHistoricalDLPActivationMigrationServingAndWorkerCompleteHTTPJobs(t *tes
 	if err := p.a.OpenHistoricalServing(ctx); err != nil {
 		t.Fatal("qualified DLP serving did not open", err)
 	}
-	if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=ARRAY['events.read'] WHERE organization_id=$1 AND name='admin'`, p.org); err != nil {
+	if _, err := p.admin.Exec(ctx, `UPDATE public.roles SET permissions=ARRAY['events.read','dlp.decisions.read','history.query'] WHERE organization_id=$1 AND name='admin'`, p.org); err != nil {
 		t.Fatal(err)
 	}
 	caps := historicalHTTPCall(p, "admin", "GET", "/api/history/capabilities", nil, "", nil)

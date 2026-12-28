@@ -458,7 +458,7 @@ function RoleDialog({ copy,templates,metadata,
   done,
 }: Readonly<{
   catalog: string[];
-  existing?: Role; copy?:Role; templates?:RolesResponse["templates"];metadata?:AccessInfo[];
+  existing?: Role; copy?:Role; templates?:NonNullable<RolesResponse["templates"]>;metadata?:AccessInfo[];
   taken: string[];
   close: () => void;
   done: (message: string) => void;
@@ -532,11 +532,11 @@ function RoleDialog({ copy,templates,metadata,
   );
 }
 
-export function EffectiveAccess({user}:{user?:string}) {
+export function EffectiveAccess({user}:Readonly<{user?:string}>) {
  const t=useText(); const [open,setOpen]=useState(false);
  return <><button className="button secondary small" onClick={()=>setOpen(true)} type="button">{t("access_effective")}</button>{open&&<ObjectDrawer dirty={false} title={t("access_effective")} close={()=>setOpen(false)}><AccessView user={user}/><ObjectDrawerClose/></ObjectDrawer>}</>
 }
-function AccessView({user}:{user?:string}){
+function AccessView({user}:Readonly<{user?:string}>){
  const t=useText(); const {session}=useContext(Context)
  const data=useResource<{permissions:string[];source:string;role:string;inherited:boolean;aggregate_only:boolean}>(user?"/api/members/"+encodeURIComponent(user)+"/permissions":"/api/profile/permissions");
  const catalog=useResource<AccessInfo[]>("/api/permissions/catalog");

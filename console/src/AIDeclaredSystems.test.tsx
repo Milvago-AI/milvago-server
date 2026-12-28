@@ -46,6 +46,12 @@ describe('Declared AI systems',()=>{
   expect(changed).toHaveBeenCalledOnce();expect(fetcher.mock.calls.filter(([,init])=>init?.method==='PUT')).toHaveLength(1);
  });
 
+ it.each([[['governance.read','governance.manage'],false],[['governance.read','policy.read'],true]])('follows the server permission for declaring a use: %j',async(permissions,refused)=>{
+  vi.spyOn(globalThis,'fetch').mockResolvedValue(reply({revision:0,document:{version:1,systems:[]}}));
+  show({...session,permissions});
+  const button=await screen.findByRole('button',{name:'Declare a use'});
+  if(refused)expect(button).toBeDisabled();else expect(button).toBeEnabled();
+ });
  it('retains the draft on a revision conflict',async()=>{
   vi.spyOn(globalThis,'fetch').mockImplementation(async(_input,init)=>init?.method==='PUT'?reply({error:'revision_conflict',message:'Refresh the declared systems registry before saving.'},409):reply({revision:3,document:{version:1,systems:[record()]}}));
   show();fireEvent.click(await screen.findByRole('button',{name:'Synthetic assistant'}));

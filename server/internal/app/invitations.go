@@ -215,9 +215,16 @@ func validateInviteMembership(r *http.Request, tx pgx.Tx, s *Session, subject, r
 	return nil
 }
 
-func (a *App) sendInviteIdentityEmail(ctx context.Context, tx pgx.Tx, s *Session, admin *identityAdmin, body inviteRequest, realm, subject string, created bool) (*time.Time, error) {
+// invitedIdentity is the provider account an invitation designates; created tells
+// whether the invitation itself opened it.
+type invitedIdentity struct {
+	realm, subject string
+	created        bool
+}
+
+func (a *App) sendInviteIdentityEmail(ctx context.Context, tx pgx.Tx, s *Session, admin *identityAdmin, body inviteRequest, identity invitedIdentity) (*time.Time, error) {
 	actions := []string{"VERIFY_EMAIL", "UPDATE_PASSWORD"}
-	if created {
+	if identity.created {
 		// A proven domain signs in with its provider; the link only confirms
 		// the mailbox and lasts as long as the invitation itself.
 		direct, e := invitationProvider(ctx, admin, body.Email)
@@ -228,7 +235,7 @@ func (a *App) sendInviteIdentityEmail(ctx context.Context, tx pgx.Tx, s *Session
 			}
 		}
 		if e == nil && direct {
-			direct, e = a.preparePendingInvitation(ctx, admin, body, realm, subject)
+			direct, e = a.preparePendingInvitation(ctx, admin, body, identity.realm, identity.subject)
 		}
 		if e != nil {
 			return nil, e
@@ -239,7 +246,7 @@ func (a *App) sendInviteIdentityEmail(ctx context.Context, tx pgx.Tx, s *Session
 	}
 	// The client base URL takes the account to the console after activation.
 	query := url.Values{"lifespan": {strconv.Itoa(int(invitationLifespan.Seconds()))}, "client_id": {a.config.ClientID}}
-	status, _, _, e := admin.call(ctx, "PUT", "/users/"+url.PathEscape(subject)+"/execute-actions-email?"+query.Encode(), actions)
+	status, _, _, e := admin.call(ctx, "PUT", "/users/"+url.PathEscape(identity.subject)+"/execute-actions-email?"+query.Encode(), actions)
 	if e != nil || status != 204 {
 		return nil, apiError{502, "invitation_email_failed", "The identity provider could not send the invitation. Check its SMTP configuration."}
 	}
@@ -329,7 +336,7 @@ func (a *App) invite(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Sessi
 	}
 	var pendingUntil *time.Time
 	if kind == "local" {
-		pendingUntil, e = a.sendInviteIdentityEmail(r.Context(), tx, s, admin, body, realm, subject, created)
+		pendingUntil, e = a.sendInviteIdentityEmail(r.Context(), tx, s, admin, body, invitedIdentity{realm, subject, created})
 		if e != nil {
 			return e
 		}

@@ -59,27 +59,9 @@ func TestLegacyConversationPageMetadataBounded(t *testing.T) {
 	if err = json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
 		t.Fatalf("missing legacy plan: %v", err)
 	}
-	pageRows, metadataRows, compactRows, candidateRows := -1.0, -1.0, -1.0, -1.0
-	var visit func(map[string]any)
-	visit = func(node map[string]any) {
-		if node["Subplan Name"] == "CTE compact_candidate_groups" {
-			compactRows, _ = node["Actual Rows"].(float64)
-		}
-		if node["Subplan Name"] == "CTE candidate_events" {
-			candidateRows, _ = node["Actual Rows"].(float64)
-		}
-		if node["Subplan Name"] == "CTE list_page" {
-			pageRows, _ = node["Actual Rows"].(float64)
-		}
-		if node["Subplan Name"] == "CTE page_keys" {
-			metadataRows, _ = node["Actual Rows"].(float64)
-		}
-		children, _ := node["Plans"].([]any)
-		for _, child := range children {
-			visit(child.(map[string]any))
-		}
-	}
-	visit(plans[0].Plan)
+	rows := map[string]float64{"CTE list_page": -1, "CTE page_keys": -1, "CTE compact_candidate_groups": -1, "CTE candidate_events": -1}
+	recordPlanSubplanRows(plans[0].Plan, rows)
+	pageRows, metadataRows, compactRows, candidateRows := rows["CTE list_page"], rows["CTE page_keys"], rows["CTE compact_candidate_groups"], rows["CTE candidate_events"]
 	hits, _ := plans[0].Plan["Shared Hit Blocks"].(float64)
 	reads, _ := plans[0].Plan["Shared Read Blocks"].(float64)
 	t.Logf("8000 legacy groups: selected=%.0f metadata=%.0f logical=%.0f SQL=%.3fms", pageRows, metadataRows, hits+reads, plans[0].ExecutionTime)
@@ -187,5 +169,17 @@ func TestLegacyConversationPageQuietInterval(t *testing.T) {
 	var result struct{ Events int }
 	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Events != 1 {
 		t.Fatal("unexpected dashboard count", result.Events, err)
+	}
+}
+
+// Only the subplans already present in rows are recorded.
+func recordPlanSubplanRows(node map[string]any, rows map[string]float64) {
+	name, _ := node["Subplan Name"].(string)
+	if _, wanted := rows[name]; wanted {
+		rows[name], _ = node["Actual Rows"].(float64)
+	}
+	children, _ := node["Plans"].([]any)
+	for _, child := range children {
+		recordPlanSubplanRows(child.(map[string]any), rows)
 	}
 }

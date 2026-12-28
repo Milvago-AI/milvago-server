@@ -65,16 +65,18 @@ func (tx *discoveryInputsTx) SendBatch(_ context.Context, batch *pgx.Batch) pgx.
 	return tx.results
 }
 
+type discoveryInputsScenario struct {
+	name                                       string
+	execErr, settingsErr, catalogErr, closeErr error
+	malformed, factory                         bool
+	wantStatus, wantRows                       int
+	wantError                                  error
+}
+
 func TestDiscoveryAuthorityInputsBatchKeepsOrderErrorsAndCheckedDrain(t *testing.T) {
 	queryFailure := errors.New("synthetic authority query failure")
 	closeFailure := errors.New("synthetic authority drain failure")
-	for _, scenario := range []struct {
-		name                                       string
-		execErr, settingsErr, catalogErr, closeErr error
-		malformed, factory                         bool
-		wantStatus, wantRows                       int
-		wantError                                  error
-	}{
+	for _, scenario := range []discoveryInputsScenario{
 		{name: "exact_catalog", wantRows: 2},
 		{name: "factory_fallback", catalogErr: pgx.ErrNoRows, factory: true, wantRows: 2},
 		{name: "missing_settings", settingsErr: pgx.ErrNoRows, wantStatus: 409, wantRows: 1},
@@ -98,45 +100,60 @@ func TestDiscoveryAuthorityInputsBatchKeepsOrderErrorsAndCheckedDrain(t *testing
 			if results.closes != 1 || results.execs != 1 || results.rows != scenario.wantRows {
 				t.Fatal("batch was not completely closed before returning", results.closes, results.execs, results.rows)
 			}
-			wantSQL := []string{
-				`SELECT pg_advisory_xact_lock(hashtextextended($1,713905))`,
-				`SELECT revision,configuration FROM discovery_settings WHERE organization_id=$1 FOR SHARE`,
-				`SELECT content FROM discovery_catalogs WHERE organization_id=$1 FOR SHARE`,
-			}
-			if len(tx.queued) != len(wantSQL) {
-				t.Fatal("authority batch changed its bounded statement count")
-			}
-			for index, query := range tx.queued {
-				argument := "tenant-a"
-				if index == 0 {
-					argument += "/device-a"
-				}
-				if query.SQL != wantSQL[index] || len(query.Arguments) != 1 || query.Arguments[0] != argument {
-					t.Fatal("authority SQL order or tenant/device arguments changed", index)
-				}
-			}
-			if scenario.wantStatus != 0 {
-				var denied apiError
-				if !errors.As(err, &denied) || denied.status != 409 || denied.code != "discovery_disabled" || denied.message != "Discovery is disabled." {
-					t.Fatal("missing settings changed its refusal", err)
-				}
-			}
-			if scenario.wantError != nil && !errors.Is(err, scenario.wantError) {
-				t.Fatal("query or drain failure was lost", err)
-			}
-			if scenario.malformed && (err == nil || err.Error() != "invalid stored discovery settings") {
-				t.Fatal("invalid settings changed its error", err)
-			}
+			requireDiscoveryInputsStatements(t, tx.queued)
+			requireDiscoveryInputsFailure(t, scenario, err)
 			if scenario.wantStatus != 0 || scenario.wantError != nil || scenario.malformed {
 				return
 			}
-			wantCatalog := results.catalog
-			if scenario.factory {
-				wantCatalog = discoveryFactory
-			}
-			if err != nil || revision != 700 || !configuration.Host || configuration.IntervalSeconds != 300 || !bytes.Equal(catalog, wantCatalog) {
-				t.Fatal("successful authority inputs or exact catalog bytes changed", err)
-			}
+			requireDiscoveryInputsSuccess(t, scenario, results.catalog, revision, configuration, catalog, err)
 		})
+	}
+}
+
+func requireDiscoveryInputsStatements(t testing.TB, queued []*pgx.QueuedQuery) {
+	t.Helper()
+	wantSQL := []string{
+		`SELECT pg_advisory_xact_lock(hashtextextended($1,713905))`,
+		`SELECT revision,configuration FROM discovery_settings WHERE organization_id=$1 FOR SHARE`,
+		`SELECT content FROM discovery_catalogs WHERE organization_id=$1 FOR SHARE`,
+	}
+	if len(queued) != len(wantSQL) {
+		t.Fatal("authority batch changed its bounded statement count")
+	}
+	for index, query := range queued {
+		argument := "tenant-a"
+		if index == 0 {
+			argument += "/device-a"
+		}
+		if query.SQL != wantSQL[index] || len(query.Arguments) != 1 || query.Arguments[0] != argument {
+			t.Fatal("authority SQL order or tenant/device arguments changed", index)
+		}
+	}
+}
+
+func requireDiscoveryInputsFailure(t testing.TB, scenario discoveryInputsScenario, err error) {
+	t.Helper()
+	if scenario.wantStatus != 0 {
+		var denied apiError
+		if !errors.As(err, &denied) || denied.status != 409 || denied.code != "discovery_disabled" || denied.message != "Discovery is disabled." {
+			t.Fatal("missing settings changed its refusal", err)
+		}
+	}
+	if scenario.wantError != nil && !errors.Is(err, scenario.wantError) {
+		t.Fatal("query or drain failure was lost", err)
+	}
+	if scenario.malformed && (err == nil || err.Error() != "invalid stored discovery settings") {
+		t.Fatal("invalid settings changed its error", err)
+	}
+}
+
+func requireDiscoveryInputsSuccess(t testing.TB, scenario discoveryInputsScenario, stored []byte, revision int64, configuration DiscoverySettings, catalog []byte, err error) {
+	t.Helper()
+	wantCatalog := stored
+	if scenario.factory {
+		wantCatalog = discoveryFactory
+	}
+	if err != nil || revision != 700 || !configuration.Host || configuration.IntervalSeconds != 300 || !bytes.Equal(catalog, wantCatalog) {
+		t.Fatal("successful authority inputs or exact catalog bytes changed", err)
 	}
 }

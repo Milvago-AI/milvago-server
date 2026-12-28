@@ -11,7 +11,7 @@ describe('ClassificationPanel', () => {
   it('does not offer keywords as a classification choice', () => {
     const config = { classification: { browser: ['iban'], coding: [], medical_terms: [] } } as unknown as ShadowConfig;
     render(<Context.Provider value={{ session: {} as Session, language: 'en', refreshSession: async () => {} }}><ClassificationPanel config={config} update={() => {}} /></Context.Provider>);
-    expect(screen.getAllByText('IBAN').length).toBe(2);
+    expect(screen.getAllByText('IBAN')).toHaveLength(2);
     expect(screen.queryByText('Keywords')).toBeNull();
   });
 });

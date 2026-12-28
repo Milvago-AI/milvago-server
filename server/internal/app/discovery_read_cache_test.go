@@ -158,53 +158,58 @@ func TestDiscoveryReadCacheInvalidatedComputationsStillConsumeTheirBudget(t *tes
 func TestDiscoveryReadCacheRefreshKeepsConcurrentReadersFastWithinAClosedGraceWindow(t *testing.T) {
 	for _, expired := range []bool{false, true} {
 		t.Run(fmt.Sprint("expired=", expired), func(t *testing.T) {
-			var cache discoveryReadCache
-			key := discoveryReadKey{"organization/1", "", "", 50, false}
-			old := json.RawMessage(`{"items":[{"id":"old"}]}`)
-			if _, err := cache.load(context.Background(), key, func() (json.RawMessage, error) { return old, nil }); err != nil {
-				t.Fatal(err)
-			}
-			cache.Lock()
-			cache.entries[key].expires = time.Now().Add(-time.Second)
-			cache.Unlock()
-			started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			var once sync.Once
-			finish := func() { once.Do(func() { close(release) }) }
-			defer finish()
-			go func() {
-				defer close(done)
-				_, err := cache.load(context.Background(), key, func() (json.RawMessage, error) {
-					close(started)
-					<-release
-					return json.RawMessage(`{"items":[{"id":"new"}]}`), nil
-				})
-				if err != nil {
-					t.Error(err)
-				}
-			}()
-			<-started
-			if expired {
-				cache.Lock()
-				cache.entries[key].previousUntil = time.Now().Add(-time.Second)
-				cache.Unlock()
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-			defer cancel()
-			value, err := cache.load(ctx, key, func() (json.RawMessage, error) { t.Error("duplicate refresh"); return nil, nil })
-			if expired {
-				if !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatal("expired value escaped its grace window", err)
-				}
-			} else if err != nil || string(value) != string(old) {
-				t.Fatal("concurrent reader waited for the aggregate refresh", err)
-			}
-			finish()
-			<-done
-			value, err = cache.load(context.Background(), key, func() (json.RawMessage, error) { t.Error("refresh not retained"); return nil, nil })
-			if err != nil || string(value) != `{"items":[{"id":"new"}]}` {
-				t.Fatal("new aggregate not returned", err)
-			}
+			verifyDiscoveryReadCacheRefresh(t, expired)
 		})
+	}
+}
+
+func verifyDiscoveryReadCacheRefresh(t *testing.T, expired bool) {
+	t.Helper()
+	var cache discoveryReadCache
+	key := discoveryReadKey{"organization/1", "", "", 50, false}
+	old := json.RawMessage(`{"items":[{"id":"old"}]}`)
+	if _, err := cache.load(context.Background(), key, func() (json.RawMessage, error) { return old, nil }); err != nil {
+		t.Fatal(err)
+	}
+	cache.Lock()
+	cache.entries[key].expires = time.Now().Add(-time.Second)
+	cache.Unlock()
+	started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	finish := func() { once.Do(func() { close(release) }) }
+	defer finish()
+	go func() {
+		defer close(done)
+		_, err := cache.load(context.Background(), key, func() (json.RawMessage, error) {
+			close(started)
+			<-release
+			return json.RawMessage(`{"items":[{"id":"new"}]}`), nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+	<-started
+	if expired {
+		cache.Lock()
+		cache.entries[key].previousUntil = time.Now().Add(-time.Second)
+		cache.Unlock()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	value, err := cache.load(ctx, key, func() (json.RawMessage, error) { t.Error("duplicate refresh"); return nil, nil })
+	if expired {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("expired value escaped its grace window", err)
+		}
+	} else if err != nil || string(value) != string(old) {
+		t.Fatal("concurrent reader waited for the aggregate refresh", err)
+	}
+	finish()
+	<-done
+	value, err = cache.load(context.Background(), key, func() (json.RawMessage, error) { t.Error("refresh not retained"); return nil, nil })
+	if err != nil || string(value) != `{"items":[{"id":"new"}]}` {
+		t.Fatal("new aggregate not returned", err)
 	}
 }
 
@@ -228,7 +233,7 @@ func TestDiscoveryReadCacheGovernanceInvalidatesPreviousRefreshValues(t *testing
 	cache.invalidate(key.organization)
 	value, err := cache.load(context.Background(), key, func() (json.RawMessage, error) { return json.RawMessage(`{"new":true}`), nil })
 	close(release)
-	if previousErr := <-done; previousErr == nil {
+	if <-done == nil {
 		t.Error("invalidated refresh succeeded")
 	}
 	if err != nil || string(value) != `{"new":true}` {

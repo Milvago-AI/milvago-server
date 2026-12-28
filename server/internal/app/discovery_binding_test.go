@@ -34,14 +34,7 @@ func TestDiscoverySystemBindingIsPublicScopedAndDoesNotEnableSources(t *testing.
 	requireHTTP(t, f.call("GET", "/api/discovery/devices/not-an-id/system-binding", nil, ""), 400)
 	requireHTTP(t, f.call("GET", "/api/discovery/devices/11111111-1111-4111-8111-111111111111/system-binding", nil, ""), 404)
 	for _, platform := range []string{"linux", "windows"} {
-		if _, err := f.admin.Exec(ctx, `UPDATE devices SET platform=$3 WHERE organization_id=$1 AND id=$2`, f.org, device, platform); err != nil {
-			t.Fatal(err)
-		}
-		response := f.call("GET", path, nil, "")
-		requireHTTP(t, response, 200)
-		if err := json.Unmarshal(response.Body.Bytes(), &binding); err != nil || len(binding) != 4 || binding["device_id"] != device || !strings.Contains(response.Header().Get("Content-Disposition"), "milvago-"+platform+"-binding.json") {
-			t.Fatal("binding is not scoped to the supported endpoint platform", err)
-		}
+		requireDiscoveryPlatformBinding(t, f, path, device, platform, &binding)
 	}
 	if _, err := f.admin.Exec(ctx, `UPDATE devices SET platform='darwin' WHERE organization_id=$1 AND id=$2`, f.org, device); err != nil {
 		t.Fatal(err)
@@ -61,4 +54,17 @@ func TestDiscoverySystemBindingIsPublicScopedAndDoesNotEnableSources(t *testing.
 		t.Fatal(err)
 	}
 	requireHTTP(t, f.call("GET", path, nil, ""), 403)
+}
+
+func requireDiscoveryPlatformBinding(t *testing.T, f *observabilityFixture, path, device, platform string, binding *map[string]any) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := f.admin.Exec(ctx, `UPDATE devices SET platform=$3 WHERE organization_id=$1 AND id=$2`, f.org, device, platform); err != nil {
+		t.Fatal(err)
+	}
+	response := f.call("GET", path, nil, "")
+	requireHTTP(t, response, 200)
+	if err := json.Unmarshal(response.Body.Bytes(), binding); err != nil || len(*binding) != 4 || (*binding)["device_id"] != device || !strings.Contains(response.Header().Get("Content-Disposition"), "milvago-"+platform+"-binding.json") {
+		t.Fatal("binding is not scoped to the supported endpoint platform", err)
+	}
 }
