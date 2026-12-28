@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl gcc meson ninja-build pkg-config \
       libpq-dev=19.0-2.pgdg13+1 libssl-dev=3.5.10-1~deb13u1 \
       libxml2-dev=2.12.7+dfsg+really2.9.14-2.1+deb13u3 \
-      liblz4-dev=1.10.0-4 libzstd-dev=1.5.7+dfsg-1 \
+      liblz4-dev=1.10.0-4 libzstd-dev=1.5.7+dfsg-1+deb13u1 \
       libbz2-dev=1.0.8-6 zlib1g-dev=1:1.3.dfsg+really1.3.1-1+deb13u1
 RUN curl --fail --show-error --silent --location --max-redirs 3 --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 --max-filesize 16777216 \
       --output /tmp/pgbackrest.tar.gz \
