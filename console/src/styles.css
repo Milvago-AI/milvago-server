@@ -587,6 +587,7 @@ output.notice{margin-top:1em}
 .report-table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 .report-table :is(th,td){padding:10px 8px;border-top:1px solid var(--border);border-bottom:0;text-align:right;font-weight:400;white-space:nowrap}
 .report-table thead th{border-top:0;font-size:12px;color:var(--text-2)}
+.report-table thead td{border-top:0;background:var(--surface-2)}
 .report-table :is(th:first-child,.report-text){text-align:left}
 .report-table .report-text{white-space:normal}
 .report-table tbody th{border-bottom:0;height:auto;font:600 13px/1.45 var(--font);letter-spacing:0;text-transform:none;color:var(--text);background:none;white-space:normal;overflow-wrap:anywhere;min-width:150px}
