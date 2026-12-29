@@ -271,16 +271,30 @@ func (c *identityAdmin) identityType(ctx context.Context, u *identityUser) (stri
 	if u.FederationLink != "" {
 		return "ldap", nil
 	}
-	status, _, raw, e := c.call(ctx, "GET", keycloakUsersPath+url.PathEscape(u.ID)+"/federated-identity", nil)
+	links, e := c.identityLinks(ctx, u.ID)
 	if e != nil {
 		return "", e
-	}
-	var links []json.RawMessage
-	if status != 200 || json.Unmarshal(raw, &links) != nil {
-		return "", apiError{502, "identity_unavailable", "Could not read the account's identity links."}
 	}
 	if len(links) > 0 {
 		return "sso", nil
 	}
 	return "local", nil
+}
+
+// identityLink ties an account to a brokered identity provider.
+type identityLink struct {
+	Provider string `json:"identityProvider"`
+	UserID   string `json:"userId"`
+}
+
+func (c *identityAdmin) identityLinks(ctx context.Context, subject string) ([]identityLink, error) {
+	status, _, raw, e := c.call(ctx, "GET", keycloakUsersPath+url.PathEscape(subject)+"/federated-identity", nil)
+	if e != nil {
+		return nil, e
+	}
+	var links []identityLink
+	if status != 200 || json.Unmarshal(raw, &links) != nil {
+		return nil, apiError{502, "identity_unavailable", "Could not read the account's identity links."}
+	}
+	return links, nil
 }

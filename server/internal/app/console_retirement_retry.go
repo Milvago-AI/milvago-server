@@ -34,6 +34,20 @@ func (a *App) retryConsoleReadTx(r *http.Request, previous *Session) (pgx.Tx, *S
 		}
 		return a.apiKeyRequestTx(r, previous.OrganizationID, previous.APIKeyID, hash(secret))
 	}
+	if secret, ok := mobileBearer(r); ok {
+		session, err := a.loadMobileSession(r, secret)
+		if err != nil {
+			return nil, nil, err
+		}
+		if session.UserID != previous.UserID || session.OrganizationID != previous.OrganizationID {
+			return nil, nil, apiError{401, "unauthenticated", "Sign in to continue."}
+		}
+		tx, err := tenantTx(r.Context(), a.requestDatabase(r), session.OrganizationID)
+		if err != nil {
+			return nil, nil, err
+		}
+		return markMobileTx(r.Context(), tx, session)
+	}
 	// An explicit bearer must never fall back to an ambient browser cookie.
 	if r.Header.Get("Authorization") != "" || len(previous.TokenHash) == 0 {
 		return nil, nil, apiKeyUnauthorized()

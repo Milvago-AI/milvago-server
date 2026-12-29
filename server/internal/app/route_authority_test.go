@@ -15,18 +15,20 @@ import (
 // Routes that declare no permission. True marks those whose handler must still refuse
 // a member without rights. A new route belongs here only by an explicit decision.
 var undeclaredRoutes = map[string]bool{
-	"POST /auth/logout":                 false,
-	"GET /api/session":                  false,
-	"GET /api/profile":                  false,
-	"PUT /api/profile":                  false,
-	"GET /api/profile/permissions":      false,
-	"GET /api/profile/api-keys":         false,
-	"DELETE /api/profile/api-keys/{id}": false,
-	"GET /api/permissions/catalog":      false,
-	"GET /api/settings":                 false,
-	"PUT /api/settings":                 true,
-	"GET /api/discovery/inventory":      true,
-	"POST " + mcpPath:                   false,
+	"POST /auth/logout":                        false,
+	"GET /api/session":                         false,
+	"GET /api/profile":                         false,
+	"PUT /api/profile":                         false,
+	"GET /api/profile/permissions":             false,
+	"GET /api/profile/api-keys":                false,
+	"DELETE /api/profile/api-keys/{id}":        false,
+	"GET /api/profile/mobile-sessions":         false,
+	"DELETE /api/profile/mobile-sessions/{id}": false,
+	"GET /api/permissions/catalog":             false,
+	"GET /api/settings":                        false,
+	"PUT /api/settings":                        true,
+	"GET /api/discovery/inventory":             true,
+	"POST " + mcpPath:                          false,
 }
 
 var routeWildcard = regexp.MustCompile(`\{[^}]+\}`)

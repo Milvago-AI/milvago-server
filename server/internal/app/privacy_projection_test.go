@@ -373,6 +373,8 @@ func (p *projectionFixture) routes() []projectionRoute {
 		{pattern: "PUT /api/shadow/settings", exempt: "mutation"},
 		{pattern: "GET /api/devices/{id}/shadow", path: "/api/devices/" + p.device + "/shadow", expect: 200},
 		{pattern: "PUT /api/devices/{id}/shadow", exempt: "mutation"},
+		{pattern: "GET /api/profile/mobile-sessions", path: "/api/profile/mobile-sessions", expect: 200},
+		{pattern: "DELETE /api/profile/mobile-sessions/{id}", exempt: "mutation"},
 		{pattern: "GET /api/groups", path: "/api/groups", expect: 200},
 		{pattern: "POST /api/groups", exempt: "mutation"},
 		{pattern: "PUT /api/groups/{id}", exempt: "mutation"},

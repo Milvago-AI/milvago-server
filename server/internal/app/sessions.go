@@ -144,7 +144,15 @@ func (a *App) storeRefreshedSession(ctx context.Context, tx pgx.Tx, s *Session, 
 	return nil
 }
 
+// loadSession resolves a console session from its cookie.
 func (a *App) loadSession(r *http.Request, opaque string) (*Session, error) {
+	return a.loadSessionAs(r, opaque, false)
+}
+
+// loadSessionAs resolves a console session, or a mobile one. Each is refused in the
+// place of the other: presented as a cookie, a phone's token would open the routes
+// reserved to the console.
+func (a *App) loadSessionAs(r *http.Request, opaque string, mobile bool) (*Session, error) {
 	ctx := r.Context()
 	tx, e := beginDatabaseTx(ctx, a.db)
 	if e != nil {
@@ -155,11 +163,12 @@ func (a *App) loadSession(r *http.Request, opaque string) (*Session, error) {
 	var encrypted []byte
 	var identityExpiry time.Time
 	var nonce string
-	e = tx.QueryRow(ctx, `SELECT s.user_id,u.email,u.display_name,s.organization_id,s.csrf_token,s.mfa,s.encrypted_tokens,s.identity_expires_at,u.subject,u.identity_type,u.realm,s.oidc_nonce,coalesce(s.login_trusted_until>clock_timestamp(),false) FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at>now() AND NOT u.recovery_retired FOR UPDATE OF s`, s.TokenHash).Scan(&s.UserID, &s.Email, &s.DisplayName, &s.OrganizationID, &s.CSRF, &s.MFA, &encrypted, &identityExpiry, &s.Subject, &s.IdentityType, &s.Realm, &nonce, &s.LoginTrusted)
+	e = tx.QueryRow(ctx, `SELECT s.user_id,u.email,u.display_name,s.organization_id,s.csrf_token,s.mfa,s.encrypted_tokens,s.identity_expires_at,u.subject,u.identity_type,u.realm,s.oidc_nonce,coalesce(s.login_trusted_until>clock_timestamp(),false) FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND (s.mobile_id IS NOT NULL)=$2 AND s.expires_at>now() AND NOT u.recovery_retired FOR UPDATE OF s`, s.TokenHash, mobile).Scan(&s.UserID, &s.Email, &s.DisplayName, &s.OrganizationID, &s.CSRF, &s.MFA, &encrypted, &identityExpiry, &s.Subject, &s.IdentityType, &s.Realm, &nonce, &s.LoginTrusted)
 	if e != nil {
 		return nil, apiError{401, "unauthenticated", "Sign in to continue."}
 	}
-	if r.Method != "GET" && (r.Header.Get("Origin") != a.browserOrigin() || !equal(r.Header.Get("X-CSRF-Token"), s.CSRF)) {
+	// A browser never attaches a bearer token by itself: only a cookie needs CSRF proof.
+	if !mobile && r.Method != "GET" && (r.Header.Get("Origin") != a.browserOrigin() || !equal(r.Header.Get("X-CSRF-Token"), s.CSRF)) {
 		return nil, apiError{403, "csrf_failed", "The request origin or CSRF token is invalid."}
 	}
 	if identityExpiry.Before(time.Now().Add(30*time.Second)) && r.URL.Path != "/auth/logout" {

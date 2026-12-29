@@ -157,6 +157,7 @@ type oidcLoginStart struct {
 	trust              loginTrustOptions
 	// The outcome of an account action, kept until this attempt completes.
 	action, status string
+	mobile         *mobileRequest
 }
 
 // startOIDCLogin returns the attempt's browser binding, which ties anything carried
@@ -168,7 +169,11 @@ func (a *App) startOIDCLogin(w http.ResponseWriter, r *http.Request, start oidcL
 		return "", err
 	}
 	state, binding, nonce, verifier := randomToken(), randomToken(), randomToken(), oauth2.GenerateVerifier()
-	_, e := guardedDatabaseExec(r.Context(), a.db, `INSERT INTO login_attempts(state_hash,binding_hash,verifier,nonce,expires_at,step_up,realm,allow_trusted_device,remember_device) VALUES($1,$2,$3,$4,now()+interval '10 minutes',$5,$6,$7,$8)`, hash(state), hash(binding), verifier, nonce, stepUp, target.realm, trust.allowed, trust.remember)
+	mobile := start.mobile
+	if mobile == nil {
+		mobile = &mobileRequest{}
+	}
+	_, e := guardedDatabaseExec(r.Context(), a.db, `INSERT INTO login_attempts(state_hash,binding_hash,verifier,nonce,expires_at,step_up,realm,allow_trusted_device,remember_device,mobile_state,mobile_challenge,mobile_name) VALUES($1,$2,$3,$4,now()+interval '10 minutes',$5,$6,$7,$8,$9,$10,$11)`, hash(state), hash(binding), verifier, nonce, stepUp, target.realm, trust.allowed, trust.remember, mobile.state, mobile.challenge, mobile.name)
 	if e != nil {
 		return "", e
 	}
@@ -195,7 +200,9 @@ func (a *App) startOIDCLogin(w http.ResponseWriter, r *http.Request, start oidcL
 	if kcAction != "" {
 		opts = append(opts, oauth2.SetAuthURLParam("kc_action", kcAction))
 	}
-	if trust.remember && !stepUp {
+	// A phone signs in with fresh credentials: an open browser session must not hand a
+	// month of access to whoever holds the device, or to another application.
+	if (trust.remember || start.mobile != nil) && !stepUp {
 		opts = append(opts, oauth2.SetAuthURLParam("max_age", "0"), oauth2.SetAuthURLParam("prompt", "login"))
 	}
 	http.Redirect(w, r, identity.oauth.AuthCodeURL(state, opts...), http.StatusFound)
@@ -212,6 +219,10 @@ type loginAttempt struct {
 	realm string
 	// binding is the browser half of the attempt, already proved against the stored hash.
 	binding string
+	// mobile is set when the sign-in was started by the mobile application.
+	mobile *mobileRequest
+	// started is when the sign-in was sent to the identity provider.
+	started time.Time
 }
 
 type loginClaims struct {
@@ -231,8 +242,12 @@ func (a *App) consumeLoginAttempt(w http.ResponseWriter, r *http.Request) (login
 		return attempt, bad("The login attempt has expired.")
 	}
 	a.cookie(w, a.cookieName("login"), "", -1)
-	e = guardedDatabaseQueryRow(r.Context(), a.db, "DELETE FROM login_attempts WHERE state_hash=$1 AND binding_hash=$2 AND expires_at>now() RETURNING verifier,nonce,association_org,association_device,association_hash,step_up,realm,allow_trusted_device,remember_device", hash(r.URL.Query().Get("state")), hash(cookie.Value)).
-		Scan(&attempt.verifier, &attempt.nonce, &attempt.associationOrg, &attempt.associationDevice, &attempt.associationHash, &attempt.stepUp, &attempt.realm, &attempt.trust.allowed, &attempt.trust.remember)
+	var mobile mobileRequest
+	e = guardedDatabaseQueryRow(r.Context(), a.db, "DELETE FROM login_attempts WHERE state_hash=$1 AND binding_hash=$2 AND expires_at>now() RETURNING verifier,nonce,association_org,association_device,association_hash,step_up,realm,allow_trusted_device,remember_device,mobile_state,mobile_challenge,mobile_name,expires_at-interval '10 minutes'", hash(r.URL.Query().Get("state")), hash(cookie.Value)).
+		Scan(&attempt.verifier, &attempt.nonce, &attempt.associationOrg, &attempt.associationDevice, &attempt.associationHash, &attempt.stepUp, &attempt.realm, &attempt.trust.allowed, &attempt.trust.remember, &mobile.state, &mobile.challenge, &mobile.name, &attempt.started)
+	if e == nil && mobile.state != "" {
+		attempt.mobile = &mobile
+	}
 	if e != nil || r.URL.Query().Get("code") == "" {
 		return attempt, bad("Invalid or reused login attempt.")
 	}
@@ -463,6 +478,13 @@ func (a *App) completeLogin(w http.ResponseWriter, r *http.Request, ctx context.
 	mfa := loginMFAEvidence(flow.claims)
 	realm := flow.attempt.realm
 	kind := a.loginIdentityKind(ctx, realm, flow.id.Subject)
+	var mobileCredentials []byte
+	if flow.attempt.mobile != nil {
+		var e error
+		if mobileCredentials, e = a.checkMobileLogin(ctx, flow); e != nil {
+			return e
+		}
+	}
 	tx, e := beginDatabaseTx(ctx, a.db)
 	if e != nil {
 		return e
@@ -488,6 +510,10 @@ func (a *App) completeLogin(w http.ResponseWriter, r *http.Request, ctx context.
 	}
 	if e = a.endPendingInvitation(ctx, tx, realm, user, flow.id.Subject); e != nil {
 		return e
+	}
+	// Before anything that belongs to this browser: the person signs in on a phone.
+	if flow.attempt.mobile != nil {
+		return a.finishMobileLogin(w, r, ctx, tx, org, user, flow, mfa, mobileCredentials)
 	}
 	var trustedToken string
 	var trustedExpiry time.Time
@@ -548,7 +574,7 @@ func (a *App) continueWithMFA(w http.ResponseWriter, r *http.Request, ctx contex
 	if action != "" || status != "" {
 		trust = loginTrustOptions{}
 	}
-	_, e := a.startOIDCLogin(w, r, oidcLoginStart{language: language, stepUp: true, target: loginTarget{realm: flow.attempt.realm}, trust: trust, action: action, status: status})
+	_, e := a.startOIDCLogin(w, r, oidcLoginStart{language: language, stepUp: true, target: loginTarget{realm: flow.attempt.realm}, trust: trust, action: action, status: status, mobile: flow.attempt.mobile})
 	return e
 }
 
@@ -603,19 +629,19 @@ func (a *App) callback(w http.ResponseWriter, r *http.Request) {
 	}
 	attempt, e := a.consumeLoginAttempt(w, r)
 	if e != nil {
-		a.fail(w, e)
+		a.failLogin(w, r, attempt, e)
 		return
 	}
 	// The realm the attempt was started in: its code, keys and issuer only.
 	identity, e := a.currentOIDCFor(r.Context(), attempt.realm)
 	if e != nil {
-		a.fail(w, e)
+		a.failLogin(w, r, attempt, e)
 		return
 	}
 	ctx := oidc.ClientContext(r.Context(), identity.client)
 	token, id, raw, claims, e := a.verifyLoginToken(ctx, identity, r.URL.Query().Get("code"), attempt)
 	if e != nil {
-		a.fail(w, e)
+		a.failLogin(w, r, attempt, e)
 		return
 	}
 	if attempt.associationOrg != nil && attempt.associationDevice != nil {
@@ -630,7 +656,7 @@ func (a *App) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e = a.completeLogin(w, r, ctx, verifiedLogin{attempt: attempt, token: token, id: id, raw: raw, claims: claims}); e != nil {
-		a.fail(w, e)
+		a.failLogin(w, r, attempt, e)
 	}
 }
 
