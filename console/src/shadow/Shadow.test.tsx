@@ -375,6 +375,18 @@ describe('Shadow AI workflows', () => {
     selection.mockRestore();
   });
 
+  it('names a Safari page refusal in the thread and detail without implying network coverage', async () => {
+    const page: ShadowEvent = { ...event, tool: 'safari', action: 'blocked', has_content: false };
+    const label = 'Envoi refusé dans la page Safari. Le trafic réseau n’est pas vérifié.';
+    conversations(url => url.startsWith('/api/shadow/conversation?') ? reply(thread([message(page, 'not_retained')], '', false))
+      : url.startsWith('/api/shadow/events/event-1') ? reply({ event: page, can_read_content: false }) : undefined);
+    await openThread();
+    expect(await screen.findByText(label)).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: /Détail du message event-1/ }));
+    expect(await screen.findByText(/Aucun texte n’a été communiqué/)).toBeInTheDocument();
+    expect(screen.getAllByText(label)).toHaveLength(2);
+  });
+
   it('opens a message detail with the keyboard from the bubble', async () => {
     conversations(url => url.startsWith('/api/shadow/conversation?') ? reply(thread([message(sent, 'available', { prompt: 'Analyse ce document.' })]))
       : url.startsWith('/api/shadow/events/event-1') ? reply({ event: sent, can_read_content: true, content: { prompt: 'Analyse ce document.' } }) : undefined);

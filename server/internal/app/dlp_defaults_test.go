@@ -76,7 +76,8 @@ func TestDLPDeploymentHostnamesRespectDeviceReadAliasesAndAggregate(t *testing.T
 	if strings.Contains(read("/api/dlp/status?identity=aliases"), p.s.host) {
 		t.Fatal("deployment ignored alias-only identity preference")
 	}
-	w := p.as("owner", "POST", "/api/profile/api-keys", map[string]any{"name": "DLP status fixture", "expires_in_days": 30, "permissions": []string{permPolicyManage}})
+	// New delegated scopes use explicit permissions. Keep devices.read absent.
+	w := p.as("owner", "POST", "/api/profile/api-keys", map[string]any{"name": "DLP status fixture", "expires_in_days": 30, "permissions": []string{permDLPRead}})
 	requireHTTP(t, w, 201)
 	var key struct {
 		Secret string `json:"secret"`
@@ -88,7 +89,7 @@ func TestDLPDeploymentHostnamesRespectDeviceReadAliasesAndAggregate(t *testing.T
 	w = p.as("key", "GET", "/api/dlp/status", nil)
 	requireHTTP(t, w, 200)
 	if strings.Contains(w.Body.String(), p.s.host) || strings.Contains(w.Body.String(), `"hostname"`) {
-		t.Fatal("policy-only key obtained a device name")
+		t.Fatal("a DLP reader without devices.read received a hostname")
 	}
 	cfg := defaultPrivacy()
 	cfg.AggregateOnly = true

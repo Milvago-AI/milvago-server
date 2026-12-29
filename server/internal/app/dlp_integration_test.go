@@ -115,6 +115,23 @@ WHERE organization_id=$1 AND device_id=$2`, f.org, device).Scan(&revision, &writ
 	if !strings.Contains(detail.Body.String(), "Frozen rule name") || strings.Contains(detail.Body.String(), "synthetic-secret") {
 		t.Fatal("attribution missing or detector evidence leaked")
 	}
+	// A Safari page refusal stays local even if a completion arrives later.
+	page := event
+	page.ID, page.Tool, page.Detector = "bfe5640b-503d-4c3e-a15d-874091f833ea", "safari", "dom"
+	for range 2 {
+		requireHTTP(t, callDevice("POST", "/v2/events", map[string]any{"events": []V2Event{page}}), 200)
+	}
+	late := map[string]any{"completions": []V2Completion{{ID: page.ID, Model: "fixture-model"}}}
+	reply := callDevice("POST", "/v2/events/complete", late)
+	requireHTTP(t, reply, 200)
+	if strings.Contains(reply.Body.String(), page.ID) {
+		t.Fatal("late completion promoted a page refusal to a network event")
+	}
+	pageDetail := f.call("GET", "/api/shadow/events/"+page.ID+"?device_id="+device, nil, "")
+	requireHTTP(t, pageDetail, 200)
+	if !strings.Contains(pageDetail.Body.String(), "Frozen rule name") || strings.Contains(pageDetail.Body.String(), "fixture-model") {
+		t.Fatal("page refusal lost its attribution or gained network metadata")
+	}
 	// Network completion advances an existing prepared trace and cannot fabricate
 	// attribution or turn a blocked attempt into an observed transmission.
 	completion := map[string]any{"completions": []V2Completion{{ID: event.ID, Model: "fixture-model"}}}

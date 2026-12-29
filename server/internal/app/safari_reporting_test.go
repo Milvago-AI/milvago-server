@@ -93,6 +93,35 @@ func TestSafariReportingEventsCannotClaimRequestPrevention(t *testing.T) {
 	if validateV2(&base, now) == nil {
 		t.Fatal("Safari event carried a DLP trace without request custody")
 	}
+	page := base
+	page.Detector = "dom"
+	if err := validateV2(&page, now); err != nil {
+		t.Fatal("local page refusal rejected", err)
+	}
+	for name, mutate := range map[string]func(*V2Event){
+		"network":      func(v *V2Event) { v.Detector = "network" },
+		"both":         func(v *V2Event) { v.Detector = "both" },
+		"observed":     func(v *V2Event) { v.Action = "observed" },
+		"request":      func(v *V2Event) { v.BodyBytes = new(int64) },
+		"reason":       func(v *V2Event) { v.DecisionReason = "keyword" },
+		"draft":        func(v *V2Event) { v.Prompt = new(string) },
+		"file":         func(v *V2Event) { v.Files = []string{"fixture.txt"} },
+		"model":        func(v *V2Event) { v.Model = "fixture" },
+		"missing":      func(v *V2Event) { v.DLP = nil },
+		"delivered":    func(v *V2Event) { v.DLP.Delivery = "observed" },
+		"review":       func(v *V2Event) { v.DLP.Action = "review" },
+		"simulation":   func(v *V2Event) { v.DLP.Decisions[0].Mode = "simulation" },
+		"overridden":   func(v *V2Event) { v.DLP.Decisions[0].Outcome = "overridden" },
+		"observe only": func(v *V2Event) { v.DLP.Decisions[0].Consequence = "observe" },
+	} {
+		value, evidence := page, trace
+		evidence.Decisions = append([]DLPDecision(nil), trace.Decisions...)
+		value.DLP = &evidence
+		mutate(&value)
+		if validateV2(&value, now) == nil {
+			t.Errorf("accepted inconsistent Safari refusal: %s", name)
+		}
+	}
 	base.Tool = "chrome"
 	if err := validateV2(&base, now); err != nil {
 		t.Fatal("existing qualified browser event regressed", err)

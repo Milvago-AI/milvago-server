@@ -1258,6 +1258,7 @@ export const ptBR: Record<TranslationKey, string> = {
   modelDeniedByPolicy: "Modelo negado pela política",
   modelCouldNotBeIdentified: "Não foi possível identificar o modelo",
   localControlUnavailable: "Controle local indisponível",
+  safariPageRefusal: "Envio bloqueado na página do Safari. O tráfego de rede não foi verificado.",
   serviceBlockedByPolicy: "Serviço bloqueado pela política",
   serviceRedirectedByPolicy: "Serviço redirecionado pela política",
   fileRefusedByPolicy: "Arquivo recusado pela política",

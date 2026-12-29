@@ -1258,6 +1258,7 @@ export const es: Record<TranslationKey, string> = {
   modelDeniedByPolicy: "Modelo denegado por la política",
   modelCouldNotBeIdentified: "No se pudo identificar el modelo",
   localControlUnavailable: "Control local no disponible",
+  safariPageRefusal: "Envío bloqueado en la página de Safari. No se verificó el tráfico de red.",
   serviceBlockedByPolicy: "Servicio bloqueado por la política",
   serviceRedirectedByPolicy: "Servicio redirigido por la política",
   fileRefusedByPolicy: "Archivo rechazado por la política",

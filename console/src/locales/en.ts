@@ -1258,6 +1258,7 @@ export const en = {
   modelDeniedByPolicy: "Model denied by policy",
   modelCouldNotBeIdentified: "Model could not be identified",
   localControlUnavailable: "Local control unavailable",
+  safariPageRefusal: "Submission blocked on the Safari page. Network traffic was not verified.",
   serviceBlockedByPolicy: "Service blocked by policy",
   serviceRedirectedByPolicy: "Service redirected by policy",
   fileRefusedByPolicy: "File refused by policy",

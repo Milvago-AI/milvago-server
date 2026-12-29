@@ -222,9 +222,48 @@ var eventActions = []string{"observed", "blocked", "redirected"}
 var eventSources = []string{"browser", "native"}
 var nativeEventTools = []string{"claude-code", "codex", "claude-desktop", "claude-desktop-agent"}
 
+// A page refusal records one local inspection. It carries no draft, request
+// metadata or claim of network coverage. The delivered policy and each rule
+// revision are independently checked by validateDLPEvent before persistence.
+func safariPageRefusal(v *V2Event) bool {
+	if v.Source != "browser" || v.Tool != "safari" || v.Detector != "dom" ||
+		v.Kind != "prompt" || v.Action != "blocked" || v.DecisionReason != "" ||
+		v.DLP == nil || v.DLP.Action != "block" || v.DLP.Delivery != "not_sent" ||
+		v.Prompt != nil || v.Response != nil || len(v.Files) != 0 || v.URL != "" ||
+		v.Model != "" || v.PlatformID != "" || v.Session != "" || v.Effort != "" ||
+		v.ConversationID != "" || v.CorrelationID != "" || v.BodyBytes != nil ||
+		v.InputTokens != nil || v.OutputTokens != nil || v.CatalogRevision != nil {
+		return false
+	}
+	refused := false
+	for _, d := range v.DLP.Decisions {
+		switch d.Outcome {
+		case "blocked":
+			if d.Mode != "active" || d.Consequence != "block" || d.Condition != "true" || d.Scope != "true" {
+				return false
+			}
+			refused = true
+		case "final_blocked":
+			if d.Mode != "active" || (d.Consequence != "block" && d.Consequence != "mask" && d.Consequence != "replace") {
+				return false
+			}
+			refused = true
+		case "unavailable":
+			if d.Mode == "active" && d.Consequence != "observe" && (d.Condition == "unknown" || d.Scope == "unknown" || d.Consequence == "warn") {
+				refused = true
+			}
+		case "simulated", "matched", "overridden", "prepared":
+			// A co-matching rule alone does not establish a refusal.
+		default:
+			return false
+		}
+	}
+	return refused
+}
+
 func validateV2(v *V2Event, now time.Time) error {
 	// Reporting a browser does not attest a request enforcement transport.
-	if v.Source == "browser" && !slices.Contains(browserRequestTools, v.Tool) &&
+	if v.Source == "browser" && !slices.Contains(browserRequestTools, v.Tool) && !safariPageRefusal(v) &&
 		(v.DLP != nil || (v.Kind != "navigation" && v.Action != "observed") ||
 			(v.DecisionReason != "" && v.DecisionReason != "service_blocked" && v.DecisionReason != "service_redirected")) {
 		return bad("Browser request prevention is unavailable.")
@@ -626,7 +665,8 @@ func applyEventCompletions(r *http.Request, tx pgx.Tx, org, device string, colle
 			body_bytes=CASE WHEN body_bytes IS NULL THEN $7 ELSE body_bytes END,
 			session=CASE WHEN session='' AND $8<>'' THEN $8 ELSE session END,
 			detector=CASE WHEN detector='dom' THEN 'both' ELSE detector END
-			WHERE organization_id=$1 AND device_id=$2 AND id=$3 AND occurred_at=$9`,
+			WHERE organization_id=$1 AND device_id=$2 AND id=$3 AND occurred_at=$9
+			AND NOT (source='browser' AND tool='safari' AND kind='prompt' AND action='blocked')`,
 			org, device, c.ID, c.Model, c.Effort, c.ConversationID, c.BodyBytes, c.Session, *at)
 		if e != nil {
 			return nil, e
