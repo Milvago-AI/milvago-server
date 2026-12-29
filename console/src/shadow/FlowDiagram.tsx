@@ -41,21 +41,14 @@ export function TileLogo({ dimension, value, label, size }: Readonly<{ dimension
   return <span className="fd-logo soft" style={{ width: size, height: size }}>{info.monogram}</span>;
 }
 
-export function FlowDiagram({ flows, dimensions = ALL_DIMENSIONS, selected, select, drill, sensitivity, totals, tableToggle = true, actorLabels }: Readonly<{
+export function FlowDiagram({ flows, dimensions = ALL_DIMENSIONS, selected, select, drill, sensitivity, totals }: Readonly<{
   flows: Flow[]; dimensions?: readonly Dimension[]; selected: Selection[]; select: (node: Selection) => void; sensitivity: boolean;
   /** Opens the journal for one path. Omitted where the reader has no individual view to
-   * open -- a weekly aggregate report -- and the detail column then disappears rather
+   * open, and the detail column then disappears rather
    * than offering a button the server would refuse. */
   drill?: (flow: Flow) => void;
   /** Values existing in the period per dimension, so a column head can read "10 / 47". */
   totals?: Partial<Record<Dimension, number>>;
-  /** The toolbar's own "show table" switch. Callers that already offer a table/flows
-   * choice of their own turn it off, so one screen never holds two different tables.
-   * The narrow-viewport fallback is untouched: it is CSS, not this button. */
-  tableToggle?: boolean;
-  /** Renames the first column when it does not carry people: a report draws teams or
-   * device groups there, and the heading, the tooltip and the canvas label must say so. */
-  actorLabels?: { plural: string; singular: string; map: string };
 }>) {
   const t = useText(); const id = useId().replaceAll(':', ''); const [table, setTable] = useState(false); const [hover, setHover] = useState<Hover>(null);
   const [scrollRef, width] = useMeasuredWidth(); const canvasRef = useRef<HTMLFieldSetElement>(null); const tipRef = useRef<HTMLDivElement>(null); const rectRef = useRef<DOMRect | null>(null); const tipAt = useRef({ x: 0, y: 0 });
@@ -78,13 +71,13 @@ export function FlowDiagram({ flows, dimensions = ALL_DIMENSIONS, selected, sele
     return () => { cancel(frame); window.clearTimeout(timer); };
   }, [dataKey]);
   function columnTitle(dimension: Dimension) {
-    if (dimension === 'actor_id') return actorLabels?.plural ?? t('people');
+    if (dimension === 'actor_id') return t('people');
     if (dimension === 'tool') return t('browsersApplications');
     if (dimension === 'provider') return t('services');
     return t('models');
   }
   function singular(dimension: Dimension) {
-    if (dimension === 'actor_id') return actorLabels?.singular ?? t('person');
+    if (dimension === 'actor_id') return t('person');
     if (dimension === 'tool') return t('browserApplication');
     if (dimension === 'provider') return t('service');
     return t('model');
@@ -177,9 +170,9 @@ export function FlowDiagram({ flows, dimensions = ALL_DIMENSIONS, selected, sele
   const tip = tooltip();
 
   return <div className="fd-visual">
-    <div className="fd-toolbar"><p>{t('selectMultipleElementsToCombineDimensions')}</p>{tableToggle && <button className="button small secondary" aria-pressed={table} onClick={() => setTable(!table)}>{table ? t('showFlows') : t('showTable')}</button>}</div>
+    <div className="fd-toolbar"><p>{t('selectMultipleElementsToCombineDimensions')}</p><button className="button small secondary" aria-pressed={table} onClick={() => setTable(!table)}>{table ? t('showFlows') : t('showTable')}</button></div>
     <div ref={scrollRef} className={`fd-scroll${table ? ' fd-hidden' : ''}`}>
-      <fieldset ref={canvasRef} className={`fd-canvas fd-${phase}`} aria-label={dimensions.includes('actor_id') ? actorLabels?.map ?? t('requestMapPersonToolServiceModel') : t('requestMapToolServiceModel')} style={{ width: layout.width, height: layout.height }}
+      <fieldset ref={canvasRef} className={`fd-canvas fd-${phase}`} aria-label={dimensions.includes('actor_id') ? t('requestMapPersonToolServiceModel') : t('requestMapToolServiceModel')} style={{ width: layout.width, height: layout.height }}
         onMouseEnter={() => { rectRef.current = canvasRef.current?.getBoundingClientRect() ?? null; }}
         onMouseMove={event => { const rect = rectRef.current ?? (rectRef.current = canvasRef.current?.getBoundingClientRect() ?? null); if (rect) placeTooltip(event.clientX - rect.left, event.clientY - rect.top); }}
         onMouseLeave={() => setHover(null)}>

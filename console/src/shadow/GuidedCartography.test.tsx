@@ -23,7 +23,7 @@ it('starts with service cards across all twelve people, without ribbons, rails o
   expect(document.querySelector('.fd-canvas')).toBeNull();
   expect(document.querySelector('.fd-rail')).toBeNull();
   expect(screen.getByRole('checkbox')).not.toBeVisible();
-  expect(screen.getByRole('link', { name: 'Rapport de synthèse' })).not.toBeVisible();
+  expect(screen.getByRole('combobox', { name: /Format d.export/, hidden: true })).not.toBeVisible();
 });
 
 it('supports keyboard service exploration and exact person filters, including people beyond the former window', async () => {

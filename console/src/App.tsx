@@ -7,13 +7,13 @@ import { AIGovernancePanel } from "./AIGovernance";
 import { DlpPage } from "./dlp/DlpPage";
 import { AliasRotation } from "./AliasRotation";
 import { ObservabilityPage } from "./ObservabilityPage";
-import { PrivacyPanel, ReportsPanel, DetectionPanel, CoverageNotice } from "./PrivacyDetectionPage";
+import { PrivacyPanel, DetectionPanel, CoverageNotice } from "./PrivacyDetectionPage";
 import { DiscoveryHub } from "./DiscoveryHub";
 import { SetupWizard } from "./SetupWizard";
 import { SetupPage } from "./SetupPage";
 import type { SetupStatus } from "./SetupPage";
 import { CartographyPage } from "./shadow/CartographyPage";
-import { ReportPage } from "./shadow/ReportPage";
+import { ReportsPage } from "./ReportsPage";
 import { ConversationsPage } from "./shadow/ConversationsPage";
 import { ShadowAdministration, ScopedSettings, PurgeAction } from "./shadow/ShadowAdministration";
 import { DeviceUpdateStatus } from "./shadow/UpdateStatus";
@@ -104,7 +104,6 @@ const pages = new Set<Page>([
   "reports",
   "discovery",
   "detection",
-  "report",
 ]);
 function stored(key: string, fallback: string) {
   try {
@@ -123,6 +122,8 @@ function persist(key: string, value: string) {
 
 function pageFromHash(): Page {
   const value = window.location.hash.slice(1).split("?")[0] as Page;
+  // The printable synthesis merged into the weekly report; its old links still lead there.
+  if (location.hash.slice(1).split("?")[0] === "report") return "reports";
   return pages.has(value) ? value : "overview";
 }
 
@@ -154,12 +155,7 @@ const pageViews: Partial<Record<Page, (context: PageContext) => ReactNode>> = {
     if (!aggregateOnly) return <OverviewPage />;
     if (!can(session, "reports.aggregate"))
       return <Empty title={t("accessRestricted")} />;
-    return (
-      <>
-        <PageBar title={t("reports")} />
-        <ReportsPanel />
-      </>
-    );
+    return <ReportsPage />;
   },
   map: ({ session, t }) => {
     if (session.privacy?.aggregate_only || !can(session,"cartography.read")) return <Empty title={t("analystAccessRequired")} />;
@@ -242,12 +238,7 @@ const pageViews: Partial<Record<Page, (context: PageContext) => ReactNode>> = {
   },
   reports: ({ session, t }) => {
     if (!can(session, "reports.aggregate")) return <Empty title={t("accessRestricted")} />;
-    return (
-      <>
-        <PageBar title={t("reports")} />
-        <ReportsPanel />
-      </>
-    );
+    return <ReportsPage />;
   },
   discovery: ({ session, t }) => {
     if (!can(session, "policy.manage")) return <Empty title={t("accessRestricted")} />;
@@ -438,7 +429,6 @@ export function App() {
     reports: t("reports"),
     discovery: t("discovery"),
     detection: t("detectionCatalog"),
-    report: t("synthesisReport"),
   };
   useEffect(() => {
     document.title = `Milvago — ${pageNames[page]}`;
@@ -643,16 +633,6 @@ export function App() {
             <span>{editionName(session.edition)}</span>
           </footer>
         </div>
-      </Context.Provider>
-    );
-  // The printable report renders on its own, outside the shell: a sidebar, a sticky
-  // page bar and a mobile bar mean nothing on paper, and hiding them at print time
-  // only works for a print the browser announces — `page.pdf()` announces nothing.
-  // Same permission as the map it is opened from.
-  if (page === "report")
-    return (
-      <Context.Provider value={contextValue}>
-        {can(session,"cartography.read") && !session.privacy?.aggregate_only ? <ReportPage /> : <Empty title={t("analystAccessRequired")} />}
       </Context.Provider>
     );
   async function switchOrganization(id: string) {

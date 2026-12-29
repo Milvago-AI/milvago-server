@@ -316,9 +316,10 @@ paths:
       summary: Read weekly aggregated reports
       x-permission: reports.aggregate
       description: |
-        Requires `reports.aggregate`. Figures covering fewer people than `k` are withheld.
+        Requires `reports.aggregate`. Figures covering fewer people than `k` are withheld. Weeks published before totals by service existed carry only `cells` and `group_cells`.
       parameters:
         - {name: week, in: query, description: 'A Monday, to read one week.', schema: {type: string, format: date}, x-example: '2026-11-02'}
+        - {name: weeks, in: query, description: 'How many weeks to read, most recent first.', schema: {type: integer, minimum: 1, maximum: 53, default: 53}, x-example: 4}
       responses:
         '200':
           description: OK
@@ -1105,6 +1106,27 @@ components:
         suppressed: {type: boolean, description: 'Some figures are withheld.'}
         group_cells: {type: array, items: {$ref: '#/components/schemas/GroupCell'}}
         group_suppressed: {type: boolean}
+        services: {type: array, description: 'Total of each service.', items: {$ref: '#/components/schemas/ServiceTotal'}}
+        breakdown: {type: string, enum: [teams, groups], description: 'What `service_members` names.'}
+        service_members: {type: array, description: 'Total of each service by team or by group.', items: {$ref: '#/components/schemas/MemberTotal'}}
+        services_withheld: {type: boolean, description: 'Some activity is not counted in the totals.'}
+    ServiceTotal:
+      type: object
+      required: [provider, prompts, responses, blocked]
+      properties:
+        provider: {type: string}
+        prompts: {type: integer}
+        responses: {type: integer}
+        blocked: {type: [integer, 'null'], description: 'Blocked requests. `null` when they concern fewer than `k` people.'}
+    MemberTotal:
+      type: object
+      required: [name, provider, prompts, responses, blocked]
+      properties:
+        name: {type: string}
+        provider: {type: string}
+        prompts: {type: integer}
+        responses: {type: integer}
+        blocked: {type: [integer, 'null'], description: 'Blocked requests. `null` when they concern fewer than `k` people.'}
     TeamCell:
       type: object
       required: [team, tool, provider, model, prompts, responses, subjects]

@@ -4,10 +4,7 @@ import type { Session } from './api';
 import { Dialog, Icon, can } from './ui';
 import type { IconName, Translate } from './ui';
 
-// `report` is the printable synthesis. It has no navigation entry on purpose: it is
-// reached from the export control of the map and of the conversations, always with a
-// scope in the hash, and it renders outside this shell so it prints clean.
-export type Page = 'overview' | 'map' | 'events' | 'devices' | 'groups' | 'applications' | 'settings' | 'members' | 'roles' | 'audit' | 'shadow' | 'dlp' | 'organizations' | 'observability' | 'profile' | 'privacy' | 'reports' | 'discovery' | 'detection' | 'report';
+export type Page = 'overview' | 'map' | 'events' | 'devices' | 'groups' | 'applications' | 'settings' | 'members' | 'roles' | 'audit' | 'shadow' | 'dlp' | 'organizations' | 'observability' | 'profile' | 'privacy' | 'reports' | 'discovery' | 'detection';
 
 /** Product name of an edition. The API keeps the internal id "commercial". */
 export function editionName(edition: Session['edition']): string {

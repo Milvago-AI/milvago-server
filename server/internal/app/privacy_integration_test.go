@@ -320,8 +320,18 @@ func testPrivacyCrossBreakdownSuppression(t *testing.T) {
 	}
 	w := f.call("GET", "/api/shadow/aggregate?week="+start.Format("2006-01-02"), nil, "")
 	requireHTTP(t, w, 200)
-	if strings.Contains(w.Body.String(), "cross.test") {
-		t.Fatal("a breakdown published what the other one withheld", w.Body.String())
+	// The service total covers all five people and stays; no part of it may.
+	var out struct {
+		Items []struct{ Report publishedTotals }
+	}
+	if e = json.Unmarshal(w.Body.Bytes(), &out); e != nil || len(out.Items) != 1 {
+		t.Fatal(e, w.Body.String())
+	}
+	report := out.Items[0].Report
+	for _, cell := range append(append(report.Cells, report.GroupCells...), report.ServiceMembers...) {
+		if cell.Provider == "cross.test" {
+			t.Fatal("a breakdown published what the other one withheld", w.Body.String())
+		}
 	}
 	if !reportFlag(t, w.Body.Bytes(), "suppressed") || !reportFlag(t, w.Body.Bytes(), "group_suppressed") {
 		t.Fatal("both breakdowns withheld a cell without saying so", w.Body.String())

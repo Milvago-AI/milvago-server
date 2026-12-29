@@ -1,4 +1,4 @@
-import { PrivacyForm, PublisherSharingForm, ReportsPanel, csvDocument } from './PrivacyDetectionPage';
+import { PrivacyForm, PublisherSharingForm } from './PrivacyDetectionPage';
 import { ObservabilityPage } from './ObservabilityPage';
 import { App } from './App';
 import { PublisherPanel } from './PublisherPanel';
@@ -150,7 +150,7 @@ it.each([{permissions:['overview.read','reports.aggregate'],aggregate:false},{pe
   const url=String(input);
   if(url==='/api/session')return response({...session,user:{...session.user,language:'en'},permissions,privacy:{aggregate_only:aggregate}});
   if(url==='/api/bootstrap')return response({edition:'community',default_language:'en'});
-  if(url==='/api/shadow/aggregate')return response({items:[]});
+  if(url==='/api/shadow/aggregate?weeks=12')return response({items:[]});
   return new Response(JSON.stringify({error:'unexpected_request',message:url}),{status:404});
  });
  render(<App/>);
@@ -279,110 +279,6 @@ it('clears revealed data before refreshing aggregate-only session navigation aft
  window.removeEventListener('milvago:privacy-changed',changed);
 });
 
-// The weekly report reads either by team (the OIDC claim) or by device group. The group
-// name below opens on "=" on purpose: it is the spreadsheet-formula case of the export.
-const cell={tool:'chrome',provider:'chatgpt.com',prompts:12,responses:11,subjects:6};
-function aggregate(extra:Record<string,unknown>={},week:Record<string,unknown>={}){
- return {items:[{week_start:'2026-09-07',k:5,report:{suppressed:false,cells:[{...cell,team:'Finance',model:'model-x'}],group_cells:[{...cell,group:'=Sales',model:''}],group_suppressed:false,...week}}],k:5,coverage:'complete',teams_available:true,groups_available:true,...extra};
-}
-function serveAggregate(body:unknown){return vi.spyOn(globalThis,'fetch').mockImplementation(async input=>String(input)==='/api/shadow/aggregate'?response(body):new Response('{}',{status:404}))}
-
-it('hides the teams breakdown when the OIDC claim is unconfigured or never served',async()=>{
- serveAggregate(aggregate({teams_available:false}));
- render(wrap(<ReportsPanel/>));
- expect(await screen.findByRole('columnheader',{name:'Group'})).toBeInTheDocument();
- expect(screen.queryByRole('button',{name:'Teams'})).toBeNull();
- // A single available breakdown needs no tab bar to choose between one thing.
- expect(screen.queryByRole('group',{name:'Report breakdowns'})).toBeNull();
- expect(screen.getByRole('cell',{name:'=Sales'})).toBeInTheDocument();
-});
-
-it('offers both breakdowns and switches the table between them',async()=>{
- serveAggregate(aggregate());
- render(wrap(<ReportsPanel/>));
- expect(await screen.findByRole('columnheader',{name:'Team'})).toBeInTheDocument();
- expect(screen.getByRole('cell',{name:'Finance'})).toBeInTheDocument();
- fireEvent.click(screen.getByRole('button',{name:'Groups'}));
- expect(screen.getByRole('columnheader',{name:'Group'})).toBeInTheDocument();
- expect(screen.getByRole('cell',{name:'=Sales'})).toBeInTheDocument();
- expect(screen.queryByRole('cell',{name:'Finance'})).toBeNull();
-});
-
-it('draws the report as a map naming the active breakdown, with no journal to open',async()=>{
- serveAggregate(aggregate());
- render(wrap(<ReportsPanel/>));
- await screen.findByRole('columnheader',{name:'Team'});
- fireEvent.click(screen.getByRole('button',{name:'Cartography'}));
- expect(screen.getByRole('group',{name:'Request map: team, tool, service, model'})).toBeInTheDocument();
- // An aggregate report has no individual view to open, and its own table switch already
- // exists outside the diagram: neither of the diagram's own affordances may show up.
- expect(screen.queryByRole('button',{name:'Journal'})).toBeNull();
- expect(screen.queryByRole('button',{name:'Show table'})).toBeNull();
- fireEvent.click(screen.getByRole('button',{name:'Groups'}));
- expect(screen.getByRole('group',{name:'Request map: group, tool, service, model'})).toBeInTheDocument();
-});
-
-it('says a week predating the group breakdown has none, instead of showing it empty',async()=>{
- serveAggregate(aggregate({},{group_cells:undefined,group_suppressed:undefined}));
- render(wrap(<ReportsPanel/>));
- await screen.findByRole('columnheader',{name:'Team'});
- fireEvent.click(screen.getByRole('button',{name:'Groups'}));
- expect(screen.getByText(/never recomputed/)).toBeInTheDocument();
- expect(screen.queryByRole('table')).toBeNull();
-});
-
-it('explains withheld rows once, lets the reader close it, and keeps the per-week badge',async()=>{
- localStorage.removeItem('milvago.reports.withheldHelp');
- serveAggregate(aggregate({},{suppressed:true}));
- const {unmount}=render(wrap(<ReportsPanel/>));
- await screen.findByRole('columnheader',{name:'Team'});
- expect(screen.getByText('Why some rows are withheld')).toBeInTheDocument();
- // The threshold named in the text is the one the week was published with.
- expect(screen.getByText(/at least 5 distinct people/)).toBeInTheDocument();
- expect(screen.getByText('Rows withheld')).toBeInTheDocument();
- fireEvent.click(screen.getByRole('button',{name:'Hide the explanation'}));
- expect(screen.queryByText('Why some rows are withheld')).toBeNull();
- expect(screen.getByText('Rows withheld')).toBeInTheDocument();
- // Closed stays closed on the next visit, and can be reopened.
- unmount();
- render(wrap(<ReportsPanel/>));
- await screen.findByRole('columnheader',{name:'Team'});
- expect(screen.queryByText('Why some rows are withheld')).toBeNull();
- fireEvent.click(screen.getByRole('button',{name:'Why are rows withheld?'}));
- expect(screen.getByText('Why some rows are withheld')).toBeInTheDocument();
- localStorage.removeItem('milvago.reports.withheldHelp');
-});
-
-it('shows no withheld explanation when every row of every week is published',async()=>{
- serveAggregate(aggregate());
- render(wrap(<ReportsPanel/>));
- await screen.findByRole('columnheader',{name:'Team'});
- expect(screen.queryByText('Why some rows are withheld')).toBeNull();
- expect(screen.queryByText('Rows withheld')).toBeNull();
- expect(screen.queryByRole('button',{name:'Why are rows withheld?'})).toBeNull();
-});
-
-it('exports the displayed cells as a spreadsheet-safe CSV',async()=>{
- serveAggregate(aggregate());
- const blobs:Blob[]=[];
- Object.defineProperty(URL,'createObjectURL',{configurable:true,value:(blob:Blob)=>{blobs.push(blob);return 'blob:synthetic'}});
- Object.defineProperty(URL,'revokeObjectURL',{configurable:true,value:()=>{}});
- const click=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});
- render(wrap(<ReportsPanel/>,['reports.aggregate','reports.export']));
- await screen.findByRole('columnheader',{name:'Team'});
- fireEvent.click(screen.getByRole('button',{name:'Groups'}));
- fireEvent.click(screen.getByRole('button',{name:'Export'}));
- expect(click).toHaveBeenCalledTimes(1);
- // jsdom's Blob has no text(): read it the way a browser without that method would.
- // readAsText decodes UTF-8 and eats the byte-order mark, so the mark itself is proved
- // on the document the blob is built from, not on the decoded string.
- const text=await new Promise<string>(resolve=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result));reader.readAsText(blobs[0])});
- expect(csvDocument(['Week'],[['2026-09-07']])).toBe('﻿sep=;\r\nWeek\r\n2026-09-07\r\n');
- expect(text).toContain('Week;Group;Tool;Service;Model;Requests;Responses;Distinct subjects\r\n');
- // The group name opens on "=", so the spreadsheet must read it as text, not a formula.
- expect(text).toContain("2026-09-07;'=Sales;chrome;chatgpt.com;Unknown;12;11;6");
-});
-
 import { VaultPanel } from './VaultPanel';
 it('binds a content rotation to the displayed organization and version', async () => {
  const data={enabled:true,version:4,organization_id:session.organization.id,migrated:10,complete:true};
@@ -402,20 +298,4 @@ it('does not infer any new scope from the role name or broad legacy permissions 
   expect(can(current,permission)).toBe(false);
  }
  expect(can({...current,organization:{...current.organization,role:'viewer'},permissions:['devices.approve']},'devices.approve')).toBe(true);
-});
-it('keeps reports readable without export permission',async()=>{
- serveAggregate(aggregate());
- render(<Context.Provider value={{session:{...session,access_version:2,permissions:['reports.aggregate']},language:'en',refreshSession:async()=>{}}}><ReportsPanel/></Context.Provider>);
- await screen.findByRole('columnheader',{name:'Team'});
- expect(screen.queryByRole('button',{name:'Export'})).toBeNull();
-});
-it('sends report exports through the server under the current contract',async()=>{
- serveAggregate(aggregate());
- let path='';
- vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(function(this:HTMLAnchorElement){path=this.getAttribute('href')??''});
- render(<Context.Provider value={{session:{...session,access_version:2,permissions:['reports.aggregate','reports.export']},language:'en',refreshSession:async()=>{}}}><ReportsPanel/></Context.Provider>);
- await screen.findByRole('columnheader',{name:'Team'});
- fireEvent.click(screen.getByRole('button',{name:'Groups'}));
- fireEvent.click(screen.getByRole('button',{name:'Export'}));
- expect(path).toBe('/api/reports/export?breakdown=groups');
 });
