@@ -9,7 +9,7 @@
     <#elseif section = "form">
         <#if usernameHidden??><p class="entry-description">${msg("reauthenticate")}</p></#if>
         <#if realm.password>
-        <form id="kc-form-login" class="auth" action="${url.loginAction}" method="post">
+        <form id="kc-form-login" class="auth" action="${url.loginAction}" method="post" data-once-form>
             <#if !usernameHidden??>
                 <#if hint?has_content>
                     <@layout.identity name=hint/>
