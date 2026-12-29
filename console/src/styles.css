@@ -530,8 +530,6 @@ output.notice{margin-top:1em}
 .form-grid legend{padding-bottom:8px;font-weight:600}
 .publisher-preview{display:grid;gap:16px;min-width:0;margin-top:24px;padding-top:24px;border-top:1px solid var(--border)}
 .catalog-preview{max-width:100%;max-height:420px;overflow:auto;white-space:pre}
-.report-week-heading{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
-.report-withheld-why{margin:0 0 12px;font-size:13px}
 .privacy-table{min-width:680px}
 .privacy-table td{overflow-wrap:normal;word-break:normal}
 
@@ -567,42 +565,70 @@ output.notice{margin-top:1em}
   .catalog-selection>.row-actions{justify-content:flex-start}
 }
 
-/* ---------- Printable report (#report) ----------
-   The wrapper carries data-theme=light, so the document is light in both themes, on
-   screen and under page.pdf(). One .report-sheet is one printed page: break-before
-   plus a minimum height of the A4 content box. Chromium implements no @page margin
-   box, so the page counter is written into each sheet's footer instead — true only
-   while one sheet is one page, which the print check asserts rather than assumes. */
-.report{background:var(--bg);color:var(--text);min-height:100vh;padding:24px;display:flex;flex-direction:column;gap:24px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
-.report-controls,.report-sheet{width:100%;max-width:186mm;margin:0 auto}
-.report-controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.report-sheet{display:flex;flex-direction:column;gap:16px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-m);padding:24px}
-.report-cover{display:flex;flex-direction:column;gap:16px}
-.report-cover h1{font-size:28px;font-weight:600;letter-spacing:-.6px;margin:0}
-.report-mark{width:40px;height:40px}
-.report-meta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 24px;margin:0;font-size:13px}
-.report-meta dt{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--text-2)}
-.report-meta dd{margin:0;overflow-wrap:anywhere}
-.report-filters{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:2px}
-.report-filters span{color:var(--text-2)}
-.report-foot{margin-top:auto;padding-top:12px;border-top:1px solid var(--border);display:flex;gap:12px;justify-content:space-between;font-size:11px;color:var(--text-3)}
-@media (max-width:640px){.report{padding:12px}.report-meta{grid-template-columns:1fr}}
+/* ---------- Weekly report ---------- */
+.weekly-report{display:flex;flex-direction:column;gap:20px}
+.report-heading h2{font-size:18px;font-weight:600;margin:0}
+.report-heading p,.report-note{color:var(--text-2);font-size:13px;margin:4px 0 0}
+.report-print{display:none}
+.report-essentials p{font-size:17px;line-height:1.6;margin:0 0 4px}
+.report-items,.report-members ul,.report-trend,.report-reliability{margin:0;padding:0;list-style:none}
+.report-items li{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 0;border-top:1px solid var(--border)}
+.report-items li:first-child{border-top:0}
+.report-items li>div{display:flex;flex-direction:column;gap:2px;min-width:0;overflow-wrap:anywhere}
+.report-items li>div>span{color:var(--text-2)}
+.report-items .button{flex-shrink:0}
+.report-trend{display:flex;gap:8px;height:210px}
+.report-trend li{flex:1;min-width:0;display:grid;grid-template-rows:18px minmax(0,1fr) 18px;gap:6px;justify-items:center;align-items:end;font-size:12px;color:var(--text-2);font-variant-numeric:tabular-nums}
+.report-trend i{width:70%;max-width:46px;min-height:2px;border-radius:4px 4px 0 0;background:var(--text-3)}
+.report-trend .latest{color:var(--text);font-weight:600}
+.report-trend .latest i{background:var(--primary)}
+.report-trend .older i{height:100%;border:1px dashed var(--border-strong);background:repeating-linear-gradient(45deg,transparent 0 5px,var(--border) 5px 6px)}
+.report-trend .missing i{min-height:0}
+.report-table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.report-table :is(th,td){padding:10px 8px;border-top:1px solid var(--border);border-bottom:0;text-align:right;font-weight:400;white-space:nowrap}
+.report-table thead th{border-top:0;font-size:12px;color:var(--text-2)}
+.report-table :is(th:first-child,.report-text){text-align:left}
+.report-table .report-text{white-space:normal}
+.report-table tbody th{border-bottom:0;height:auto;font:600 13px/1.45 var(--font);letter-spacing:0;text-transform:none;color:var(--text);background:none;white-space:normal;overflow-wrap:anywhere;min-width:150px}
+.report-table tbody .report-text{min-width:180px}
+.report-table td.report-bar{width:34%}
+.report-table td.report-bar span{display:block;height:8px;min-width:2px;border-radius:4px;background:var(--primary)}
+.report-expand{display:flex;align-items:center;gap:6px;min-height:28px;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.report-expand svg{flex-shrink:0;transform:rotate(-90deg)}
+.report-expand[aria-expanded=true] svg{transform:none}
+.report-table .report-members td{border-top:0;text-align:left;white-space:normal;color:var(--text-2)}
+.report-members ul{max-width:440px;padding:10px 14px;border-radius:var(--radius-m);background:var(--surface-2)}
+.report-members li{display:flex;justify-content:space-between;gap:16px;overflow-wrap:anywhere}
+.export-control.report-export select{width:220px}
+.report-reliability{display:flex;flex-direction:column;gap:6px;color:var(--text-2)}
+@media screen and (max-width:760px){
+  .report-table .report-bar{display:none}
+  .report-items li{flex-direction:column;align-items:flex-start}
+  .report-trend li:nth-last-child(n+7){display:none}
+}
 
 @page{size:A4;margin:14mm 12mm}
 @media print{
   html,body{background:#fff}
-  .skip-link,.sidebar,.overlay,.overlay.open,.mobile-bar,.pagebar,.report-controls{display:none}
-  .report{padding:0;gap:0;min-height:0}
-  .report-sheet{max-width:none;min-height:269mm;border:0;border-radius:0;padding:0;break-before:page;break-inside:avoid}
-  .report-sheet:first-of-type{break-before:auto}
-  .kpi,.chart-svg,.provider,tr{break-inside:avoid}
+  .skip-link,.sidebar,.overlay,.overlay.open,.mobile-bar,.pagebar,.report-items .button,.report-more,.report-expand svg,.weekly-report .card-desc{display:none}
+  .report-print{display:inline}
+  .weekly-report{gap:8px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  .shell .weekly-report .card-head{padding:10px 16px 0;min-height:0;border:0}
+  .shell .weekly-report .card-body{padding:4px 16px 10px}
+  .report-essentials p{font-size:14px;margin:0}
+  .report-items li{padding:5px 0}
+  .report-trend{height:150px;font-size:11px}
+  .weekly-report .report-table :is(th,td){padding:4px 8px;height:auto}
+  .report-table td.report-bar{width:22%}
+  .report-table .report-expand{min-height:0}
+  .weekly-report .card,.kpi,.chart-svg,.provider,tr{break-inside:avoid}
   thead{display:table-header-group}
 }
 
 /* A horizontal logo is clipped to its symbol in the optional icon rail. */
 @media(min-width:901px){.collapsed .brand{width:28px;overflow:hidden}.collapsed .brand img{max-width:none}}
 :is(button,a,input,select,textarea){transition:background-color var(--mv-dur-fast) var(--mv-ease-out),border-color var(--mv-dur-fast) var(--mv-ease-out),color var(--mv-dur-fast) var(--mv-ease-out)}
-:is(.shadow-nav-caption,.dlp-eyebrow,.fd-head,.fd-facet legend,.report-meta dt){font-family:var(--mono)}
+:is(.shadow-nav-caption,.dlp-eyebrow,.fd-head,.fd-facet legend){font-family:var(--mono)}
 :is(.discovery-identifier,.catalog-identifier){font-family:var(--mono);font-size:13px}
 
 /* Technical values use the same readable data scale as their table row. */

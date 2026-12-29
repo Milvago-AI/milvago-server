@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"github.com/jackc/pgx/v5"
 	"net/http"
+	"strconv"
 	"time"
 )
+
+// maxReportWeeks is one year of weekly reports, the most one answer carries.
+const maxReportWeeks = 53
 
 func weekStart(t time.Time) time.Time {
 	t = t.UTC()
@@ -52,63 +56,7 @@ func (a *App) buildAggregateReportsLimit(ctx context.Context, tx pgx.Tx, org str
 			continue
 		}
 		var raw []byte
-		// Only the disjoint published cells are retained. Neither a grand total nor
-		// suppressed labels/counts can reveal a hidden cell by subtraction.
-		//
-		// Two breakdowns of the same week travel together: by team (the OIDC claim on
-		// the person) and by device group (Fleet > Groups). The group is read at build
-		// time and its name is frozen into the published report: a later rename, or a
-		// device moved to another group, never rewrites a week already published.
-		//
-		// They partition the *same* events, so for one (tool,provider,model) the team
-		// totals and the group totals are equal by construction. Publishing both as they
-		// come would reconstruct a withheld cell exactly by subtraction: where that
-		// triple is complete on one side and one cell is withheld on the other, the
-		// difference is the withheld count -- k respected cell by cell, broken across the
-		// pair. So a triple that falls under k on either side is `tainted`, and every
-		// cell carrying it is withheld on both sides. This is stricter than a per-cell
-		// threshold, deliberately: a cell that clears k on its own is still withheld when
-		// its sibling on the other breakdown does not.
-		//
-		// Each side keeps its own suppression flag -- one shared flag would call a
-		// breakdown complete because the other one is -- and each is raised by comparing
-		// counts, so a cell withheld only by tainting still raises it. Neither those
-		// counts nor the withheld labels leave this query.
-		e = tx.QueryRow(ctx, `WITH report_events AS MATERIALIZED (
-   SELECT e.tool,e.provider,e.model,e.kind,e.collaborator_id,
-    c.id IS NOT NULL AS attributed,d.id IS NOT NULL AS known_device,
-    coalesce(nullif(c.team,''),'unassigned') AS team,coalesce(nullif(g.name,''),'unassigned') AS device_group
-   FROM shadow_event_metadata e
-    LEFT JOIN collaborators c ON c.organization_id=e.organization_id AND c.id=e.collaborator_id
-    LEFT JOIN devices d ON d.organization_id=e.organization_id AND d.id=e.device_id
-    LEFT JOIN device_groups g ON g.organization_id=d.organization_id AND g.id=d.group_id
-   WHERE e.occurred_at >= $1 AND e.occurred_at < $2
-  ), grouped AS (
-   SELECT e.team,e.tool,e.provider,e.model,
-    count(*) FILTER(WHERE e.kind='prompt') prompts,
-    count(*) FILTER(WHERE e.kind='response') responses,count(DISTINCT e.collaborator_id) subjects
-   FROM report_events e WHERE e.attributed
-   GROUP BY 1,2,3,4
-  ), by_group AS (
-   SELECT e.device_group AS "group",e.tool,e.provider,e.model,
-    count(*) FILTER(WHERE e.kind='prompt') prompts,
-    count(*) FILTER(WHERE e.kind='response') responses,count(DISTINCT e.collaborator_id) subjects
-   FROM report_events e WHERE e.attributed AND e.known_device
-   GROUP BY 1,2,3,4
-  ), tainted AS (
-   SELECT tool,provider,model FROM grouped WHERE subjects<$3
-   UNION SELECT tool,provider,model FROM by_group WHERE subjects<$3
-  ), publishable AS (
-   SELECT g.* FROM grouped g WHERE g.subjects>=$3
-    AND NOT EXISTS(SELECT 1 FROM tainted t WHERE t.tool=g.tool AND t.provider=g.provider AND t.model=g.model)
-  ), group_publishable AS (
-   SELECT g.* FROM by_group g WHERE g.subjects>=$3
-    AND NOT EXISTS(SELECT 1 FROM tainted t WHERE t.tool=g.tool AND t.provider=g.provider AND t.model=g.model)
-  )
-  SELECT jsonb_build_object('cells',coalesce((SELECT jsonb_agg(x ORDER BY team,tool,provider,model) FROM publishable x),'[]'),
-   'suppressed',(SELECT count(*) FROM grouped)>(SELECT count(*) FROM publishable) OR EXISTS(SELECT 1 FROM report_events WHERE collaborator_id IS NULL),
-   'group_cells',coalesce((SELECT jsonb_agg(x ORDER BY x."group",x.tool,x.provider,x.model) FROM group_publishable x),'[]'),
-   'group_suppressed',(SELECT count(*) FROM by_group)>(SELECT count(*) FROM group_publishable) OR EXISTS(SELECT 1 FROM report_events WHERE collaborator_id IS NULL))`, start, end, p.Config.K).Scan(&raw)
+		e = tx.QueryRow(ctx, reportEventsQuery+reportCellsQuery(Edition == "commercial"), p.Config.K, start, end).Scan(&raw)
 		if e != nil {
 			return built, e
 		}
@@ -123,15 +71,143 @@ func (a *App) buildAggregateReportsLimit(ctx context.Context, tx pgx.Tx, org str
 	}
 	return built, nil
 }
+
+// reportEventsQuery reads one week. It is separate from the publication rules so that a
+// test can attack those rules with invented events, through the same statement.
+const reportEventsQuery = `WITH report_events AS MATERIALIZED (
+   SELECT e.tool,e.provider,e.model,e.kind,e.action,e.sensitivity,e.collaborator_id,
+    c.id IS NOT NULL AS attributed,d.id IS NOT NULL AS known_device,
+    coalesce(nullif(c.team,''),'unassigned') AS team,coalesce(nullif(g.name,''),'unassigned') AS device_group
+   FROM shadow_event_metadata e
+    LEFT JOIN collaborators c ON c.organization_id=e.organization_id AND c.id=e.collaborator_id
+    LEFT JOIN devices d ON d.organization_id=e.organization_id AND d.id=e.device_id
+    LEFT JOIN device_groups g ON g.organization_id=d.organization_id AND g.id=d.group_id
+   WHERE e.occurred_at >= $2 AND e.occurred_at < $3
+  )`
+
+// reportCellsQuery publishes the disjoint cells of a week, then coarser totals. Neither a total nor
+// suppressed labels/counts can reveal a hidden cell by subtraction.
+//
+// Two breakdowns of the same week travel together: by team (the OIDC claim on
+// the person) and by device group (Fleet > Groups). The group is read at build
+// time and its name is frozen into the published report: a later rename, or a
+// device moved to another group, never rewrites a week already published.
+//
+// They partition the *same* events, so for one (tool,provider,model) the team
+// totals and the group totals are equal by construction. Publishing both as they
+// come would reconstruct a withheld cell exactly by subtraction: where that
+// triple is complete on one side and one cell is withheld on the other, the
+// difference is the withheld count -- k respected cell by cell, broken across the
+// pair. So a triple that falls under k on either side is `tainted`, and every
+// cell carrying it is withheld on both sides. This is stricter than a per-cell
+// threshold, deliberately: a cell that clears k on its own is still withheld when
+// its sibling on the other breakdown does not.
+//
+// Each side keeps its own suppression flag -- one shared flag would call a
+// breakdown complete because the other one is -- and each is raised by comparing
+// counts, so a cell withheld only by tainting still raises it. Neither those
+// counts nor the withheld labels leave this query.
+//
+// The cells alone withhold most of the usage of a small fleet: the threshold applies to a
+// browser and a model, not to a service. So each service also gets a total, and a total by
+// team -- by group where no team is known, never both: crossing the two would isolate the
+// people one of them withholds. These totals contain the cells, hence the rule that keeps them safe:
+// whatever a published total leaves unexplained covers nobody, or at least k people. A
+// service that breaks it publishes no total at all. The blocked and
+// sensitive counts follow the same rule among the people they concern; a withheld count is
+// null, which is not zero.
+func reportCellsQuery(sensitivity bool) string {
+	sensitiveService, sensitiveMember := "", ""
+	if sensitivity {
+		sensitiveService, sensitiveMember = ",'sensitive',CASE WHEN show_sensitive THEN sensitive END", ",'sensitive',sensitive"
+	}
+	return `, grouped AS (
+   SELECT e.team,e.tool,e.provider,e.model,
+    count(*) FILTER(WHERE e.kind='prompt') prompts,
+    count(*) FILTER(WHERE e.kind='response') responses,count(DISTINCT e.collaborator_id) subjects
+   FROM report_events e WHERE e.attributed
+   GROUP BY 1,2,3,4
+  ), by_group AS (
+   SELECT e.device_group AS "group",e.tool,e.provider,e.model,
+    count(*) FILTER(WHERE e.kind='prompt') prompts,
+    count(*) FILTER(WHERE e.kind='response') responses,count(DISTINCT e.collaborator_id) subjects
+   FROM report_events e WHERE e.attributed AND e.known_device
+   GROUP BY 1,2,3,4
+  ), tainted AS (
+   SELECT tool,provider,model FROM grouped WHERE subjects<$1
+   UNION SELECT tool,provider,model FROM by_group WHERE subjects<$1
+   UNION SELECT tool,provider,model FROM report_events WHERE attributed AND NOT known_device
+    GROUP BY 1,2,3 HAVING count(DISTINCT collaborator_id)<$1
+  ), publishable AS (
+   SELECT g.* FROM grouped g WHERE g.subjects>=$1
+    AND NOT EXISTS(SELECT 1 FROM tainted t WHERE t.tool=g.tool AND t.provider=g.provider AND t.model=g.model)
+  ), group_publishable AS (
+   SELECT g.* FROM by_group g WHERE g.subjects>=$1
+    AND NOT EXISTS(SELECT 1 FROM tainted t WHERE t.tool=g.tool AND t.provider=g.provider AND t.model=g.model)
+  ), person_usage AS MATERIALIZED (
+   SELECT e.collaborator_id,e.team,e.device_group,e.known_device,e.provider,t.tool IS NOT NULL AS hidden,
+    count(*) FILTER(WHERE e.kind='prompt') prompts,count(*) FILTER(WHERE e.kind='response') responses,
+    count(*) FILTER(WHERE e.kind='prompt' AND e.action='blocked') blocked,
+    count(*) FILTER(WHERE e.kind='prompt' AND e.sensitivity='sensitive') sensitive
+   FROM report_events e LEFT JOIN tainted t ON t.tool=e.tool AND t.provider=e.provider AND t.model=e.model
+   WHERE e.attributed GROUP BY 1,2,3,4,5,6
+  ), axis AS (
+   SELECT CASE WHEN EXISTS(SELECT 1 FROM person_usage WHERE team<>'unassigned') THEN 'teams' ELSE 'groups' END AS name
+  ), member_usage AS (
+   SELECT CASE WHEN x.name='teams' THEN u.team WHEN u.known_device THEN u.device_group END AS name,u.*
+   FROM person_usage u CROSS JOIN axis x
+  ), member_cells AS (
+   SELECT name,provider,sum(prompts) prompts,sum(responses) responses,sum(blocked) blocked,sum(sensitive) sensitive,
+    name IS NOT NULL AND count(DISTINCT collaborator_id)>=$1
+     AND count(DISTINCT collaborator_id) FILTER(WHERE hidden) NOT BETWEEN 1 AND $1-1 AS published,
+    count(DISTINCT collaborator_id) FILTER(WHERE blocked>0) NOT BETWEEN 1 AND $1-1 AS blocked_ok,
+    count(DISTINCT collaborator_id) FILTER(WHERE sensitive>0) NOT BETWEEN 1 AND $1-1 AS sensitive_ok
+   FROM member_usage GROUP BY 1,2
+  ), services AS (
+   SELECT u.provider,sum(u.prompts) prompts,sum(u.responses) responses,sum(u.blocked) blocked,sum(u.sensitive) sensitive,
+    count(DISTINCT u.collaborator_id)>=$1
+     AND count(DISTINCT u.collaborator_id) FILTER(WHERE NOT c.published AND u.hidden) NOT BETWEEN 1 AND $1-1 AS published,
+    count(DISTINCT u.collaborator_id) FILTER(WHERE u.blocked>0) NOT BETWEEN 1 AND $1-1
+     AND count(DISTINCT u.collaborator_id) FILTER(WHERE u.blocked>0 AND NOT(c.published AND c.blocked_ok)) NOT BETWEEN 1 AND $1-1 AS show_blocked,
+    count(DISTINCT u.collaborator_id) FILTER(WHERE u.sensitive>0) NOT BETWEEN 1 AND $1-1
+     AND count(DISTINCT u.collaborator_id) FILTER(WHERE u.sensitive>0 AND NOT(c.published AND c.sensitive_ok)) NOT BETWEEN 1 AND $1-1 AS show_sensitive
+   FROM member_usage u JOIN member_cells c ON c.provider=u.provider AND c.name IS NOT DISTINCT FROM u.name
+   GROUP BY 1
+  ), service_members AS (
+   SELECT c.name,c.provider,c.prompts,c.responses,
+    CASE WHEN s.show_blocked AND c.blocked_ok THEN c.blocked END AS blocked,
+    CASE WHEN s.show_sensitive AND c.sensitive_ok THEN c.sensitive END AS sensitive
+   FROM member_cells c JOIN services s USING(provider) WHERE s.published AND c.published
+  )
+  SELECT jsonb_build_object('cells',coalesce((SELECT jsonb_agg(x ORDER BY team,tool,provider,model) FROM publishable x),'[]'),
+   'suppressed',(SELECT count(*) FROM grouped)>(SELECT count(*) FROM publishable) OR EXISTS(SELECT 1 FROM report_events WHERE collaborator_id IS NULL),
+   'group_cells',coalesce((SELECT jsonb_agg(x ORDER BY x."group",x.tool,x.provider,x.model) FROM group_publishable x),'[]'),
+   'group_suppressed',(SELECT count(*) FROM by_group)>(SELECT count(*) FROM group_publishable) OR EXISTS(SELECT 1 FROM report_events WHERE collaborator_id IS NULL),
+   'services',coalesce((SELECT jsonb_agg(jsonb_build_object('provider',provider,'prompts',prompts,'responses',responses,
+     'blocked',CASE WHEN show_blocked THEN blocked END` + sensitiveService + `) ORDER BY provider) FROM services WHERE published),'[]'),
+   'breakdown',(SELECT name FROM axis),
+   'service_members',coalesce((SELECT jsonb_agg(jsonb_build_object('name',name,'provider',provider,'prompts',prompts,'responses',responses,
+     'blocked',blocked` + sensitiveMember + `) ORDER BY name,provider) FROM service_members),'[]'),
+   'services_withheld',EXISTS(SELECT 1 FROM services WHERE NOT published) OR EXISTS(SELECT 1 FROM report_events WHERE collaborator_id IS NULL))`
+}
+
 func (a *App) aggregateReports(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
 	if !hasPermission(s.Permissions, permReportsAggregate) {
 		return forbidden()
 	}
 	// No ad hoc intersections, rolling periods, or individual filters.
 	for k := range r.URL.Query() {
-		if k != "week" {
+		if k != "week" && k != "weeks" {
 			return bad("Reports accept only a complete week selection.")
 		}
+	}
+	weeks := maxReportWeeks
+	if r.URL.Query().Has("weeks") {
+		n, e := strconv.Atoi(r.URL.Query().Get("weeks"))
+		if e != nil || n < 1 || n > maxReportWeeks {
+			return bad("Weeks must be between 1 and 53.")
+		}
+		weeks = n
 	}
 	week := r.URL.Query().Get("week")
 	if week != "" {
@@ -144,7 +220,7 @@ func (a *App) aggregateReports(w http.ResponseWriter, r *http.Request, tx pgx.Tx
 	if e != nil {
 		return e
 	}
-	rows, e := tx.Query(r.Context(), `SELECT week_start::text,k,report FROM aggregate_reports WHERE expires_at>now() AND ($1='' OR week_start::text=$1) AND k >= $2 ORDER BY week_start DESC LIMIT 53`, week, p.Config.K)
+	rows, e := tx.Query(r.Context(), `SELECT week_start::text,k,report FROM aggregate_reports WHERE expires_at>now() AND ($1='' OR week_start::text=$1) AND k >= $2 ORDER BY week_start DESC LIMIT $3`, week, p.Config.K, weeks)
 	if e != nil {
 		return e
 	}

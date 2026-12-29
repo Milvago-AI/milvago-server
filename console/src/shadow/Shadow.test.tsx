@@ -28,7 +28,7 @@ async function showAdvancedMap(current = session) {
   const view = show(<CartographyPage />, current);
   fireEvent.click(await screen.findByRole('button', { name: 'Diagramme complet' }));
   fireEvent.click(screen.getByText('Options avancées'));
-  fireEvent.click(screen.getByText('Rapports et exports'));
+  fireEvent.click(screen.getByText('Exports'));
   return view;
 }
 beforeEach(() => { location.hash = ''; Object.defineProperty(HTMLDialogElement.prototype, 'showModal', { configurable: true, value() { this.setAttribute('open', ''); } }); Object.defineProperty(HTMLDialogElement.prototype, 'close', { configurable: true, value() { this.removeAttribute('open'); } }); });

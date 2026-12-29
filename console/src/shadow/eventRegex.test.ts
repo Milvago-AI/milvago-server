@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { formatEventQuery, parseEventQuery, splitRegexSelections, validSearchRegex } from './eventQuery';
-import { conversationsLink, criteriaFromHash, reportLink } from './filters';
+import { conversationsLink, criteriaFromHash } from './filters';
 
 it('searches partial and alternative service names and model prefixes as regex', () => {
   expect(parseEventQuery('service:chatgpt model:^gpt', {})).toEqual({ ok: true, criteria: { provider: 'chatgpt', model: '^gpt', regex: ['provider', 'model'] } });
@@ -31,13 +31,11 @@ it('refuses non-text input and a mix of exact and pattern selections for one fie
   expect(parseEventQuery('service:=literal service:pattern', {})).toMatchObject({ ok: false });
 });
 
-it('retains regex semantics in journal/report links and on reload', () => {
+it('retains regex semantics in journal links and on reload', () => {
   const scope = { provider: 'chatgpt', model: '^gpt', regex: ['provider', 'model'] };
   const link = conversationsLink(scope);
   expect(new URLSearchParams(link.split('?')[1]).getAll('regex')).toEqual(['provider', 'model']);
   location.hash = link;
   expect(criteriaFromHash()).toMatchObject(scope);
-  const report = reportLink(scope);
-  expect(new URLSearchParams(report.split('?')[1]).getAll('regex')).toEqual(['provider', 'model']);
   location.hash = '';
 });

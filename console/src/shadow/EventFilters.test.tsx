@@ -153,7 +153,7 @@ it('loads saved views from a compact menu and saves the exact scope only on expl
   expect(writes[0].body).toEqual({ name: 'Synthetic saved scope', shared: false, criteria: saved.criteria });
   expect(document.querySelector('b')).toBeNull();
 });
-it('carries inherited repeated criteria through conversation requests and report links', async () => {
+it('carries inherited repeated criteria through conversation requests', async () => {
   const user = userEvent.setup(), reads: string[] = [];
   location.hash = '#events?from='+period.from+'&to='+period.to+'&provider=first.example&provider=second.example&tool=chrome&kind=prompt';
   vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
@@ -166,7 +166,4 @@ it('carries inherited repeated criteria through conversation requests and report
   await waitFor(() => expect(reads.filter(url => url.startsWith('/api/shadow/conversations?')).at(-1)).toContain('provider=second.example'));
   const last = new URLSearchParams(reads.filter(url => url.startsWith('/api/shadow/conversations?')).at(-1)!.split('?')[1]);
   expect(last.getAll('provider')).toEqual(['second.example']); expect(last.get('tool')).toBe('chrome'); expect(last.get('kind')).toBe('prompt'); expect(last.get('offset')).toBe('0');
-  await user.click(screen.getByRole('button', { name: 'Reports and exports' }));
-  const report = new URLSearchParams(screen.getByRole('link', { name: 'Synthesis report' }).getAttribute('href')!.split('?')[1]);
-  expect(report.getAll('provider')).toEqual(['second.example']); expect(report.get('tool')).toBe('chrome'); expect(report.get('from')).toBe(period.from);
 });
