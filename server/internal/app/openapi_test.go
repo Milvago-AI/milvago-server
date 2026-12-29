@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -38,55 +39,21 @@ func (d openAPI) mismatch(at string, v, s any) string {
 		return at + ": no schema"
 	}
 	if choices, ok := schema["anyOf"].([]any); ok {
-		last := ""
-		for _, choice := range choices {
-			if last = d.mismatch(at, v, choice); last == "" {
-				return ""
-			}
-		}
-		return last
+		return d.choiceMismatch(at, v, choices)
 	}
-	types := []string{}
-	switch t := schema["type"].(type) {
-	case nil:
+	if schema["type"] == nil {
 		return ""
-	case string:
-		types = append(types, t)
-	case []any:
-		for _, one := range t {
-			types = append(types, one.(string))
-		}
 	}
-	kind := "null"
-	switch x := v.(type) {
-	case bool:
-		kind = "boolean"
-	case string:
-		kind = "string"
-	case json.Number:
-		kind = "integer"
-		if _, err := x.Int64(); err != nil {
-			kind = "number"
-		}
-	case []any:
-		kind = "array"
-	case map[string]any:
-		kind = "object"
+	types, several := schema["type"].([]any)
+	if !several {
+		types = []any{schema["type"]}
 	}
-	if !slices.Contains(types, kind) {
+	if kind := jsonKind(v); !slices.Contains(types, any(kind)) {
 		return fmt.Sprintf("%s is %s, described as %v", at, kind, types)
 	}
 	switch x := v.(type) {
 	case string:
-		if enum, ok := schema["enum"].([]any); ok && !slices.Contains(enum, any(x)) {
-			return fmt.Sprintf("%s: %q is not in %v", at, x, enum)
-		}
-		_, notTime := time.Parse(time.RFC3339Nano, x)
-		_, notDate := time.Parse(time.DateOnly, x)
-		format := schema["format"]
-		if format == "date-time" && notTime != nil || format == "date" && notDate != nil || format == "uuid" && !uuidPattern.MatchString(x) {
-			return fmt.Sprintf("%s: %q is not a %v", at, x, format)
-		}
+		return textMismatch(at, x, schema)
 	case []any:
 		for i, item := range x {
 			if e := d.mismatch(fmt.Sprintf("%s[%d]", at, i), item, schema["items"]); e != "" {
@@ -94,26 +61,82 @@ func (d openAPI) mismatch(at string, v, s any) string {
 			}
 		}
 	case map[string]any:
-		properties, _ := schema["properties"].(map[string]any)
-		required, _ := schema["required"].([]any)
-		for _, key := range required {
-			if _, ok := x[key.(string)]; !ok {
-				return fmt.Sprintf("%s.%v is required and absent", at, key)
-			}
+		return d.objectMismatch(at, x, schema)
+	}
+	return ""
+}
+
+func (d openAPI) choiceMismatch(at string, v any, choices []any) string {
+	last := ""
+	for _, choice := range choices {
+		if last = d.mismatch(at, v, choice); last == "" {
+			break
 		}
-		for key, value := range x {
-			described, ok := properties[key]
-			if !ok {
-				if described, ok = schema["additionalProperties"]; !ok {
-					return at + "." + key + " is not described"
-				}
-				if described == true {
-					continue
-				}
-			}
-			if e := d.mismatch(at+"."+key, value, described); e != "" {
-				return e
-			}
+	}
+	return last
+}
+
+func jsonKind(v any) string {
+	switch x := v.(type) {
+	case bool:
+		return "boolean"
+	case string:
+		return "string"
+	case json.Number:
+		if _, err := x.Int64(); err != nil {
+			return "number"
+		}
+		return "integer"
+	case []any:
+		return "array"
+	case map[string]any:
+		return "object"
+	}
+	return "null"
+}
+
+func textMismatch(at, text string, schema map[string]any) string {
+	if enum, ok := schema["enum"].([]any); ok && !slices.Contains(enum, any(text)) {
+		return fmt.Sprintf("%s: %q is not in %v", at, text, enum)
+	}
+	valid := true
+	switch schema["format"] {
+	case "date-time":
+		_, err := time.Parse(time.RFC3339Nano, text)
+		valid = err == nil
+	case "date":
+		_, err := time.Parse(time.DateOnly, text)
+		valid = err == nil
+	case "uuid":
+		valid = uuidPattern.MatchString(text)
+	}
+	if !valid {
+		return fmt.Sprintf("%s: %q is not a %v", at, text, schema["format"])
+	}
+	return ""
+}
+
+func (d openAPI) objectMismatch(at string, object, schema map[string]any) string {
+	required, _ := schema["required"].([]any)
+	for _, key := range required {
+		if _, ok := object[key.(string)]; !ok {
+			return fmt.Sprintf("%s.%v is required and absent", at, key)
+		}
+	}
+	properties, _ := schema["properties"].(map[string]any)
+	for key, value := range object {
+		described, ok := properties[key]
+		if !ok {
+			described, ok = schema["additionalProperties"]
+		}
+		if !ok {
+			return at + "." + key + " is not described"
+		}
+		if described == true {
+			continue
+		}
+		if e := d.mismatch(at+"."+key, value, described); e != "" {
+			return e
 		}
 	}
 	return ""
@@ -146,6 +169,110 @@ func seedOpenAPI(t *testing.T, p *projectionFixture) {
 	}
 }
 
+// apiOperation is one described route, ready to be called as an API key would.
+type apiOperation struct {
+	doc            openAPI
+	p              *projectionFixture
+	id, target     string
+	spec           map[string]any
+	base, optional url.Values
+}
+
+// handlerSource is the server's code. The server ignores unknown parameters, so an
+// answer cannot reveal a misspelled name.
+// shortcut: only shows that some handler reads a name, compare rows if one slips by.
+func handlerSource(t *testing.T) string {
+	t.Helper()
+	files, _ := filepath.Glob("*.go")
+	source := ""
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		code, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source += string(code)
+	}
+	return source
+}
+
+func (o *apiOperation) addParameter(t *testing.T, parameter map[string]any, source string, required map[string]string) {
+	t.Helper()
+	name := parameter["name"].(string)
+	if parameter["in"] == "query" && !strings.Contains(source, `"`+name+`"`) {
+		t.Error("the server never reads the parameter", name)
+	}
+	example, hasExample := parameter["x-example"]
+	switch {
+	case parameter["required"] == true:
+		value := required[o.id+"."+name]
+		if value == "" {
+			t.Fatal("no fixture value for", name)
+		}
+		if parameter["in"] == "path" {
+			o.target = strings.Replace(o.target, "{"+name+"}", value, 1)
+		} else {
+			o.base.Set(name, value)
+		}
+	case name == "from" || name == "to":
+		// A fixed example would leave the period the server accepts.
+		o.optional.Set(name, time.Now().UTC().Add(-time.Hour).Format(time.RFC3339))
+	case hasExample:
+		o.optional.Set(name, fmt.Sprint(example))
+	case name != "cursor" && name != "before":
+		t.Error("no value to check", name)
+	}
+}
+
+// check calls the route and compares its answer with the description.
+func (o *apiOperation) check(t *testing.T, query url.Values) map[string]any {
+	t.Helper()
+	w := o.p.as("key", "GET", o.target+"?"+query.Encode(), nil)
+	if w.Code != 200 {
+		t.Errorf("%s?%s: HTTP %d %s", o.target, query.Encode(), w.Code, w.Body)
+		return nil
+	}
+	decoder := json.NewDecoder(w.Body)
+	decoder.UseNumber()
+	var body map[string]any
+	if err := decoder.Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	answer := o.spec["responses"].(map[string]any)["200"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)
+	if e := o.doc.mismatch("answer", body, answer["schema"]); e != "" {
+		t.Error(e)
+	}
+	return body
+}
+
+func (o *apiOperation) checkPeriod(t *testing.T) {
+	t.Helper()
+	_, limited := o.spec["responses"].(map[string]any)["409"]
+	if limited != o.optional.Has("from") {
+		t.Error("the 31-day limit of a period must be described")
+	}
+	if limited {
+		from := url.Values{"from": {time.Now().UTC().AddDate(0, 0, -32).Format(time.RFC3339)}}
+		requireHTTP(t, o.p.as("key", "GET", o.target+"?"+from.Encode(), nil), 409)
+	}
+}
+
+// checkAnswers calls the route without its optional parameters, then with each of them.
+func (o *apiOperation) checkAnswers(t *testing.T) {
+	t.Helper()
+	if items, listed := o.check(t, o.base)["items"].([]any); listed && len(items) == 0 {
+		t.Error("no row was checked")
+	}
+	for name, value := range o.optional {
+		query := maps.Clone(o.base)
+		query[name] = value
+		o.check(t, query)
+	}
+	o.checkPeriod(t)
+}
+
 // The published description must name real routes with their real permission, only
 // parameters the server accepts, and exactly the fields it returns.
 func TestOpenAPIDescribesTheServer(t *testing.T) {
@@ -163,96 +290,24 @@ func TestOpenAPIDescribesTheServer(t *testing.T) {
 	for _, route := range p.a.routes {
 		permissions[route.Pattern] = route.Permission
 	}
-	// The server ignores unknown parameters, so an answer cannot reveal a misspelled name.
-	// shortcut: only checks that some handler reads this name, compare rows if one slips by.
-	source := ""
-	files, _ := filepath.Glob("*.go")
-	for _, file := range files {
-		if !strings.HasSuffix(file, "_test.go") {
-			code, err := os.ReadFile(file)
-			if err != nil {
-				t.Fatal(err)
-			}
-			source += string(code)
-		}
-	}
-	fixture := map[string]string{
+	source := handlerSource(t)
+	required := map[string]string{
 		"getEvent.id": p.event, "getEvent.device_id": p.device, "getConversation.key": "event:" + p.event, "getConversation.device_id": p.device,
 		"getApplication.id": "openclaw", "listApplicationLocations.id": "openclaw", "listApplicationInstances.id": "openclaw", "listPlatformDevices.provider": "aggregator.example.invalid",
 	}
 	for path, item := range doc["paths"].(map[string]any) {
-		operation := item.(map[string]any)["get"].(map[string]any)
-		id := operation["operationId"].(string)
-		t.Run(id, func(t *testing.T) {
+		spec := item.(map[string]any)["get"].(map[string]any)
+		o := &apiOperation{doc: doc, p: p, id: spec["operationId"].(string), target: path, spec: spec, base: url.Values{}, optional: url.Values{}}
+		t.Run(o.id, func(t *testing.T) {
 			permission, mounted := permissions["GET "+path]
-			if !mounted || permission != operation["x-permission"] {
-				t.Fatalf("%s: mounted %v with %q, described with %q", path, mounted, permission, operation["x-permission"])
+			if !mounted || permission != spec["x-permission"] || !strings.Contains(spec["description"].(string), permission) {
+				t.Fatalf("%s: mounted %v with %q, described with %q", path, mounted, permission, spec["x-permission"])
 			}
-			if !strings.Contains(operation["description"].(string), permission) {
-				t.Errorf("the description does not name %s", permission)
-			}
-			target, base, optional := path, url.Values{}, url.Values{}
-			parameters, _ := operation["parameters"].([]any)
+			parameters, _ := spec["parameters"].([]any)
 			for _, one := range parameters {
-				parameter := doc.resolve(one)
-				name := parameter["name"].(string)
-				if parameter["in"] == "query" && !strings.Contains(source, `"`+name+`"`) {
-					t.Error("the server never reads the parameter", name)
-				}
-				if parameter["required"] == true {
-					value, ok := fixture[id+"."+name]
-					if !ok {
-						t.Fatal("no fixture value for", name)
-					}
-					if parameter["in"] == "path" {
-						target = strings.Replace(target, "{"+name+"}", value, 1)
-					} else {
-						base.Set(name, value)
-					}
-				} else if name == "from" || name == "to" {
-					// A fixed example would leave the period the server accepts.
-					optional.Set(name, time.Now().UTC().Add(-time.Hour).Format(time.RFC3339))
-				} else if example, ok := parameter["x-example"]; ok {
-					optional.Set(name, fmt.Sprint(example))
-				} else if name != "cursor" && name != "before" {
-					t.Error("no value to check", name)
-				}
+				o.addParameter(t, doc.resolve(one), source, required)
 			}
-			schema := operation["responses"].(map[string]any)["200"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)["schema"]
-			check := func(query url.Values) map[string]any {
-				t.Helper()
-				w := p.as("key", "GET", target+"?"+query.Encode(), nil)
-				if w.Code != 200 {
-					t.Errorf("%s?%s: HTTP %d %s", target, query.Encode(), w.Code, w.Body)
-					return nil
-				}
-				decoder := json.NewDecoder(w.Body)
-				decoder.UseNumber()
-				var body map[string]any
-				if err := decoder.Decode(&body); err != nil {
-					t.Fatal(err)
-				}
-				if e := doc.mismatch("answer", body, schema); e != "" {
-					t.Error(e)
-				}
-				return body
-			}
-			if items, listed := check(base)["items"].([]any); listed && len(items) == 0 {
-				t.Error("no row was checked")
-			}
-			if _, limited := operation["responses"].(map[string]any)["409"]; limited != optional.Has("from") {
-				t.Error("the 31-day limit of a period must be described")
-			} else if limited {
-				from := url.Values{"from": {time.Now().UTC().AddDate(0, 0, -32).Format(time.RFC3339)}}
-				requireHTTP(t, p.as("key", "GET", target+"?"+from.Encode(), nil), 409)
-			}
-			for name := range optional {
-				query := url.Values{name: optional[name]}
-				for key, value := range base {
-					query[key] = value
-				}
-				check(query)
-			}
+			o.checkAnswers(t)
 		})
 	}
 }
