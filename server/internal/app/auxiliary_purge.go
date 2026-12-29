@@ -146,7 +146,8 @@ func (a *App) purgeExpiredAuxiliaryBatches(ctx context.Context, org string) erro
 }
 
 // buildAggregateReportBatch publishes at most one week. Each slice of the week is read in its
-// own short transaction, so that a large fleet holds no lock for the whole reading.
+// own short transaction, so that a large fleet holds no lock for the whole reading. It returns 1
+// when a week was due, even if it was no longer to publish at the end: others may follow.
 func (a *App) buildAggregateReportBatch(ctx context.Context, org string) (int, error) {
 	var week reportWeek
 	due := func(tx pgx.Tx, now time.Time) error {
@@ -178,15 +179,13 @@ func (a *App) buildAggregateReportBatch(ctx context.Context, org string) (int, e
 		}
 		from = from.Add(step)
 	}
-	count := 0
-	err := a.reportTransaction(ctx, org, func(tx pgx.Tx, now time.Time) (err error) {
+	return 1, a.reportTransaction(ctx, org, func(tx pgx.Tx, now time.Time) (err error) {
 		// Settings may have changed since the first slice: publish under the current ones.
 		if err = due(tx, now); err == nil && week.start.Equal(first) {
-			count, err = week.publish(ctx, tx, org, uses)
+			_, err = week.publish(ctx, tx, org, uses)
 		}
 		return err
 	})
-	return count, err
 }
 
 func (a *App) reportTransaction(ctx context.Context, org string, work func(pgx.Tx, time.Time) error) error {

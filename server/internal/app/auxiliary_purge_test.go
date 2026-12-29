@@ -108,6 +108,30 @@ func TestBoundedAggregateReportOneWeekPerCommit(t *testing.T) {
 	}
 }
 
+// A week that someone else published meanwhile must not hide the next ones.
+func TestBoundedAggregateReportContinuesAfterAConflict(t *testing.T) {
+	f := newObservabilityFixture(t)
+	ctx := context.Background()
+	for _, sql := range []string{
+		`UPDATE privacy_settings SET created_at=now()-interval '60 days'`,
+		`CREATE FUNCTION public.publish_first() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ IF pg_trigger_depth()=1 THEN INSERT INTO public.aggregate_reports SELECT NEW.*; END IF; RETURN NEW; END $$`,
+		`CREATE TRIGGER publish_first BEFORE INSERT ON aggregate_reports FOR EACH ROW EXECUTE FUNCTION public.publish_first()`,
+	} {
+		if _, err := f.admin.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer f.admin.Exec(ctx, `DROP FUNCTION public.publish_first() CASCADE`)
+	if err := f.a.buildAggregateReportBatches(ctx, f.org); err != nil {
+		t.Fatal(err)
+	}
+	var published int
+	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM aggregate_reports`).Scan(&published); err != nil || published < 2 {
+		t.Fatal("the backlog stopped at the first conflict", published, err)
+	}
+}
+
 // Slices must neither lose nor count twice what a week holds, up to its very edges.
 func TestBoundedAggregateReportReadsTheWholeWeek(t *testing.T) {
 	f, _, device := privacyFixture(t)
