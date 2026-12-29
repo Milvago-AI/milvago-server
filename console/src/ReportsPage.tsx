@@ -32,15 +32,20 @@ function evolution(usage: { prompts: number; previous: number | undefined }, t: 
   return value === 0 ? t('reportStable') : formats.signed(value);
 }
 
+function variationText(summary: ReportSummary, t: Translate, formats: Formats) {
+  const variation = summary.comparable ? change(summary.requests, summary.requestsBefore) : undefined;
+  if (variation === undefined) return t('reportNoComparison');
+  return variation === 0 ? t('reportSameLevel') : t('reportVariation', [formats.signed(variation)]);
+}
+
 function Essentials({ summary, sensitivity }: Readonly<{ summary: ReportSummary; sensitivity: boolean }>) {
   const t = useText(), formats = useFormats();
   const { requests, blocked, sensitive } = summary;
-  const variation = summary.comparable ? change(requests, summary.requestsBefore) : undefined;
   const first = summary.services[0];
   const share = (count: Count, exact: 'reportShareBlocked' | 'reportShareSensitive', floor: 'reportShareBlockedFloor' | 'reportShareSensitiveFloor') =>
     t(count.partial ? floor : exact, [formats.share(percent(count.value, requests))]);
   return <Card title={t('reportEssentials')} className="report-essentials">
-    <p><strong>{t('reportRequests', [formats.count(requests)])}</strong> {variation === undefined ? t('reportNoComparison') : variation === 0 ? t('reportSameLevel') : t('reportVariation', [formats.signed(variation)])}</p>
+    <p><strong>{t('reportRequests', [formats.count(requests)])}</strong> {variationText(summary, t, formats)}</p>
     {requests > 0 && first && <p>{t('reportFirstService', [first.name, formats.share(percent(first.prompts, requests))])}</p>}
     {requests > 0 && <p>{sensitivity && `${share(sensitive, 'reportShareSensitive', 'reportShareSensitiveFloor')} `}{share(blocked, 'reportShareBlocked', 'reportShareBlockedFloor')}</p>}
   </Card>;
@@ -71,7 +76,10 @@ function Highlights({ summary }: Readonly<{ summary: ReportSummary }>) {
 function TrendChart({ weeks }: Readonly<{ weeks: Trend[] }>) {
   const t = useText(), formats = useFormats();
   const most = Math.max(...weeks.map(week => week.prompts), 1);
-  const text = (week: Trend) => week.state === 'measured' ? formats.count(week.prompts) : t(week.state === 'older' ? 'reportWeekOlder' : 'reportWeekMissing');
+  const text = (week: Trend) => {
+    if (week.state === 'measured') return formats.count(week.prompts);
+    return t(week.state === 'older' ? 'reportWeekOlder' : 'reportWeekMissing');
+  };
   return <Card title={t('reportTrend')}>
     <ol className="report-trend">{weeks.map((week, index) => <li key={week.week} className={index === weeks.length - 1 ? `${week.state} latest` : week.state}>
       <span className="report-trend-value">{week.state === 'measured' ? text(week) : <span className="sr-only">{text(week)}</span>}</span>
@@ -98,13 +106,13 @@ function Services({ summary, sensitivity }: Readonly<{ summary: ReportSummary; s
     .sort((a, b) => b.prompts - a.prompts);
   return <Card title={t('services')} description={t(summary.breakdown === 'teams' ? 'reportServicesTeams' : 'reportServicesGroups')}>
     <div className="table-scroll"><table className="report-table">
-      <thead><tr><th>{t('service')}</th><th className="report-bar" aria-hidden="true" /><th>{t('requests')}</th><th>{t('reportEvolution')}</th>{sensitivity && <th>{t('reportSensitive')}</th>}<th>{t('blocked')}</th></tr></thead>
+      <thead><tr><th>{t('service')}</th><td className="report-bar" /><th>{t('requests')}</th><th>{t('reportEvolution')}</th>{sensitivity && <th>{t('reportSensitive')}</th>}<th>{t('blocked')}</th></tr></thead>
       {shown.map(service => {
         const expanded = open === service.name;
         const rows = expanded ? membersOf(service) : [];
         return <tbody key={service.name}><tr>
           <th scope="row"><button type="button" className="report-expand" aria-expanded={expanded} onClick={() => setOpen(expanded ? undefined : service.name)}><Icon name="chevron" size={14} /><span>{service.name}</span></button></th>
-          <td className="report-bar" aria-hidden="true"><span style={{ width: `${(service.prompts / most) * 100}%` }} /></td>
+          <td className="report-bar"><span style={{ width: `${(service.prompts / most) * 100}%` }} /></td>
           <td>{formats.count(service.prompts)}</td><td>{evolution(service, t, formats)}</td>
           {sensitivity && <td><CountCell count={service.sensitive} k={summary.k} /></td>}<td><CountCell count={service.blocked} k={summary.k} /></td>
         </tr>{expanded && <tr className="report-members"><td colSpan={sensitivity ? 6 : 5}>{rows.length
@@ -133,7 +141,7 @@ function Reliability({ summary }: Readonly<{ summary: ReportSummary }>) {
   return <Card title={t('reportReliability')}><ul className="report-reliability">
     <li>{t('reportReliabilityPeople', [summary.k])}</li>
     {summary.withheld && <li>{t('reportReliabilityWithheld')}</li>}
-    {summary.missing.length > 0 && <li>{t('reportTrendMissing', [summary.missing.map(formats.short).join(', ')])}</li>}
+    {summary.missing.length > 0 && <li>{t('reportTrendMissing', [summary.missing.map(week => formats.short(week)).join(', ')])}</li>}
   </ul></Card>;
 }
 
@@ -169,6 +177,7 @@ export function ReportsPage() {
   const items = useMemo(() => resource.data?.items ?? [], [resource.data]);
   const summary = useMemo(() => summarize(items, span), [items, span]);
   const sensitivity = session.edition === 'commercial';
+  const compared = span === 1 ? 'reportComparedWeek' : 'reportComparedMonth';
   useLightPrint();
   const actions = items.length > 0 && <>
     <fieldset className="segment" aria-label={t('period')}>{[1, 4].map(weeks => <button key={weeks} type="button" aria-pressed={span === weeks} onClick={() => setSpan(weeks)}>{t(weeks === 1 ? 'reportOneWeek' : 'reportFourWeeks')}</button>)}</fieldset>
@@ -182,7 +191,7 @@ export function ReportsPage() {
       if (!summary) return <Empty title={t('reportWaiting')}>{t('reportWaitingHelp')}</Empty>;
       return <div className="weekly-report">
         <div className="report-heading"><h2><span className="report-print">{session.organization.name} · </span>{t('reportPeriod', [formats.day(summary.from), formats.day(summary.to)])}</h2>
-          <p>{t(summary.comparable ? (span === 1 ? 'reportComparedWeek' : 'reportComparedMonth') : 'reportNotCompared')}</p></div>
+          <p>{t(summary.comparable ? compared : 'reportNotCompared')}</p></div>
         <Essentials summary={summary} sensitivity={sensitivity} />
         <Highlights summary={summary} />
         <TrendChart weeks={trendOf(items)} />

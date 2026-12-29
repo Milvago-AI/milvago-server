@@ -39,6 +39,9 @@ const DAY = 86_400_000;
 /** The Monday `count` weeks after this one. Weeks are UTC, as the server publishes them. */
 export function addWeeks(week: string, count: number) { return new Date(Date.parse(week) + count * 7 * DAY).toISOString().slice(0, 10); }
 
+/** ISO weeks sort as text. */
+function inOrder(weeks: Iterable<string>) { return [...weeks].sort((a, b) => a.localeCompare(b)); }
+
 const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
 const none = (): Count => ({ value: 0, partial: false });
 function add(count: Count, value: number | null | undefined) {
@@ -50,8 +53,8 @@ function collect(rows: ReportTotal[], before: ReportTotal[], comparable: boolean
   const usages = new Map<string, Usage>();
   const at = (row: ReportTotal) => {
     const name = nameOf(row);
-    let usage = usages.get(name);
-    if (!usage) usages.set(name, usage = { name, prompts: 0, previous: comparable ? 0 : undefined, blocked: none(), blockedBefore: none(), sensitive: none() });
+    const usage = usages.get(name) ?? { name, prompts: 0, previous: comparable ? 0 : undefined, blocked: none(), blockedBefore: none(), sensitive: none() };
+    usages.set(name, usage);
     return usage;
   };
   for (const row of rows) {
@@ -88,13 +91,14 @@ function highlightsOf(services: Usage[], comparable: boolean): Highlight[] {
       found.push({ kind: 'blocked', provider, from: blockedBefore.value, to: blocked.value });
     if (prompts >= MIN_REQUESTS && sensitive.value >= prompts * SENSITIVE_SHARE) found.push({ kind: 'sensitive', provider, from: prompts, to: sensitive.value });
   }
-  return found.sort((a, b) => kinds.indexOf(a.kind) - kinds.indexOf(b.kind) || b.to - a.to).slice(0, MOST);
+  found.sort((a, b) => kinds.indexOf(a.kind) - kinds.indexOf(b.kind) || b.to - a.to);
+  return found.slice(0, MOST);
 }
 
 /** The last `span` published weeks against the `span` before, or undefined with no detailed week. */
 export function summarize(items: WeeklyReport[], span: number): ReportSummary | undefined {
   const measured = new Map(items.filter(item => Array.isArray(item.report.services)).map(item => [item.week_start, item]));
-  const last = [...measured.keys()].sort().at(-1);
+  const last = inOrder(measured.keys()).at(-1);
   if (!last) return undefined;
   const weeks = (end: string) => Array.from({ length: span }, (_, index) => addWeeks(end, -index));
   const period = weeks(last), earlier = weeks(addWeeks(last, -span));
@@ -127,7 +131,7 @@ export function summarize(items: WeeklyReport[], span: number): ReportSummary | 
 /** Up to `length` weeks ending at the latest one, starting no earlier than the first published. */
 export function trendOf(items: WeeklyReport[], length = 12): Trend[] {
   const known = new Map(items.map(item => [item.week_start, item]));
-  const weeks = [...known.keys()].sort();
+  const weeks = inOrder(known.keys());
   const last = weeks.at(-1);
   if (!last) return [];
   return Array.from({ length }, (_, index) => addWeeks(last, index - length + 1)).filter(week => week >= weeks[0]).map(week => {

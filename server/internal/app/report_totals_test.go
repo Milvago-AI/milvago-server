@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/bits"
 	"math/rand"
 	"net/http/httptest"
 	"os"
@@ -29,11 +28,20 @@ type inventedUse struct {
 }
 
 type publishedCell struct {
-	Name, Team, Group        *string
-	Tool, Model              *string
-	Provider                 string
-	Prompts                  int
-	Blocked, Sensitive       *int
+	Name, Team, Group  *string
+	Tool, Model        *string
+	Provider           string
+	Prompts            int
+	Blocked, Sensitive *int
+}
+
+// counts says whether the published figure includes a class of uses.
+func (c publishedCell) counts(class inventedUse) bool {
+	matches := func(filter *string, value string) bool { return filter == nil || *filter == value }
+	if c.Group != nil && !class.Known {
+		return false
+	}
+	return matches(c.Team, class.Team) && matches(c.Group, class.Group) && matches(c.Tool, class.Tool) && matches(c.Model, class.Model)
 }
 
 type publishedTotals struct {
@@ -85,8 +93,7 @@ func reconstructed(uses []inventedUse, published []publishedCell, k int) []inven
 	for _, cell := range published {
 		row := make([]float64, len(order))
 		for i, class := range order {
-			if (cell.Team == nil || *cell.Team == class.Team) && (cell.Group == nil || class.Known && *cell.Group == class.Group) &&
-				(cell.Tool == nil || *cell.Tool == class.Tool) && (cell.Model == nil || *cell.Model == class.Model) {
+			if cell.counts(class) {
 				row[i] = 1
 			}
 		}
@@ -94,20 +101,25 @@ func reconstructed(uses []inventedUse, published []publishedCell, k int) []inven
 	}
 	basis, pivots := reduce(rows)
 	for set := 1; set < 1<<len(order); set++ {
-		people, chosen := map[int]bool{}, []inventedUse{}
+		chosen := []inventedUse{}
 		for i, class := range order {
 			if set>>i&1 == 1 {
-				for _, use := range classes[class] {
-					people[use.Subject] = true
-					chosen = append(chosen, use)
-				}
+				chosen = append(chosen, classes[class]...)
 			}
 		}
-		if len(people) < k && bits.OnesCount(uint(set)) > 0 && spanned(basis, pivots, set, len(order)) {
+		if people(chosen) < k && spanned(basis, pivots, set, len(order)) {
 			return chosen
 		}
 	}
 	return nil
+}
+
+func people(uses []inventedUse) int {
+	seen := map[int]bool{}
+	for _, use := range uses {
+		seen[use.Subject] = true
+	}
+	return len(seen)
 }
 
 func reduce(rows [][]float64) ([][]float64, []int) {
@@ -194,7 +206,27 @@ func attackReportTotals(t *testing.T, f *observabilityFixture, breakdown string,
 		by[provider] = inventedService(random, provider, breakdown == "teams")
 		all = append(all, by[provider]...)
 	}
-	input, e := json.Marshal(all)
+	out := publishInvented(t, f, all, k)
+	if out.Breakdown != breakdown {
+		t.Fatal("unexpected breakdown", out.Breakdown)
+	}
+	cellsOnly, totals := byProvider(out, breakdown)
+	older := 0
+	for provider, uses := range by {
+		if resistsSubtraction(t, provider, uses, cellsOnly[provider], totals[provider], k) {
+			older++
+		}
+	}
+	// A rule that published nothing would pass the attack: it must stay useful.
+	if len(out.Services) < services/3 || len(out.ServiceMembers) == 0 {
+		t.Fatal("the totals withhold nearly everything", len(out.Services), len(out.ServiceMembers))
+	}
+	t.Logf("published %d services, %d totals by %s, %d cells; %d services already deducible from the cells", len(out.Services), len(out.ServiceMembers), breakdown, len(out.Cells)+len(out.GroupCells), older)
+}
+
+// publishInvented runs the production query over invented events.
+func publishInvented(t *testing.T, f *observabilityFixture, uses []inventedUse, k int) publishedTotals {
+	input, e := json.Marshal(uses)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -208,10 +240,11 @@ func attackReportTotals(t *testing.T, f *observabilityFixture, breakdown string,
 	if e = json.Unmarshal(raw, &out); e != nil {
 		t.Fatal(e)
 	}
-	if out.Breakdown != breakdown {
-		t.Fatal("unexpected breakdown", out.Breakdown)
-	}
-	cellsOnly, totals := map[string][]publishedCell{}, map[string][]publishedCell{}
+	return out
+}
+
+func byProvider(out publishedTotals, breakdown string) (cellsOnly, totals map[string][]publishedCell) {
+	cellsOnly, totals = map[string][]publishedCell{}, map[string][]publishedCell{}
 	for _, cells := range [][]publishedCell{out.Services, out.ServiceMembers} {
 		for _, cell := range cells {
 			if cell.Team = cell.Name; breakdown == "groups" {
@@ -225,29 +258,27 @@ func attackReportTotals(t *testing.T, f *observabilityFixture, breakdown string,
 			cellsOnly[cell.Provider] = append(cellsOnly[cell.Provider], cell)
 		}
 	}
-	older := 0
-	for provider, uses := range by {
-		published := append(append([]publishedCell{}, cellsOnly[provider]...), totals[provider]...)
-		if leak := reconstructed(uses, published, k); leak != nil {
-			if reconstructed(uses, cellsOnly[provider], k) == nil {
-				t.Fatalf("%s: a small count follows from the totals: %+v", provider, leak)
-			}
-			older++
+	return cellsOnly, totals
+}
+
+// resistsSubtraction fails on a small count the totals give away, and tells whether the
+// older cells alone already did.
+func resistsSubtraction(t *testing.T, provider string, uses []inventedUse, cells, totals []publishedCell, k int) (older bool) {
+	if leak := reconstructed(uses, append(append([]publishedCell{}, cells...), totals...), k); leak != nil {
+		if reconstructed(uses, cells, k) == nil {
+			t.Fatalf("%s: a small count follows from the totals: %+v", provider, leak)
 		}
-		blocked := withCount(totals[provider], func(c publishedCell) *int { return c.Blocked })
-		if leak := reconstructed(only(uses, func(u inventedUse) bool { return u.Action == "blocked" }), blocked, k); leak != nil {
-			t.Fatalf("%s: a small blocked count follows from the report: %+v", provider, leak)
-		}
-		sensitive := withCount(totals[provider], func(c publishedCell) *int { return c.Sensitive })
-		if leak := reconstructed(only(uses, func(u inventedUse) bool { return u.Sensitive == "sensitive" }), sensitive, k); leak != nil {
-			t.Fatalf("%s: a small sensitive count follows from the report: %+v", provider, leak)
-		}
+		older = true
 	}
-	// A rule that published nothing would pass the attack: it must stay useful.
-	if len(out.Services) < services/3 || len(out.ServiceMembers) == 0 {
-		t.Fatal("the totals withhold nearly everything", len(out.Services), len(out.ServiceMembers))
+	blocked := withCount(totals, func(c publishedCell) *int { return c.Blocked })
+	if leak := reconstructed(only(uses, func(u inventedUse) bool { return u.Action == "blocked" }), blocked, k); leak != nil {
+		t.Fatalf("%s: a small blocked count follows from the report: %+v", provider, leak)
 	}
-	t.Logf("published %d services, %d totals by %s, %d cells; %d services already deducible from the cells", len(out.Services), len(out.ServiceMembers), breakdown, len(out.Cells)+len(out.GroupCells), older)
+	sensitive := withCount(totals, func(c publishedCell) *int { return c.Sensitive })
+	if leak := reconstructed(only(uses, func(u inventedUse) bool { return u.Sensitive == "sensitive" }), sensitive, k); leak != nil {
+		t.Fatalf("%s: a small sensitive count follows from the report: %+v", provider, leak)
+	}
+	return older
 }
 
 // Exact totals on a week a reader can check by hand, and the bounds of `weeks`.
