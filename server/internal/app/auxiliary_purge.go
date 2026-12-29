@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var auxiliaryPurgeFamilies = []string{"associations", "dlp_history", "dlp_snapshots", "discovery_entities", "discovery_coverage", "discovery_runs", "ai_governance_exceptions", "subjects", "reports", "candidates", "reveals", "sensitive_outbox", "consultation_dedupe", "enrollments", "installer_profiles", "api_keys"}
@@ -144,30 +145,72 @@ func (a *App) purgeExpiredAuxiliaryBatches(ctx context.Context, org string) erro
 	return nil
 }
 
+// buildAggregateReportBatch publishes at most one week. Each slice of the week is read in its
+// own short transaction, so that a large fleet holds no lock for the whole reading. It returns 1
+// when a week was due, even if it was no longer to publish at the end: others may follow.
 func (a *App) buildAggregateReportBatch(ctx context.Context, org string) (int, error) {
+	var week reportWeek
+	due := func(tx pgx.Tx, now time.Time) error {
+		weeks, err := a.dueReportWeeks(ctx, tx, org, now)
+		week = reportWeek{}
+		if len(weeks) > 0 {
+			week = weeks[0]
+		}
+		return err
+	}
+	if err := a.reportTransaction(ctx, org, due); err != nil || week.start.IsZero() {
+		return 0, err
+	}
+	first, uses, step := week.start, reportUses{}, time.Hour
+	for from := week.start; from.Before(week.end); {
+		err := a.reportTransaction(ctx, org, func(tx pgx.Tx, now time.Time) error {
+			if _, err := a.dueReportWeeks(ctx, tx, org, now); err != nil {
+				return err
+			}
+			return uses.read(ctx, tx, from, from.Add(step))
+		})
+		var refused *pgconn.PgError
+		if errors.As(err, &refused) && refused.Code == "57014" && step > time.Minute && ctx.Err() == nil {
+			step /= 2
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		from = from.Add(step)
+	}
+	return 1, a.reportTransaction(ctx, org, func(tx pgx.Tx, now time.Time) (err error) {
+		// Settings may have changed since the first slice: publish under the current ones.
+		if err = due(tx, now); err == nil && week.start.Equal(first) {
+			_, err = week.publish(ctx, tx, org, uses)
+		}
+		return err
+	})
+}
+
+func (a *App) reportTransaction(ctx context.Context, org string, work func(pgx.Tx, time.Time) error) error {
 	tx, err := tenantTx(ctx, a.db, org)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer tx.Rollback(ctx)
 	if err = boundStorageTransaction(ctx, tx); err != nil {
-		return 0, err
+		return err
 	}
 	if err = sharedBarrier(ctx, tx, org, true); err != nil {
-		return 0, err
+		return err
 	}
 	if err = pinConversationGlobalSourceScope(ctx, tx, org); err != nil {
-		return 0, err
+		return err
 	}
 	var now time.Time
 	if err = tx.QueryRow(ctx, `SELECT clock_timestamp() FROM public.settings WHERE organization_id=$1 FOR SHARE`, org).Scan(&now); err != nil {
-		return 0, err
+		return err
 	}
-	count, err := a.buildAggregateReportsLimit(ctx, tx, org, now, 1)
-	if err != nil {
-		return 0, err
+	if err = work(tx, now); err != nil {
+		return err
 	}
-	return count, tx.Commit(ctx)
+	return tx.Commit(ctx)
 }
 
 func (a *App) buildAggregateReportBatches(ctx context.Context, org string) error {
