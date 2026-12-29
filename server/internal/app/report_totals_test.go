@@ -21,7 +21,6 @@ type inventedUse struct {
 	Tool       string `json:"tool"`
 	Provider   string `json:"provider"`
 	Model      string `json:"model"`
-	Kind       string `json:"kind"`
 	Action     string `json:"action"`
 	Sensitive  string `json:"sensitivity"`
 	Attributed bool   `json:"attributed"`
@@ -62,7 +61,7 @@ func inventedService(random *rand.Rand, provider string, teams bool) []inventedU
 		}
 		for range 1 + random.Intn(2) {
 			use := inventedUse{Subject: subject, Team: team, Group: fmt.Sprintf("g%d", random.Intn(3)), Known: random.Intn(8) > 0,
-				Tool: fmt.Sprintf("tool%d", random.Intn(2)), Provider: provider, Model: "m", Kind: "prompt", Action: "observed", Sensitive: "standard", Attributed: true}
+				Tool: fmt.Sprintf("tool%d", random.Intn(2)), Provider: provider, Model: "m", Action: "observed", Sensitive: "standard", Attributed: true}
 			if !use.Known {
 				use.Group = "unassigned"
 			}
@@ -231,8 +230,8 @@ func publishInvented(t *testing.T, f *observabilityFixture, uses []inventedUse, 
 		t.Fatal(e)
 	}
 	var raw []byte
-	if e = f.admin.QueryRow(context.Background(), `WITH report_events AS MATERIALIZED (SELECT * FROM jsonb_to_recordset($2::jsonb)
- AS e(collaborator_id int,team text,device_group text,known_device boolean,tool text,provider text,model text,kind text,action text,sensitivity text,attributed boolean))`+
+	if e = f.admin.QueryRow(context.Background(), `WITH uses AS MATERIALIZED (SELECT *,1 prompts,0 responses,(action='blocked')::int blocked,(sensitivity='sensitive')::int sensitive FROM jsonb_to_recordset($2::jsonb)
+ AS e(collaborator_id int,team text,device_group text,known_device boolean,tool text,provider text,model text,action text,sensitivity text,attributed boolean))`+
 		reportCellsQuery(true), k, string(input)).Scan(&raw); e != nil {
 		t.Fatal(e)
 	}

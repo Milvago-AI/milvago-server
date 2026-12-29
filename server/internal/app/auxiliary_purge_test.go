@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,6 +105,59 @@ func TestBoundedAggregateReportOneWeekPerCommit(t *testing.T) {
 	var partial int
 	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM aggregate_reports WHERE week_start+interval '8 days'>clock_timestamp()`).Scan(&partial); err != nil || partial != 0 {
 		t.Fatal("partial week published before late-arrival allowance", partial, err)
+	}
+}
+
+// Slices must neither lose nor count twice what a week holds, up to its very edges.
+func TestBoundedAggregateReportReadsTheWholeWeek(t *testing.T) {
+	f, _, device := privacyFixture(t)
+	ctx := context.Background()
+	if _, err := f.admin.Exec(ctx, `UPDATE privacy_settings SET created_at=now()-interval '60 days' WHERE organization_id=$1`, f.org); err != nil {
+		t.Fatal(err)
+	}
+	start := weekStart(time.Now().UTC().Add(-24*time.Hour)).AddDate(0, 0, -7)
+	end := start.AddDate(0, 0, 7)
+	if _, err := f.admin.Exec(ctx, `WITH people AS (
+ INSERT INTO collaborators(organization_id,id,subject,display_name,email,team)
+ SELECT $1,gen_random_uuid(),repeat(md5('synthetic-slices-'||n),2),'Synthetic member','','Synthetic sliced team' FROM generate_series(1,5)n RETURNING id)
+ INSERT INTO shadow_events(organization_id,device_id,id,occurred_at,kind,provider,source,tool,action,policy_revision,characters,sensitivity,collaborator_id)
+ SELECT $1,$2,gen_random_uuid(),at,'prompt','slices.example.invalid','browser','chrome','observed',1,12,'unknown',id
+ FROM people CROSS JOIN unnest($3::timestamptz[]) at`, f.org, device, []time.Time{
+		start.Add(-time.Microsecond), start, start.Add(time.Hour - time.Microsecond), start.Add(time.Hour), start.Add(75 * time.Hour), end.Add(-time.Microsecond), end}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.a.buildAggregateReportBatches(ctx, f.org); err != nil {
+		t.Fatal(err)
+	}
+	var cells, total int
+	if err := f.admin.QueryRow(ctx, `SELECT
+ (SELECT sum((c->>'prompts')::int) FROM jsonb_array_elements(report->'cells') c WHERE c->>'provider'='slices.example.invalid'),
+ (SELECT (s->>'prompts')::int FROM jsonb_array_elements(report->'services') s WHERE s->>'provider'='slices.example.invalid')
+ FROM aggregate_reports WHERE organization_id=$1 AND week_start=$2`, f.org, start).Scan(&cells, &total); err != nil || cells != 25 || total != 25 {
+		t.Fatal("five people with five requests each within the week", cells, total, err)
+	}
+}
+
+func TestBoundedAggregateReportFailureStillPurges(t *testing.T) {
+	f, _, device := privacyFixture(t)
+	ctx := context.Background()
+	if _, err := f.admin.Exec(ctx, `UPDATE privacy_settings SET created_at=now()-interval '60 days' WHERE organization_id=$1`, f.org); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.admin.Exec(ctx, `INSERT INTO shadow_events(organization_id,device_id,id,occurred_at,kind,provider,source,tool,action,policy_revision,characters,sensitivity)
+ SELECT $1,$2,gen_random_uuid(),now()-make_interval(days=>retention_days+2),'prompt','expired.example.invalid','browser','chrome','observed',1,12,'unknown' FROM settings WHERE organization_id=$1`, f.org, device); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.admin.Exec(ctx, `ALTER TABLE aggregate_reports ADD CONSTRAINT refuse_reports CHECK(false) NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	defer f.admin.Exec(ctx, `ALTER TABLE aggregate_reports DROP CONSTRAINT refuse_reports`)
+	if err := f.a.purgeOrgRetention(ctx, f.org); err == nil || !strings.Contains(err.Error(), "refuse_reports") {
+		t.Fatal("the report failure must still be reported", err)
+	}
+	var left int
+	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM shadow_events WHERE provider='expired.example.invalid'`).Scan(&left); err != nil || left != 0 {
+		t.Fatal("expired events survived a failed report", left, err)
 	}
 }
 

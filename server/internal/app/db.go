@@ -961,15 +961,14 @@ func (a *App) purgeOrgRetention(ctx context.Context, org string) error {
 	if err := a.purgeExpiredIdentityLinks(ctx, org); err != nil {
 		return err
 	}
-	if err := a.buildAggregateReportBatches(ctx, org); err != nil {
-		return err
-	}
+	// A report that cannot be built must not keep expired data in the database.
+	reports := a.buildAggregateReportBatches(ctx, org)
 	if err := a.purgeExpiredAuxiliaryBatches(ctx, org); err != nil {
-		return err
+		return errors.Join(reports, err)
 	}
 	if err := a.purgeExpiredFactBatches(ctx, org); err != nil {
-		return err
+		return errors.Join(reports, err)
 	}
 	// Facts may have been the final reference to a subject or policy snapshot.
-	return a.purgeExpiredAuxiliaryBatches(ctx, org)
+	return errors.Join(reports, a.purgeExpiredAuxiliaryBatches(ctx, org))
 }

@@ -23,66 +23,154 @@ func (a *App) buildAggregateReports(ctx context.Context, tx pgx.Tx, org string, 
 }
 
 func (a *App) buildAggregateReportsLimit(ctx context.Context, tx pgx.Tx, org string, now time.Time, limit int) (int, error) {
-	built := 0
-	p, e := a.readPrivacy(ctx, tx, org)
+	weeks, e := a.dueReportWeeks(ctx, tx, org, now)
 	if e != nil {
-		return built, e
+		return 0, e
 	}
-	if e = setIdentityRetentionContext(ctx, tx, p.Config.IdentityDays, now); e != nil {
-		return built, e
-	}
-	var days int
-	var created time.Time
-	if e = tx.QueryRow(ctx, "SELECT s.retention_days,p.created_at FROM settings s JOIN privacy_settings p ON p.organization_id=s.organization_id WHERE s.organization_id=$1", org).Scan(&days, &created); e != nil {
-		return built, e
-	}
-	// A complete week and its late-arrival allowance must exist. Partial weeks
-	// are never represented as complete by looking only at the rows that survived.
-	if min(days, p.Config.IdentityDays) < 8 {
-		return built, nil
-	}
-	last := weekStart(now.Add(-24*time.Hour)).AddDate(0, 0, -7)
-	first := weekStart(now.AddDate(0, 0, -min(days, p.Config.IdentityDays)))
-	for start := first; !start.After(last); start = start.AddDate(0, 0, 7) {
-		end := start.AddDate(0, 0, 7)
-		if start.Before(created) || start.Before(now.AddDate(0, 0, -min(days, p.Config.IdentityDays))) {
-			continue
-		}
-		var exists bool
-		if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM aggregate_reports WHERE week_start=$1)", start).Scan(&exists); e != nil {
+	built := 0
+	for _, week := range weeks {
+		uses := reportUses{}
+		if e = uses.read(ctx, tx, week.start, week.end); e != nil {
 			return built, e
 		}
-		if exists {
-			continue
-		}
-		var raw []byte
-		e = tx.QueryRow(ctx, reportEventsQuery+reportCellsQuery(Edition == "commercial"), p.Config.K, start, end).Scan(&raw)
+		count, e := week.publish(ctx, tx, org, uses)
 		if e != nil {
 			return built, e
 		}
-		tag, e := tx.Exec(ctx, `INSERT INTO aggregate_reports(organization_id,week_start,configuration_revision,k,report,expires_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, org, start, p.Revision, p.Config.K, raw, end.AddDate(0, 0, days))
-		if e != nil {
-			return built, e
-		}
-		built += int(tag.RowsAffected())
-		if limit > 0 && built >= limit {
-			return built, nil
+		if built += count; limit > 0 && built >= limit {
+			break
 		}
 	}
 	return built, nil
 }
 
-// reportEventsQuery reads one week. It is separate from the publication rules so that a
-// test can attack those rules with invented events, through the same statement.
-const reportEventsQuery = `WITH report_events AS (
-   SELECT e.tool,e.provider,e.model,e.kind,e.action,e.sensitivity,e.collaborator_id,
+type reportWeek struct {
+	start, end  time.Time
+	revision    int64
+	k, keepDays int
+}
+
+// dueReportWeeks lists the complete weeks still to publish, and limits the transaction to
+// the identities it may read.
+func (a *App) dueReportWeeks(ctx context.Context, tx pgx.Tx, org string, now time.Time) ([]reportWeek, error) {
+	p, e := a.readPrivacy(ctx, tx, org)
+	if e != nil {
+		return nil, e
+	}
+	if e = setIdentityRetentionContext(ctx, tx, p.Config.IdentityDays, now); e != nil {
+		return nil, e
+	}
+	var days int
+	var created time.Time
+	if e = tx.QueryRow(ctx, "SELECT s.retention_days,p.created_at FROM settings s JOIN privacy_settings p ON p.organization_id=s.organization_id WHERE s.organization_id=$1", org).Scan(&days, &created); e != nil {
+		return nil, e
+	}
+	// A complete week and its late-arrival allowance must exist. Partial weeks
+	// are never represented as complete by looking only at the rows that survived.
+	if min(days, p.Config.IdentityDays) < 8 {
+		return nil, nil
+	}
+	last := weekStart(now.Add(-24*time.Hour)).AddDate(0, 0, -7)
+	oldest := now.AddDate(0, 0, -min(days, p.Config.IdentityDays))
+	weeks := []reportWeek{}
+	for start := weekStart(oldest); !start.After(last); start = start.AddDate(0, 0, 7) {
+		if start.Before(created) || start.Before(oldest) {
+			continue
+		}
+		var exists bool
+		if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM aggregate_reports WHERE week_start=$1)", start).Scan(&exists); e != nil {
+			return nil, e
+		}
+		if !exists {
+			weeks = append(weeks, reportWeek{start, start.AddDate(0, 0, 7), p.Revision, p.Config.K, days})
+		}
+	}
+	return weeks, nil
+}
+
+func (w reportWeek) publish(ctx context.Context, tx pgx.Tx, org string, uses reportUses) (int, error) {
+	input, e := uses.json()
+	if e != nil {
+		return 0, e
+	}
+	var raw []byte
+	if e = tx.QueryRow(ctx, reportUsesQuery+reportCellsQuery(Edition == "commercial"), w.k, input).Scan(&raw); e != nil {
+		return 0, e
+	}
+	tag, e := tx.Exec(ctx, `INSERT INTO aggregate_reports(organization_id,week_start,configuration_revision,k,report,expires_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, org, w.start, w.revision, w.k, raw, w.end.AddDate(0, 0, w.keepDays))
+	return int(tag.RowsAffected()), e
+}
+
+// reportUse is what one person did with one model from one device.
+type reportUse struct {
+	Collaborator *string `json:"collaborator_id"`
+	Device       string  `json:"device_id"`
+	Tool         string  `json:"tool"`
+	Provider     string  `json:"provider"`
+	Model        string  `json:"model"`
+	reportCounts
+}
+
+type reportCounts struct {
+	Prompts   int64 `json:"prompts"`
+	Responses int64 `json:"responses"`
+	Blocked   int64 `json:"blocked"`
+	Sensitive int64 `json:"sensitive"`
+}
+
+// reportUses folds a week slice by slice: a fleet sends millions of events a day, far more
+// than one bounded statement can read, but few distinct uses.
+type reportUses map[[5]string]reportCounts
+
+func (u reportUses) read(ctx context.Context, tx pgx.Tx, from, to time.Time) error {
+	rows, e := tx.Query(ctx, `SELECT coalesce(collaborator_id::text,''),device_id::text,tool,provider,model,
+  count(*) FILTER(WHERE kind='prompt'),count(*) FILTER(WHERE kind='response'),
+  count(*) FILTER(WHERE kind='prompt' AND action='blocked'),count(*) FILTER(WHERE kind='prompt' AND sensitivity='sensitive')
+  FROM shadow_event_metadata WHERE occurred_at >= $1 AND occurred_at < $2
+  GROUP BY collaborator_id,device_id,tool,provider,model`, from, to)
+	if e != nil {
+		return e
+	}
+	slice := reportUses{}
+	var key [5]string
+	var n reportCounts
+	if _, e = pgx.ForEachRow(rows, []any{&key[0], &key[1], &key[2], &key[3], &key[4], &n.Prompts, &n.Responses, &n.Blocked, &n.Sensitive}, func() error {
+		slice[key] = n
+		return nil
+	}); e != nil {
+		return e
+	}
+	// Only a slice read to its end counts: a caller may read a failed one again.
+	for key, n := range slice {
+		sum := u[key]
+		u[key] = reportCounts{sum.Prompts + n.Prompts, sum.Responses + n.Responses, sum.Blocked + n.Blocked, sum.Sensitive + n.Sensitive}
+	}
+	return nil
+}
+
+func (u reportUses) json() (string, error) {
+	uses := make([]reportUse, 0, len(u))
+	for key, n := range u {
+		use := reportUse{Device: key[1], Tool: key[2], Provider: key[3], Model: key[4], reportCounts: n}
+		if key[0] != "" {
+			use.Collaborator = &key[0]
+		}
+		uses = append(uses, use)
+	}
+	raw, e := json.Marshal(uses)
+	return string(raw), e
+}
+
+// reportUsesQuery gives folded uses their team and group. It is separate from the publication
+// rules so that a test can attack those rules with invented uses, through the same statement.
+const reportUsesQuery = `WITH uses AS MATERIALIZED (
+   SELECT e.tool,e.provider,e.model,e.collaborator_id,e.prompts,e.responses,e.blocked,e.sensitive,
     c.id IS NOT NULL AS attributed,d.id IS NOT NULL AS known_device,
     coalesce(nullif(c.team,''),'unassigned') AS team,coalesce(nullif(g.name,''),'unassigned') AS device_group
-   FROM shadow_event_metadata e
-    LEFT JOIN collaborators c ON c.organization_id=e.organization_id AND c.id=e.collaborator_id
-    LEFT JOIN devices d ON d.organization_id=e.organization_id AND d.id=e.device_id
+   FROM jsonb_to_recordset($2::jsonb) AS e(collaborator_id uuid,device_id uuid,tool text,provider text,model text,prompts bigint,responses bigint,blocked bigint,sensitive bigint)
+    LEFT JOIN collaborators c ON c.id=e.collaborator_id
+    LEFT JOIN devices d ON d.id=e.device_id
     LEFT JOIN device_groups g ON g.organization_id=d.organization_id AND g.id=d.group_id
-   WHERE e.occurred_at >= $2 AND e.occurred_at < $3
   )`
 
 // reportCellsQuery publishes the disjoint cells of a week, then coarser totals. Neither a total nor
@@ -116,21 +204,12 @@ const reportEventsQuery = `WITH report_events AS (
 // service that breaks it publishes no total at all. The blocked and
 // sensitive counts follow the same rule among the people they concern; a withheld count is
 // null, which is not zero.
-//
-// Events are folded once into what each person did with each model: every rule below counts
-// people, and reading a week of events once per rule would not fit the publication's time limit.
 func reportCellsQuery(sensitivity bool) string {
 	sensitiveService, sensitiveMember := "", ""
 	if sensitivity {
 		sensitiveService, sensitiveMember = ",'sensitive',CASE WHEN show_sensitive THEN sensitive END", ",'sensitive',sensitive"
 	}
-	return `, uses AS MATERIALIZED (
-   SELECT collaborator_id,attributed,known_device,team,device_group,tool,provider,model,
-    count(*) FILTER(WHERE kind='prompt') prompts,count(*) FILTER(WHERE kind='response') responses,
-    count(*) FILTER(WHERE kind='prompt' AND action='blocked') blocked,
-    count(*) FILTER(WHERE kind='prompt' AND sensitivity='sensitive') sensitive
-   FROM report_events GROUP BY 1,2,3,4,5,6,7,8
-  ), grouped AS (
+	return `, grouped AS (
    SELECT e.team,e.tool,e.provider,e.model,
     sum(e.prompts) prompts,sum(e.responses) responses,count(DISTINCT e.collaborator_id) subjects
    FROM uses e WHERE e.attributed
