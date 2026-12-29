@@ -237,6 +237,29 @@ func TestMobileSignIn(t *testing.T) {
 			t.Fatal("mobile sessions accumulate")
 		}
 	})
+	t.Run("a demonstration opens to phones and stays read-only", func(t *testing.T) {
+		f.a.config.DemoReadOnly = true
+		defer func() { f.a.config.DemoReadOnly = false }()
+		first := m.signIn(t)
+		var name string
+		if e := f.admin.QueryRow(context.Background(), `SELECT name FROM mobile_sessions WHERE id=$1`, first.SessionID).Scan(&name); e != nil || name != "" {
+			t.Fatal("a visitor's phone is named to the others", name, e)
+		}
+		requireHTTP(t, m.get("/api/devices", first.Access), 200)
+		w := f.call("POST", "/api/devices/11111111-1111-4111-8111-111111111111/approve", map[string]string{}, nil, "", "", first.Access)
+		if w.Code != 403 || !strings.Contains(w.Body.String(), "demo_read_only") {
+			t.Fatal("a phone changed the demonstration", w.Code, w.Body.String())
+		}
+		for range mobileSessionLimit {
+			m.signIn(t)
+		}
+		if !m.live(t, first.SessionID) {
+			t.Fatal("visitors sign each other out")
+		}
+		renewed := m.tokens(t, m.refresh(first.Refresh))
+		requireHTTP(t, m.post("/api/mobile/revoke", map[string]string{"refresh_token": renewed.Refresh}), 200)
+		requireHTTP(t, m.get("/api/session", renewed.Access), 401)
+	})
 	t.Run("an organization's second factor binds phones", func(t *testing.T) {
 		ctx, tokens := context.Background(), m.signIn(t)
 		if tag, e := f.admin.Exec(ctx, `UPDATE settings SET require_mfa=true WHERE organization_id=$1`, tokens.Org); e != nil || tag.RowsAffected() != 1 {

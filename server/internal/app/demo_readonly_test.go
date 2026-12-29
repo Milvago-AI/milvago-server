@@ -21,6 +21,13 @@ func TestDemoRefuses(t *testing.T) {
 		// nothing. Refusing it locked a visitor inside whichever organization the
 		// sign-in happened to pick, on an instance built to show several.
 		{"POST", "/api/session/organization", false, "switching organization is how a visitor reads the others"},
+		{"GET", "/auth/mobile/login", false, "a phone signs in like a browser"},
+		{"POST", "/api/mobile/token", false, "a phone opens its own session"},
+		{"POST", "/api/mobile/refresh", false, "a phone renews its own session"},
+		{"POST", "/api/mobile/revoke", false, "a phone closes its own session"},
+		{"POST", "/api/mobile/other", true, "a mobile route added later stays closed until named"},
+		{"POST", "/api/devices/11111111-1111-4111-8111-111111111111/approve", true, "a phone approves no device here"},
+		{"DELETE", "/api/profile/mobile-sessions/11111111-1111-4111-8111-111111111111", true, "a visitor must not sign out another one's phone"},
 		{"PUT", "/api/profile", true, "registered with no permission at all, so the role does not cover it"},
 		{"POST", "/api/settings", true, "settings are a mutation"},
 		{"PUT", "/api/settings", true, "settings are a mutation"},
