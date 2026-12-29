@@ -43,6 +43,9 @@ const (
 	// mobileRetryWindow forgives a rotation whose answer was lost on the network.
 	mobileRetryWindow  = 30 * time.Second
 	mobileSessionLimit = 10
+	// The visitors of a demonstration share one account: ten phones would sign each
+	// other out.
+	mobileDemoSessionLimit = 200
 	// mobileClient names the phone in the audit trail, as a connector is named.
 	mobileClient = "milvago-mobile"
 )
@@ -77,9 +80,6 @@ func (a *App) mobileRoute(h func(http.ResponseWriter, *http.Request) error) http
 }
 
 func (a *App) mobileLogin(w http.ResponseWriter, r *http.Request) error {
-	if a.config.DemoReadOnly {
-		return apiError{403, "demo_read_only", "This demonstration instance is read-only."}
-	}
 	if e := a.checkPublicRequest(r, "login", 120, 1200); e != nil {
 		return e
 	}
@@ -91,6 +91,10 @@ func (a *App) mobileLogin(w http.ResponseWriter, r *http.Request) error {
 	if q.Get("redirect_uri") != mobileRedirect || q.Get("code_challenge_method") != "S256" ||
 		!mobileTokenPattern.MatchString(request.challenge) || !mobileStatePattern.MatchString(request.state) {
 		return bad("Invalid mobile sign-in request.")
+	}
+	if a.config.DemoReadOnly {
+		// Every visitor shares one account, whose profile lists its phones.
+		request.name = ""
 	}
 	language := q.Get("lang")
 	if !slices.Contains(consoleLanguages, language) {
@@ -244,9 +248,13 @@ func (a *App) mobileToken(w http.ResponseWriter, r *http.Request) error {
 		FROM users u WHERE m.id=$1 AND u.id=m.user_id RETURNING u.id`, s.id, hash(s.family), mobileLifetime.String(), mobileSSOLifetime.String()).Scan(&s.user); e != nil {
 		return e
 	}
+	limit := mobileSessionLimit
+	if a.config.DemoReadOnly {
+		limit = mobileDemoSessionLimit
+	}
 	// The oldest phones give way, so forgotten ones do not accumulate. Only here: a
 	// sign-in the application never finished must not sign a working phone out.
-	if _, e = tx.Exec(ctx, `DELETE FROM mobile_sessions WHERE user_id=$1 AND family_hash IS NOT NULL AND id NOT IN(SELECT id FROM mobile_sessions WHERE user_id=$1 AND family_hash IS NOT NULL ORDER BY created_at DESC,id LIMIT $2)`, s.user, mobileSessionLimit); e != nil {
+	if _, e = tx.Exec(ctx, `DELETE FROM mobile_sessions WHERE user_id=$1 AND family_hash IS NOT NULL AND id NOT IN(SELECT id FROM mobile_sessions WHERE user_id=$1 AND family_hash IS NOT NULL ORDER BY created_at DESC,id LIMIT $2)`, s.user, limit); e != nil {
 		return e
 	}
 	return a.issueMobileTokens(w, ctx, tx, s)
