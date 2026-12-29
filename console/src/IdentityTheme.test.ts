@@ -44,3 +44,14 @@ it('ignores non-theme storage and prioritizes the validated shared cookie', () =
   initialize();
   expect(document.documentElement.dataset.theme).toBe('dark');
 });
+
+it('posts the sign-in form a single time when it is submitted twice', () => {
+  // The form tag comes from the page itself: the guard only works if the page asks for it.
+  const page = readFileSync('../deploy/theme/milvago/login/login.ftl', 'utf8');
+  const tag = /<form id="kc-form-login"[^>]*>/.exec(page)![0].replace('${url.loginAction}', '/login');
+  document.body.innerHTML = tag + '<button type="submit">Continue</button></form>';
+  initialize();
+  const send = () => document.querySelector('form')!.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true }));
+  expect(send()).toBe(true);
+  expect(send()).toBe(false);
+});

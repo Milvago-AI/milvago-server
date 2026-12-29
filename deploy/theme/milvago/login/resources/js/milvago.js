@@ -121,6 +121,15 @@
     link.setAttribute('aria-disabled', 'true');
   });
 
+  // Keycloak answers a repeated sign-in with an error, although the first one succeeded.
+  const onceForm = (form) => {
+    let left = false;
+    form.addEventListener('submit', (event) => {
+      if (left) event.preventDefault();
+      left = true;
+    });
+  };
+
   // Keycloak's own watcher: when the same sign-in completes in another tab, this one follows.
   const sessionWatch = () => {
     const { resources, ssoPoll, authSession } = document.body.dataset;
@@ -189,6 +198,7 @@
     document.querySelectorAll('[data-auto-submit]').forEach(autoSubmit);
     document.querySelectorAll('[data-copy]').forEach(copy);
     document.querySelectorAll('[data-rules-for]').forEach(rules);
+    document.querySelectorAll('form[data-once-form]').forEach(onceForm);
     onceLinks();
     sessionWatch();
   };
