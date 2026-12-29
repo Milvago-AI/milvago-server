@@ -502,7 +502,7 @@ func demoRefuses(method, path string) bool {
 	if method == "GET" || method == "HEAD" {
 		return false
 	}
-	// Two exceptions, and both write only to the viewer's own session row.
+	// These exceptions write only to the viewer's own session.
 	//
 	// Signing out: refusing it would leave a visitor's session open on a shared
 	// screen, the opposite of what the instance is protecting.
@@ -513,6 +513,11 @@ func demoRefuses(method, path string) bool {
 	// resolved again on every request afterwards. Refusing it locked whoever signed in
 	// inside whichever organization the sign-in happened to pick, with no way out.
 	if method == "POST" && (path == logoutPath || path == "/api/session/organization") {
+		return false
+	}
+	// The mobile application opens, renews and closes its own session. What it may then
+	// change on a device goes through this rule and stays refused.
+	if method == "POST" && (path == "/api/mobile/token" || path == "/api/mobile/refresh" || path == "/api/mobile/revoke") {
 		return false
 	}
 	// The MCP endpoint, when the instance serves one. Its POST is an envelope, not a
