@@ -53,7 +53,7 @@ func TestSafariReportingLocalReviewOnly(t *testing.T) {
 			"body":        func(v *V2Event) { v.BodyBytes = new(int64) },
 			"observed":    func(v *V2Event) { v.DLP.Delivery = "observed" },
 			"scope":       func(v *V2Event) { v.DLP.Decisions[0].Scope = "unknown" },
-			"no warning":  func(v *V2Event) { v.DLP.Decisions[0].Consequence = "mask" },
+			"no review":   func(v *V2Event) { v.DLP.Decisions[0].Consequence = "observe" },
 			"simulation":  func(v *V2Event) { v.DLP.Decisions[0].Mode = "simulation" },
 			"sent":        func(v *V2Event) { v.DLP.Decisions[0].Outcome = "observed_after_send" },
 			"mixed":       func(v *V2Event) { v.DLP.Decisions[0].Outcome = "blocked" },
@@ -107,6 +107,25 @@ func TestSafariReportingLocalReviewOnly(t *testing.T) {
 	v.DLP.Decisions = append(v.DLP.Decisions, mask)
 	if err := validateV2(&v, now); err != nil {
 		t.Fatal(err)
+	}
+	for _, effect := range []string{"mask", "replace"} {
+		for _, cancelled := range []bool{false, true} {
+			preview := review(cancelled)
+			preview.DLP.Decisions[0].Consequence = effect
+			if !cancelled {
+				if validateV2(&preview, now) == nil {
+					t.Fatal("transformation accepted as an unmodified submission")
+				}
+				preview.DLP.Action = "transform"
+			}
+			if err := validateV2(&preview, now); err != nil {
+				t.Fatal(err)
+			}
+			preview.DLP.Decisions[0].Condition = "unknown"
+			if validateV2(&preview, now) == nil {
+				t.Fatal("transformation accepted without a positive decision")
+			}
+		}
 	}
 }
 

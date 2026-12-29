@@ -314,7 +314,15 @@ func safariPageReview(v *V2Event) bool {
 			return false
 		}
 	}
-	return warning && (v.DLP.Action != "transform" || transformation)
+	// A preview of rewritten text need not include a warning. A transformation
+	// alone cannot account for an unmodified submission, or for delivery.
+	if v.DLP.Delivery == "cancelled" {
+		return warning || transformation
+	}
+	if v.DLP.Action == "transform" {
+		return transformation
+	}
+	return warning && !transformation
 }
 
 func validateV2(v *V2Event, now time.Time) error {

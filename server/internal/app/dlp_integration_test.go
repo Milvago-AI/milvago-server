@@ -185,6 +185,32 @@ WHERE organization_id=$1 AND device_id=$2`, f.org, device).Scan(&revision, &writ
 	preparedTrace.Decisions = []DLPDecision{{RuleID: "prepared-rule", RuleRevision: 1, RuleName: "Prepared rule name", Mode: "active", Consequence: "replace", Condition: "true", Scope: "true", Outcome: "prepared", Occurrences: 1}}
 	preparedTrace.Decisions[0].Outcome = "prepared"
 	prepared.DLP = &preparedTrace
+	for _, cancelled := range []bool{false, true} {
+		preview := prepared
+		preview.ID, preview.Tool = "fe3bdc25-ce1b-4737-91ca-90e09aab11f0", "safari"
+		trace := preparedTrace
+		trace.Decisions = append([]DLPDecision(nil), preparedTrace.Decisions...)
+		preview.DLP = &trace
+		if cancelled {
+			preview.ID = "fe3bdc25-ce1b-4737-91ca-90e09aab11f1"
+			preview.Characters, preview.CharactersKnown = 0, new(bool)
+			trace.Action, trace.Delivery, trace.Decisions[0].Outcome = "review", "cancelled", "cancelled"
+		} else {
+			preview.Detector, preview.CatalogRevision = "dom", new(int64)
+		}
+		for range 2 {
+			requireHTTP(t, callDevice("POST", "/v2/events", map[string]any{"events": []V2Event{preview}}), 200)
+		}
+		update := callDevice("POST", "/v2/events/complete", map[string]any{"completions": []V2Completion{{ID: preview.ID, Model: "fixture-model"}}})
+		requireHTTP(t, update, 200)
+		if strings.Contains(update.Body.String(), preview.ID) {
+			t.Fatal("completion promoted a page transformation")
+		}
+		var recorded string
+		if err := f.admin.QueryRow(context.Background(), `SELECT delivery FROM dlp_decisions WHERE event_id=$1`, preview.ID).Scan(&recorded); err != nil || recorded != trace.Delivery {
+			t.Fatalf("page transformation lost attribution: %q %v", recorded, err)
+		}
+	}
 	requireHTTP(t, callDevice("POST", "/v2/events", map[string]any{"events": []V2Event{prepared}}), 200)
 	completion = map[string]any{"completions": []V2Completion{{ID: prepared.ID, Model: "fixture-model"}}}
 	for range 2 {
