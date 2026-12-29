@@ -261,9 +261,69 @@ func safariPageRefusal(v *V2Event) bool {
 	return refused
 }
 
+// Safari submits a prepared review or a cancellation through the page bridge.
+// prepareSubmit tags the DOM event with its catalog revision (zero for the
+// built-in catalog). A cancellation comes from the broker without a catalog.
+// Neither reports a network delivery.
+// validateDLPEvent still requires each attributed rule in the delivered policy.
+func safariPageReview(v *V2Event) bool {
+	if v.Source != "browser" || v.Tool != "safari" || (v.Detector != "" && v.Detector != "dom") ||
+		v.Kind != "prompt" || v.Action != "observed" || v.DecisionReason != "" || v.DLP == nil ||
+		v.Response != nil || v.Model != "" || v.PlatformID != "" || v.Session != "" || v.Effort != "" ||
+		v.BodyBytes != nil || v.InputTokens != nil || v.OutputTokens != nil {
+		return false
+	}
+	switch v.DLP.Delivery {
+	case "cancelled":
+		if v.CatalogRevision != nil || v.DLP.Action != "review" || v.Characters != 0 || v.CharactersKnown == nil || *v.CharactersKnown ||
+			v.Prompt != nil || len(v.Files) != 0 || v.URL != "" || v.ConversationID != "" || v.CorrelationID != "" {
+			return false
+		}
+	case "prepared":
+		if v.Detector != "dom" || v.CatalogRevision == nil || (v.DLP.Action != "observe" && v.DLP.Action != "transform") {
+			return false
+		}
+	default:
+		return false
+	}
+	warning, transformation := false, false
+	for _, d := range v.DLP.Decisions {
+		switch d.Outcome {
+		case "prepared", "cancelled":
+			if d.Outcome != v.DLP.Delivery || d.Mode != "active" || d.Scope != "true" || d.Condition != "true" {
+				return false
+			}
+			switch d.Consequence {
+			case "warn":
+				warning = true
+			case "mask", "replace":
+				transformation = true
+			default:
+				return false
+			}
+		case "simulated":
+			if d.Mode != "simulation" {
+				return false
+			}
+		case "matched", "overridden", "unavailable":
+			if d.Mode == "active" && (d.Consequence == "block" || d.Consequence == "warn" ||
+				(d.Outcome == "unavailable" && d.Consequence != "observe")) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return warning && (v.DLP.Action != "transform" || transformation)
+}
+
 func validateV2(v *V2Event, now time.Time) error {
+	pageReview := safariPageReview(v)
+	if pageReview {
+		v.Detector = "dom"
+	}
 	// Reporting a browser does not attest a request enforcement transport.
-	if v.Source == "browser" && !slices.Contains(browserRequestTools, v.Tool) && !safariPageRefusal(v) &&
+	if v.Source == "browser" && !slices.Contains(browserRequestTools, v.Tool) && !safariPageRefusal(v) && !pageReview &&
 		(v.DLP != nil || (v.Kind != "navigation" && v.Action != "observed") ||
 			(v.DecisionReason != "" && v.DecisionReason != "service_blocked" && v.DecisionReason != "service_redirected")) {
 		return bad("Browser request prevention is unavailable.")
@@ -666,7 +726,8 @@ func applyEventCompletions(r *http.Request, tx pgx.Tx, org, device string, colle
 			session=CASE WHEN session='' AND $8<>'' THEN $8 ELSE session END,
 			detector=CASE WHEN detector='dom' THEN 'both' ELSE detector END
 			WHERE organization_id=$1 AND device_id=$2 AND id=$3 AND occurred_at=$9
-			AND NOT (source='browser' AND tool='safari' AND kind='prompt' AND action='blocked')`,
+			AND NOT (source='browser' AND tool='safari' AND kind='prompt' AND
+				(action='blocked' OR (detector='dom' AND public.retained_dlp_available(organization_id,device_id,id))))`,
 			org, device, c.ID, c.Model, c.Effort, c.ConversationID, c.BodyBytes, c.Session, *at)
 		if e != nil {
 			return nil, e

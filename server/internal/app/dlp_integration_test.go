@@ -24,7 +24,7 @@ func TestDLPPolicyAndHistoricalAttribution(t *testing.T) {
 	}
 	credential := randomToken()
 	var device string
-	if err := f.admin.QueryRow(context.Background(), `INSERT INTO devices(organization_id,credential_hash,hostname,platform,version,status,kind,capabilities) VALUES($1,$2,'DLP fixture','test','0.7.0','approved','browser','["dlp-v1"]') RETURNING id`, f.org, hash(credential)).Scan(&device); err != nil {
+	if err := f.admin.QueryRow(context.Background(), `INSERT INTO devices(organization_id,credential_hash,hostname,platform,version,status,kind,capabilities) VALUES($1,$2,'DLP fixture','test','0.7.0','approved','browser','["dlp-v1","dlp-confirm-v1"]') RETURNING id`, f.org, hash(credential)).Scan(&device); err != nil {
 		t.Fatal(err)
 	}
 	callDevice := func(method, path string, body any) *httptest.ResponseRecorder {
@@ -46,6 +46,12 @@ func TestDLPPolicyAndHistoricalAttribution(t *testing.T) {
 	settings.Policy.Inspection = true
 	settings.Policy.Rules = []DLPRule{{ID: "fixture-rule", Revision: 1, Name: "Frozen rule name", Mode: "active", Priority: 10, Condition: dlpJSON(map[string]any{"op": "contains", "field": "prompt", "value": "synthetic-secret", "ignore_case": true, "whole_word": false}), Scope: dlpJSON(map[string]string{"op": "true"}), Consequence: dlpJSON(map[string]string{"action": "block"})}}
 	settings.Policy.Rules = append(settings.Policy.Rules, DLPRule{ID: "prepared-rule", Revision: 1, Name: "Prepared rule name", Mode: "active", Priority: 11, Condition: dlpJSON(map[string]any{"op": "contains", "field": "prompt", "value": "Tomate", "ignore_case": false, "whole_word": false}), Scope: dlpJSON(map[string]string{"op": "true"}), Consequence: dlpJSON(map[string]any{"action": "replace", "value": "Tomate", "replacement": "Carotte", "ignore_case": false, "whole_word": false})})
+	settings.Policy.Rules = append(settings.Policy.Rules, DLPRule{
+		ID: "review-rule", Revision: 1, Name: "Local review", Mode: "active", Priority: 12,
+		Condition:   dlpJSON(map[string]any{"op": "contains", "field": "prompt", "value": "review-example", "ignore_case": false, "whole_word": false}),
+		Scope:       dlpJSON(map[string]string{"op": "eq", "field": "channel", "value": "browser"}),
+		Consequence: dlpJSON(map[string]string{"action": "warn"}), Message: "Confirm this example.",
+	})
 	saved := f.call("PUT", "/api/dlp/settings", map[string]any{"revision": settings.Revision, "policy": settings.Policy, "inherited": false}, f.csrf)
 	requireHTTP(t, saved, 200)
 	if err := json.Unmarshal(saved.Body.Bytes(), &settings); err != nil {
@@ -131,6 +137,36 @@ WHERE organization_id=$1 AND device_id=$2`, f.org, device).Scan(&revision, &writ
 	requireHTTP(t, pageDetail, 200)
 	if !strings.Contains(pageDetail.Body.String(), "Frozen rule name") || strings.Contains(pageDetail.Body.String(), "fixture-model") {
 		t.Fatal("page refusal lost its attribution or gained network metadata")
+	}
+	// A page review is a local decision, even if a completion follows it.
+	for _, cancelled := range []bool{false, true} {
+		review := page
+		review.ID, review.Action, review.Detector = "bfe5640b-503d-4c3e-a15d-874091f833eb", "observed", ""
+		review.DLP = &DLPTrace{Fingerprint: fingerprint, Action: "observe", Delivery: "prepared", Decisions: []DLPDecision{{RuleID: "review-rule", RuleRevision: 1, RuleName: "Local review", Mode: "active", Consequence: "warn", Condition: "true", Scope: "true", Outcome: "prepared"}}}
+		if cancelled {
+			review.ID = "bfe5640b-503d-4c3e-a15d-874091f833ec"
+			review.Characters, review.CharactersKnown = 0, new(bool)
+			review.DLP.Action, review.DLP.Delivery, review.DLP.Decisions[0].Outcome = "review", "cancelled", "cancelled"
+		} else {
+			review.Detector, review.CatalogRevision = "dom", new(int64)
+			review.CorrelationID, review.URL = "safari-local-review", "https://claude.ai/"
+		}
+		for range 2 {
+			requireHTTP(t, callDevice("POST", "/v2/events", map[string]any{"events": []V2Event{review}}), 200)
+		}
+		update := callDevice("POST", "/v2/events/complete", map[string]any{"completions": []V2Completion{{ID: review.ID, Model: "fixture-model"}}})
+		requireHTTP(t, update, 200)
+		if strings.Contains(update.Body.String(), review.ID) {
+			t.Fatal("completion promoted a page review")
+		}
+		detail := f.call("GET", "/api/shadow/events/"+review.ID+"?device_id="+device, nil, "")
+		requireHTTP(t, detail, 200)
+		if !strings.Contains(detail.Body.String(), "Local review") || !strings.Contains(detail.Body.String(), review.DLP.Delivery) || strings.Contains(detail.Body.String(), "fixture-model") {
+			t.Fatal("review changed or lost its attribution")
+		}
+		review.ID = "bfe5640b-503d-4c3e-a15d-874091f833ed"
+		review.DLP.Decisions[0].RuleRevision++
+		requireHTTP(t, callDevice("POST", "/v2/events", map[string]any{"events": []V2Event{review}}), 400)
 	}
 	// Network completion advances an existing prepared trace and cannot fabricate
 	// attribution or turn a blocked attempt into an observed transmission.

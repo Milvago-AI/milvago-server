@@ -25,6 +25,91 @@ func TestSafariReportingHeartbeatKeepsIdentityAndTimeBounds(t *testing.T) {
 	}
 }
 
+func TestSafariReportingLocalReviewOnly(t *testing.T) {
+	now := time.Now().UTC()
+	review := func(cancel bool) V2Event {
+		t.Helper()
+		v := V2Event{ID: "11111111-1111-4111-8111-111111111111", Kind: "prompt", OccurredAt: now, Provider: "claude.ai", Source: "browser", Tool: "safari", Action: "observed", Labels: []string{}, PolicyRevision: 1}
+		v.DLP = &DLPTrace{Fingerprint: strings.Repeat("a", 64), Action: "observe", Delivery: "prepared", Decisions: []DLPDecision{{RuleID: "review", RuleRevision: 1, RuleName: "Review", Mode: "active", Consequence: "warn", Condition: "true", Scope: "true", Outcome: "prepared"}}}
+		if cancel {
+			v.DLP.Action, v.DLP.Delivery, v.DLP.Decisions[0].Outcome = "review", "cancelled", "cancelled"
+			v.CharactersKnown = new(bool)
+		} else {
+			v.Detector, v.CatalogRevision = "dom", new(int64)
+		}
+		return v
+	}
+	for _, cancel := range []bool{false, true} {
+		v := review(cancel)
+		if err := validateV2(&v, now); err != nil || v.Detector != "dom" {
+			t.Fatalf("page review rejected or attributed outside the DOM (cancel=%t): %v", cancel, err)
+		}
+		for name, mutate := range map[string]func(*V2Event){
+			"network":     func(v *V2Event) { v.Detector = "network" },
+			"both":        func(v *V2Event) { v.Detector = "both" },
+			"other tool":  func(v *V2Event) { v.Tool = "arc" },
+			"model":       func(v *V2Event) { v.Model = "fixture" },
+			"blocked":     func(v *V2Event) { v.Action = "blocked" },
+			"body":        func(v *V2Event) { v.BodyBytes = new(int64) },
+			"observed":    func(v *V2Event) { v.DLP.Delivery = "observed" },
+			"scope":       func(v *V2Event) { v.DLP.Decisions[0].Scope = "unknown" },
+			"no warning":  func(v *V2Event) { v.DLP.Decisions[0].Consequence = "mask" },
+			"simulation":  func(v *V2Event) { v.DLP.Decisions[0].Mode = "simulation" },
+			"sent":        func(v *V2Event) { v.DLP.Decisions[0].Outcome = "observed_after_send" },
+			"mixed":       func(v *V2Event) { v.DLP.Decisions[0].Outcome = "blocked" },
+			"no evidence": func(v *V2Event) { v.DLP.Decisions = nil },
+		} {
+			value := review(cancel)
+			mutate(&value)
+			if validateV2(&value, now) == nil {
+				t.Fatalf("invalid review accepted: %s (cancel=%t)", name, cancel)
+			}
+		}
+	}
+	for _, revision := range []int64{-1, 0, 7, 1000000000001} {
+		v := review(false)
+		v.CatalogRevision = &revision
+		if err := validateV2(&v, now); (err == nil) != (revision == 0 || revision == 7) {
+			t.Fatalf("unexpected result for DOM catalog revision %d: %v", revision, err)
+		}
+	}
+	for _, mutate := range []func(*V2Event){
+		func(v *V2Event) { v.Detector = "" },
+		func(v *V2Event) { v.CatalogRevision = nil },
+	} {
+		v := review(false)
+		mutate(&v)
+		if validateV2(&v, now) == nil {
+			t.Fatal("prepared review lost DOM attribution")
+		}
+	}
+	for _, mutate := range []func(*V2Event){
+		func(v *V2Event) { v.CatalogRevision = new(int64) },
+		func(v *V2Event) { v.Prompt = new(string) },
+		func(v *V2Event) { v.Files = []string{"test"} },
+		func(v *V2Event) { v.CharactersKnown = nil },
+		func(v *V2Event) { v.CorrelationID = "test" },
+		func(v *V2Event) { v.DLP.Action = "observe" },
+	} {
+		v := review(true)
+		mutate(&v)
+		if validateV2(&v, now) == nil {
+			t.Fatal("cancellation accepted submission metadata")
+		}
+	}
+	v := review(false)
+	v.DLP.Action = "transform"
+	if validateV2(&v, now) == nil {
+		t.Fatal("transformation accepted without a transformation rule")
+	}
+	mask := v.DLP.Decisions[0]
+	mask.RuleID, mask.Consequence = "mask", "mask"
+	v.DLP.Decisions = append(v.DLP.Decisions, mask)
+	if err := validateV2(&v, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSafariReportingEventsKeepChannelAndBodyValidation(t *testing.T) {
 	now := time.Now().UTC()
 	base := V2Event{ID: "11111111-1111-4111-8111-111111111111", Kind: "navigation", OccurredAt: now, Provider: "chatgpt.com", Source: "browser", Tool: "safari", Action: "observed", Labels: []string{}, PolicyRevision: 1}
