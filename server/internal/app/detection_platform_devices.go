@@ -26,9 +26,15 @@ import (
 // is a number of visits. Their window matches the current inventory, at most 31
 // days; the answer discloses it independently of the storage retention policy.
 //
+// Naming a machine also needs devices.read: policy.manage alone reads the counts.
+//
 // What is NOT answered here: the OS account behind a visit. It stays behind the reveal
 // of the conversations view; naming a machine is inventory, naming a person is not.
 func (a *App) knownPlatformDevices(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
+	// Checked here so that every caller of this handler needs it, not only the console route.
+	if !hasPermission(s.Permissions, permDevicesRead) {
+		return forbidden()
+	}
 	host := r.PathValue("provider")
 	if len(host) > 253 || !domainPattern.MatchString(host) {
 		return bad("Invalid platform host.")

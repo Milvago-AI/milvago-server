@@ -83,7 +83,7 @@ export function InventorySearch({ select, nativeDetail }: Readonly<{ select: (va
         {!data.items.length ? <Empty title={t('discoveryNoObservation')}>{t('inventoryNoMatch')}{manage && <p><a className="text-link" href="#shadow?area=platforms">{t(emptyHint(data.discovery_enabled))}</a></p>}</Empty> : <div className="table-scroll discovery-table"><table><thead><tr>
           <th>{t('application')}</th><th>{t('type')}</th><th>{t('vendor')}</th><th>{t('discoveryEvidence')}</th><th>{t('devices')}</th><th>{t('aiGovTechnicalReview')}</th><th>{t('lastObservation')}</th>{manage && <th>{t('actions')}</th>}
         </tr></thead><tbody>{data.items.map(row => {
-          const actionable = row.family === 'application' ? can(session, 'discovery.read') && can(session, 'devices.read') || !!nativeDetail : row.family === 'platform' || session.edition === 'commercial';
+          const actionable = row.family === 'application' ? can(session, 'discovery.read') && can(session, 'devices.read') || !!nativeDetail : can(session, 'devices.read') && (row.family === 'platform' || session.edition === 'commercial');
           function inspect() {
             if (row.family === 'application') {
               if (can(session, 'discovery.read') && can(session, 'devices.read')) select({ type: 'application', id: row.id, name: row.name });

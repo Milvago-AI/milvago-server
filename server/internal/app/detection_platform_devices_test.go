@@ -22,6 +22,9 @@ func TestKnownPlatformDevices(t *testing.T) {
 			t.Fatalf("hostname %v, want the device alias", row["hostname"])
 		}
 	})
+	t.Run("needs devices.read beside policy.manage", func(t *testing.T) {
+		requireDevicesReadToNameMachines(t, p, "/api/detection/platforms/"+host+"/devices")
+	})
 	// Capture wins over presence, so a covered provider never reaches Discovery; and a
 	// silenced platform left the screen on purpose. Neither may be asked for by hand.
 	t.Run("refuses a provider this edition captures", func(t *testing.T) {
@@ -31,6 +34,23 @@ func TestKnownPlatformDevices(t *testing.T) {
 	// call as the covered provider above, and TestMutingAPlatformHidesItFromDiscovery…
 	// already proves the muting half; it is not repeated here.
 	t.Run("aggregate-only reporting never names a machine", func(t *testing.T) { requireAggregateOnlyRefusal(t, p, host) })
+}
+
+func requireDevicesReadToNameMachines(t *testing.T, p *projectionFixture, path string) {
+	t.Helper()
+	for _, c := range []struct {
+		permissions []string
+		status      int
+	}{{[]string{permPolicyManage}, 403}, {[]string{permPolicyManage, permDevicesRead}, 200}} {
+		if tag, e := p.admin.Exec(context.Background(), `UPDATE roles SET permissions=$2 WHERE organization_id=$1 AND name='admin'`, p.org, c.permissions); e != nil || tag.RowsAffected() != 1 {
+			t.Fatal("role fixture missing", e)
+		}
+		w := p.as("admin", "GET", path, nil)
+		requireHTTP(t, w, c.status)
+		if named := strings.Contains(w.Body.String(), p.s.host); named != (c.status == 200) {
+			t.Fatalf("%v: machine named %v", c.permissions, named)
+		}
+	}
 }
 
 func seedPresenceEvents(t *testing.T, p *projectionFixture, host string, count int) {

@@ -77,6 +77,17 @@ it('renders hostile names as text and offers no device picker without devices.re
   expect(screen.queryByRole('button', { name: 'Service' })).not.toBeInTheDocument();
 });
 
+it('opens the machines behind a platform only with devices.read', async () => {
+  const platform = { ...item, family: 'platform', id: 'ai.example.invalid', name: 'ai.example.invalid', type: 'web' };
+  for (const [permissions, offered] of [[['policy.manage'], false], [['policy.manage', 'devices.read'], true]] as const) {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ items: [platform], total: 1, next_cursor: '' }), { headers: { 'Content-Type': 'application/json' } }));
+    const { unmount } = show({ ...session, access_version: 1, permissions: [...permissions] });
+    expect(await screen.findByText('ai.example.invalid')).toBeInTheDocument();
+    expect(!!screen.queryByRole('button', { name: 'ai.example.invalid' })).toBe(offered);
+    unmount();
+  }
+});
+
 it('refreshes after a review change without dropping the query and releases its listener on unmount', async () => {
   history.replaceState(null, '', '#applications?app=cursor&regex=app');
   const fetcher = mock(), view = show();
