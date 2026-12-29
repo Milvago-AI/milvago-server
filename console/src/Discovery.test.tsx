@@ -149,6 +149,21 @@ describe('Discovery', () => {
       unmount();
     }
   });
+  it('offers no machine list without devices.read', async () => {
+    window.location.hash = '#discovery';
+    serve({ ...base, edition: 'commercial', permissions: ['policy.manage'], access_version: 1 }, {
+      '/api/settings': settings, '/api/detection/catalog': catalog,
+      '/api/detection/candidates': {
+        items: [{ domain: 'ai.example.invalid', count: 12, status: 'new' }],
+        platforms: [{ provider: 'aggregator.example.invalid', visits: 12, devices: 3, accounts: 2, last_seen: '2026-09-16T09:00:00Z' }],
+      },
+    });
+    render(<ProjectionHarness />);
+    for (const name of ['ai.example.invalid', 'aggregator.example.invalid']) {
+      expect(await screen.findByText(name)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
+    }
+  });
   it('pages and filters the machines behind a platform, in the dialog itself', async () => {
     window.location.hash = '#discovery';
     const platforms = { items: [], platforms: [{ provider: 'aggregator.example.invalid', visits: 120, devices: 24, accounts: 20, last_seen: '2026-09-16T09:00:00Z' }] };

@@ -1,5 +1,5 @@
 import { useContext, useState } from "react";
-import { Card, clampPage, Context, DateValue, Dialog, Empty, ErrorNotice, Icon, Notice, PageNumbers, PageSize, ResourceView, readOnly, useMutation, useResource, useText } from "./ui";
+import { can, Card, clampPage, Context, DateValue, Dialog, Empty, ErrorNotice, Icon, Notice, PageNumbers, PageSize, ResourceView, readOnly, useMutation, useResource, useText } from "./ui";
 import { PreparationNotice, usePreparedResource } from './preparedResource';
 
 /**
@@ -52,6 +52,7 @@ export function DiscoveryPage() {
   // exists only there, so Community keeps plain text rather than a control answering 404.
   const [inspected, setInspected] = useState<{ title: string; path: string; platform: boolean } | null>(null);
   const inventoried = session.edition === "commercial";
+  const namesDevices = can(session, "devices.read");
   // Read from the resource rather than from inside ResourceView: its children unmount on
   // every reload, and the page a reader had reached would go with them.
   const platforms = usePaged(candidates.data?.platforms ?? []);
@@ -72,7 +73,7 @@ export function DiscoveryPage() {
         ? <><div className="table-scroll"><table className="privacy-table">
           <thead><tr><th>{t("service")}</th><th>{t("visits")}</th>{inventoried && <th>{t("blockedAttempts")}</th>}<th>{t("devices")}</th><th>{t("osAccounts")}</th><th>{t("lastSeen")}</th></tr></thead>
           <tbody>{platforms.rows.map(platform => <tr key={platform.provider}>
-            <td><button type="button" className="text-link" title={t("reachedByDevices")} onClick={() => setInspected({ title: platform.provider, path: `/api/detection/platforms/${encodeURIComponent(platform.provider)}/devices`, platform: true })}><strong>{platform.provider}</strong></button></td>
+            <td>{namesDevices ? <button type="button" className="text-link" title={t("reachedByDevices")} onClick={() => setInspected({ title: platform.provider, path: `/api/detection/platforms/${encodeURIComponent(platform.provider)}/devices`, platform: true })}><strong>{platform.provider}</strong></button> : <strong>{platform.provider}</strong>}</td>
             <td>{platform.visits}</td>
             {inventoried && <td>{platform.blocked ?? 0}</td>}
             <td>{platform.devices}</td>
@@ -89,7 +90,7 @@ export function DiscoveryPage() {
       ? <><div className="table-scroll"><table className="privacy-table">
         <thead><tr><th>{t("domain")}</th><th>{t("detectionObservations")}</th><th>{t("actions")}</th></tr></thead>
         <tbody>{domains.rows.map(row => <tr key={row.domain}>
-          <td>{inventoried
+          <td>{inventoried && namesDevices
             ? <button type="button" className="text-link" title={t("reachedByDevices")} onClick={() => setInspected({ title: row.domain, path: `/api/detection/candidates/${encodeURIComponent(row.domain)}/devices`, platform: false })}>{row.domain}</button>
             : row.domain}</td>
           <td>{row.count}</td>
