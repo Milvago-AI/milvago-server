@@ -74,7 +74,7 @@ func (a *App) buildAggregateReportsLimit(ctx context.Context, tx pgx.Tx, org str
 
 // reportEventsQuery reads one week. It is separate from the publication rules so that a
 // test can attack those rules with invented events, through the same statement.
-const reportEventsQuery = `WITH report_events AS MATERIALIZED (
+const reportEventsQuery = `WITH report_events AS (
    SELECT e.tool,e.provider,e.model,e.kind,e.action,e.sensitivity,e.collaborator_id,
     c.id IS NOT NULL AS attributed,d.id IS NOT NULL AS known_device,
     coalesce(nullif(c.team,''),'unassigned') AS team,coalesce(nullif(g.name,''),'unassigned') AS device_group
@@ -116,27 +116,34 @@ const reportEventsQuery = `WITH report_events AS MATERIALIZED (
 // service that breaks it publishes no total at all. The blocked and
 // sensitive counts follow the same rule among the people they concern; a withheld count is
 // null, which is not zero.
+//
+// Events are folded once into what each person did with each model: every rule below counts
+// people, and reading a week of events once per rule would not fit the publication's time limit.
 func reportCellsQuery(sensitivity bool) string {
 	sensitiveService, sensitiveMember := "", ""
 	if sensitivity {
 		sensitiveService, sensitiveMember = ",'sensitive',CASE WHEN show_sensitive THEN sensitive END", ",'sensitive',sensitive"
 	}
-	return `, grouped AS (
+	return `, uses AS MATERIALIZED (
+   SELECT collaborator_id,attributed,known_device,team,device_group,tool,provider,model,
+    count(*) FILTER(WHERE kind='prompt') prompts,count(*) FILTER(WHERE kind='response') responses,
+    count(*) FILTER(WHERE kind='prompt' AND action='blocked') blocked,
+    count(*) FILTER(WHERE kind='prompt' AND sensitivity='sensitive') sensitive
+   FROM report_events GROUP BY 1,2,3,4,5,6,7,8
+  ), grouped AS (
    SELECT e.team,e.tool,e.provider,e.model,
-    count(*) FILTER(WHERE e.kind='prompt') prompts,
-    count(*) FILTER(WHERE e.kind='response') responses,count(DISTINCT e.collaborator_id) subjects
-   FROM report_events e WHERE e.attributed
+    sum(e.prompts) prompts,sum(e.responses) responses,count(DISTINCT e.collaborator_id) subjects
+   FROM uses e WHERE e.attributed
    GROUP BY 1,2,3,4
   ), by_group AS (
    SELECT e.device_group AS "group",e.tool,e.provider,e.model,
-    count(*) FILTER(WHERE e.kind='prompt') prompts,
-    count(*) FILTER(WHERE e.kind='response') responses,count(DISTINCT e.collaborator_id) subjects
-   FROM report_events e WHERE e.attributed AND e.known_device
+    sum(e.prompts) prompts,sum(e.responses) responses,count(DISTINCT e.collaborator_id) subjects
+   FROM uses e WHERE e.attributed AND e.known_device
    GROUP BY 1,2,3,4
   ), tainted AS (
    SELECT tool,provider,model FROM grouped WHERE subjects<$1
    UNION SELECT tool,provider,model FROM by_group WHERE subjects<$1
-   UNION SELECT tool,provider,model FROM report_events WHERE attributed AND NOT known_device
+   UNION SELECT tool,provider,model FROM uses WHERE attributed AND NOT known_device
     GROUP BY 1,2,3 HAVING count(DISTINCT collaborator_id)<$1
   ), publishable AS (
    SELECT g.* FROM grouped g WHERE g.subjects>=$1
@@ -146,10 +153,8 @@ func reportCellsQuery(sensitivity bool) string {
     AND NOT EXISTS(SELECT 1 FROM tainted t WHERE t.tool=g.tool AND t.provider=g.provider AND t.model=g.model)
   ), person_usage AS MATERIALIZED (
    SELECT e.collaborator_id,e.team,e.device_group,e.known_device,e.provider,t.tool IS NOT NULL AS hidden,
-    count(*) FILTER(WHERE e.kind='prompt') prompts,count(*) FILTER(WHERE e.kind='response') responses,
-    count(*) FILTER(WHERE e.kind='prompt' AND e.action='blocked') blocked,
-    count(*) FILTER(WHERE e.kind='prompt' AND e.sensitivity='sensitive') sensitive
-   FROM report_events e LEFT JOIN tainted t ON t.tool=e.tool AND t.provider=e.provider AND t.model=e.model
+    sum(e.prompts) prompts,sum(e.responses) responses,sum(e.blocked) blocked,sum(e.sensitive) sensitive
+   FROM uses e LEFT JOIN tainted t ON t.tool=e.tool AND t.provider=e.provider AND t.model=e.model
    WHERE e.attributed GROUP BY 1,2,3,4,5,6
   ), axis AS (
    SELECT CASE WHEN EXISTS(SELECT 1 FROM person_usage WHERE team<>'unassigned') THEN 'teams' ELSE 'groups' END AS name
@@ -180,15 +185,15 @@ func reportCellsQuery(sensitivity bool) string {
    FROM member_cells c JOIN services s USING(provider) WHERE s.published AND c.published
   )
   SELECT jsonb_build_object('cells',coalesce((SELECT jsonb_agg(x ORDER BY team,tool,provider,model) FROM publishable x),'[]'),
-   'suppressed',(SELECT count(*) FROM grouped)>(SELECT count(*) FROM publishable) OR EXISTS(SELECT 1 FROM report_events WHERE collaborator_id IS NULL),
+   'suppressed',(SELECT count(*) FROM grouped)>(SELECT count(*) FROM publishable) OR EXISTS(SELECT 1 FROM uses WHERE collaborator_id IS NULL),
    'group_cells',coalesce((SELECT jsonb_agg(x ORDER BY x."group",x.tool,x.provider,x.model) FROM group_publishable x),'[]'),
-   'group_suppressed',(SELECT count(*) FROM by_group)>(SELECT count(*) FROM group_publishable) OR EXISTS(SELECT 1 FROM report_events WHERE collaborator_id IS NULL),
+   'group_suppressed',(SELECT count(*) FROM by_group)>(SELECT count(*) FROM group_publishable) OR EXISTS(SELECT 1 FROM uses WHERE collaborator_id IS NULL),
    'services',coalesce((SELECT jsonb_agg(jsonb_build_object('provider',provider,'prompts',prompts,'responses',responses,
      'blocked',CASE WHEN show_blocked THEN blocked END` + sensitiveService + `) ORDER BY provider) FROM services WHERE published),'[]'),
    'breakdown',(SELECT name FROM axis),
    'service_members',coalesce((SELECT jsonb_agg(jsonb_build_object('name',name,'provider',provider,'prompts',prompts,'responses',responses,
      'blocked',blocked` + sensitiveMember + `) ORDER BY name,provider) FROM service_members),'[]'),
-   'services_withheld',EXISTS(SELECT 1 FROM services WHERE NOT published) OR EXISTS(SELECT 1 FROM report_events WHERE collaborator_id IS NULL))`
+   'services_withheld',EXISTS(SELECT 1 FROM services WHERE NOT published) OR EXISTS(SELECT 1 FROM uses WHERE collaborator_id IS NULL))`
 }
 
 func (a *App) aggregateReports(w http.ResponseWriter, r *http.Request, tx pgx.Tx, s *Session) error {
