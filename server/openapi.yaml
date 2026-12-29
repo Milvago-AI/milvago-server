@@ -1,0 +1,1310 @@
+# Read routes of the Milvago console API that an API key can call.
+# server/internal/app/openapi_test.go compares this file with the routes, their
+# permissions and their real answers. The documentation site publishes a copy.
+# x-example is the value the test sends: a plain example would fill every filter of the
+# request samples shown to readers.
+openapi: 3.1.0
+info:
+  title: Milvago API
+  version: 1.0.0
+  license:
+    name: AGPL-3.0-only
+    identifier: AGPL-3.0-only
+  description: |
+    Read your fleet, AI usage and AI inventory from a script or another tool.
+
+    **Address.** Use the address of your own console, for example `https://milvago.example.com`.
+
+    **Authentication.** Create an API key in **My profile > API keys** and send it as `Authorization: Bearer <key>`.
+    A key never holds more rights than the person who created it. Each operation names the permission it requires.
+
+    **Names.** Device names, people and prompt contents follow the privacy settings of the organization.
+    Without `devices.read`, a device appears under an alias. Add `identity=aliases` to always receive device aliases.
+
+    **Lists.** When an answer carries `next_cursor`, send it back as `cursor` to read the next page. An empty value means the last page.
+
+    This reference covers the most useful read operations. Other routes of the console are not described here and can change without notice.
+servers:
+  - url: '{console}'
+    description: Your Milvago console
+    variables:
+      console:
+        default: https://milvago.example.com
+security:
+  - apiKey: []
+tags:
+  - name: Fleet
+    description: Devices and groups.
+  - name: AI usage
+    description: Events, conversations and reports.
+  - name: AI inventory
+    description: AI software, services and platforms found on the fleet.
+  - name: Administration
+    description: Members and audit log.
+paths:
+  /api/devices:
+    get:
+      operationId: listDevices
+      tags: [Fleet]
+      summary: List devices
+      x-permission: devices.read
+      description: |
+        Requires `devices.read`. `fleet` and `pending` count every device, whatever the filters.
+      parameters:
+        - $ref: '#/components/parameters/limit200'
+        - $ref: '#/components/parameters/offset'
+        - $ref: '#/components/parameters/deviceFilter'
+        - {name: group_id, in: query, description: 'Only the devices of this group.', schema: {type: string, format: uuid}, x-example: 11111111-1111-4111-8111-111111111111}
+        - {name: query, in: query, description: 'Text contained in the device name.', schema: {type: string, maxLength: 200}, x-example: laptop}
+        - {name: user, in: query, description: 'Text contained in the operating system account.', schema: {type: string, maxLength: 200}, x-example: alex}
+        - {name: platform, in: query, description: 'Platform, one of `platforms`.', schema: {type: string}, x-example: windows}
+        - {name: status, in: query, description: 'Enrollment status.', schema: {type: string, enum: [pending, approved, revoked]}, x-example: approved}
+        - $ref: '#/components/parameters/identity'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, fleet, pending, platforms, limit, offset]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Device'}}
+                  total: {type: integer, description: Devices matching the filters.}
+                  fleet: {type: integer, description: Every device.}
+                  pending: {type: integer, description: Devices waiting for approval.}
+                  platforms: {type: array, items: {type: string}}
+                  limit: {type: integer}
+                  offset: {type: integer}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/groups:
+    get:
+      operationId: listGroups
+      tags: [Fleet]
+      summary: List device groups
+      x-permission: groups.read
+      description: |
+        Requires `groups.read`. A device belongs to one group at most.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Group'}}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/overview:
+    get:
+      operationId: getOverview
+      tags: [AI usage]
+      summary: Read the last 24 hours
+      x-permission: overview.read
+      description: |
+        Requires `overview.read`. Without `events.read`, or when the organization only allows aggregated reports, the answer is the one of `/api/shadow/aggregate`.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {$ref: '#/components/schemas/Overview'}
+                  - {$ref: '#/components/schemas/AggregateReports'}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/shadow/events:
+    get:
+      operationId: listEvents
+      tags: [AI usage]
+      summary: List AI usage events
+      x-permission: events.read
+      description: |
+        Requires `events.read`. Most recent first. Without `from` and `to`, the answer covers the last 24 hours. A period longer than 31 days is refused with `409`.
+      parameters:
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - {name: provider, in: query, description: 'AI service, by host name.', schema: {type: string}, x-example: claude.ai}
+        - {name: tool, in: query, description: 'Browser or application, for example `chrome`.', schema: {type: string}, x-example: chrome}
+        - {name: model, in: query, description: 'Model name, or `unknown`.', schema: {type: string}, x-example: unknown}
+        - {name: kind, in: query, description: 'Kind of event.', schema: {type: string, enum: [navigation, prompt, response]}, x-example: prompt}
+        - {name: action, in: query, description: 'What the policy did.', schema: {type: string, enum: [observed, blocked, redirected]}, x-example: observed}
+        - $ref: '#/components/parameters/deviceFilter'
+        - {name: device_name, in: query, description: 'Text contained in the device name.', schema: {type: string}, x-example: laptop}
+        - {name: query, in: query, description: 'Free text search in the event metadata.', schema: {type: string, maxLength: 200}, x-example: claude}
+        - $ref: '#/components/parameters/limit100'
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/identity'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Event'}}
+                  next_cursor: {type: string}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/shadow/events/{id}:
+    get:
+      operationId: getEvent
+      tags: [AI usage]
+      summary: Read one event
+      x-permission: events.read
+      description: |
+        Requires `events.read`. The prompt text is returned only when the key and its creator may read contents, and the organization keeps them.
+      parameters:
+        - {name: id, in: path, required: true, description: 'Event identifier.', schema: {type: string, format: uuid}}
+        - {name: device_id, in: query, required: true, description: 'Device that reported the event.', schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/identity'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event, can_read_content]
+                properties:
+                  event: {$ref: '#/components/schemas/Event'}
+                  can_read_content: {type: boolean}
+                  content: {$ref: '#/components/schemas/Content'}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/shadow/conversations:
+    get:
+      operationId: listConversations
+      tags: [AI usage]
+      summary: List conversations
+      x-permission: conversations.read
+      description: |
+        Requires `conversations.read`. Most recent first. Without `from` and `to`, the answer covers the last 24 hours. A period longer than 31 days is refused with `409`. Use either `cursor` or `offset`, not both.
+      parameters:
+        - $ref: '#/components/parameters/from'
+        - $ref: '#/components/parameters/to'
+        - {name: provider, in: query, description: 'AI service, by host name.', schema: {type: string}, x-example: claude.ai}
+        - {name: tool, in: query, description: 'Browser or application, for example `chrome`.', schema: {type: string}, x-example: chrome}
+        - {name: model, in: query, description: 'Model name, or `unknown`.', schema: {type: string}, x-example: unknown}
+        - {name: kind, in: query, description: 'Kind of event.', schema: {type: string, enum: [navigation, prompt, response]}, x-example: prompt}
+        - {name: action, in: query, description: 'What the policy did.', schema: {type: string, enum: [observed, blocked, redirected]}, x-example: observed}
+        - $ref: '#/components/parameters/deviceFilter'
+        - {name: device_name, in: query, description: 'Text contained in the device name.', schema: {type: string}, x-example: laptop}
+        - {name: query, in: query, description: 'Free text search in the event metadata.', schema: {type: string, maxLength: 200}, x-example: claude}
+        - $ref: '#/components/parameters/limit200'
+        - $ref: '#/components/parameters/offset'
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/identity'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Conversation'}}
+                  next_cursor: {type: string}
+                  total: {type: integer, description: Absent when a cursor is sent.}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/shadow/conversation:
+    get:
+      operationId: getConversation
+      tags: [AI usage]
+      summary: Read one conversation
+      x-permission: conversations.read
+      description: |
+        Requires `conversations.read`. Messages are ordered from the oldest to the most recent. Send `older_cursor` back as `cursor` to read earlier messages.
+      parameters:
+        - {name: key, in: query, required: true, description: 'The `key` of the conversation in the list.', schema: {type: string}}
+        - {name: device_id, in: query, required: true, description: 'The `device_id` of its latest event.', schema: {type: string, format: uuid}}
+        - {name: limit, in: query, description: 'Number of messages.', schema: {type: integer, minimum: 1, maximum: 50, default: 10}, x-example: 10}
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/identity'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key, device_id, items, older_cursor, can_read_content]
+                properties:
+                  key: {type: string}
+                  device_id: {type: string, format: uuid}
+                  items: {type: array, items: {$ref: '#/components/schemas/Message'}}
+                  older_cursor: {type: string}
+                  can_read_content: {type: boolean}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/shadow/aggregate:
+    get:
+      operationId: listAggregateReports
+      tags: [AI usage]
+      summary: Read weekly aggregated reports
+      x-permission: reports.aggregate
+      description: |
+        Requires `reports.aggregate`. Figures covering fewer people than `k` are withheld.
+      parameters:
+        - {name: week, in: query, description: 'A Monday, to read one week.', schema: {type: string, format: date}, x-example: '2026-11-02'}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                {$ref: '#/components/schemas/AggregateReports'}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/dlp/decisions:
+    get:
+      operationId: listDlpDecisions
+      tags: [AI usage]
+      summary: List data protection decisions
+      x-permission: dlp.decisions.read
+      description: |
+        Requires `dlp.decisions.read`. Most recent first. The detected values are never returned. Send `next_cursor` back as `before` to read the next page.
+      parameters:
+        - $ref: '#/components/parameters/limit100'
+        - {name: before, in: query, description: 'The `next_cursor` of the previous page.', schema: {type: string}}
+        - $ref: '#/components/parameters/deviceFilter'
+        - {name: event_id, in: query, description: 'Only the decisions about this event.', schema: {type: string, format: uuid}, x-example: 11111111-1111-4111-8111-111111111111}
+        - {name: channel, in: query, description: 'Where the rule applied.', schema: {type: string, enum: [browser, native]}, x-example: browser}
+        - {name: action, in: query, description: 'Decision taken.', schema: {type: string, enum: [observe, block, transform, review]}, x-example: observe}
+        - {name: delivery, in: query, description: 'What happened to the message.', schema: {type: string, enum: [not_sent, prepared, observed, unknown, cancelled]}, x-example: prepared}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/DlpDecision'}}
+                  next_cursor: {type: string}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/discovery/inventory:
+    get:
+      operationId: searchInventory
+      tags: [AI inventory]
+      summary: Search the AI inventory
+      x-permission: ""
+      description: |
+        Each source needs its own permission: `discovery.read` for local software, `policy.manage` for web services. A key holding neither is refused. While the inventory is being prepared, the answer is `202`: retry after the delay given.
+      parameters:
+        - {name: app, in: query, description: 'Application name.', schema: {type: string}, x-example: cursor}
+        - {name: service, in: query, description: 'Web service, by host name.', schema: {type: string}, x-example: gemini}
+        - {name: device, in: query, description: 'Device name. Requires `devices.read`.', schema: {type: string}, x-example: laptop}
+        - {name: vendor, in: query, description: 'Vendor name.', schema: {type: string}, x-example: openai}
+        - {name: type, in: query, description: 'Kind of entry.', schema: {type: string, enum: [software, web]}, x-example: web}
+        - {name: query, in: query, description: 'Free text search.', schema: {type: string}, x-example: ai}
+        - $ref: '#/components/parameters/limit100'
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/identity'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, next_cursor, discovery, web, native, discovery_enabled, window_days]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/InventoryItem'}}
+                  total: {type: integer}
+                  next_cursor: {type: string}
+                  discovery: {type: boolean, description: Local software is included.}
+                  web: {type: boolean, description: Web services are included.}
+                  native: {type: boolean, description: Usage of AI tools is included.}
+                  discovery_enabled: {type: boolean, description: Candidate domains are being collected.}
+                  window_days: {type: integer, description: Days covered by web observations.}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '202':
+          $ref: '#/components/responses/E202'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/discovery/summary:
+    get:
+      operationId: getInventorySummary
+      tags: [AI inventory]
+      summary: Count devices per application
+      x-permission: reports.aggregate
+      description: |
+        Requires `reports.aggregate`. Applications found on fewer devices than `k_anonymity` are left out.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, k_anonymity]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/ApplicationCount'}}
+                  k_anonymity: {type: integer}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/discovery/applications:
+    get:
+      operationId: listApplications
+      tags: [AI inventory]
+      summary: List local applications
+      x-permission: discovery.read
+      description: |
+        Requires `discovery.read`. 
+      parameters:
+        - {name: q, in: query, description: 'Text contained in the application identifier.', schema: {type: string, maxLength: 120}, x-example: claw}
+        - $ref: '#/components/parameters/limit100'
+        - $ref: '#/components/parameters/cursor'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Application'}}
+                  next_cursor: {type: string}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/discovery/applications/{id}:
+    get:
+      operationId: getApplication
+      tags: [AI inventory]
+      summary: Read one application
+      x-permission: discovery.read
+      description: |
+        Requires `discovery.read`. 
+      parameters:
+        - {name: id, in: path, required: true, description: 'Application identifier.', schema: {type: string}}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                {$ref: '#/components/schemas/ApplicationDetail'}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/discovery/applications/{id}/locations:
+    get:
+      operationId: listApplicationLocations
+      tags: [AI inventory]
+      summary: List the devices of an application
+      x-permission: discovery.read
+      description: |
+        Requires `discovery.read`. Also requires `devices.read`.
+      parameters:
+        - {name: id, in: path, required: true, description: 'Application identifier.', schema: {type: string}}
+        - $ref: '#/components/parameters/limit100'
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/identity'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/ApplicationLocation'}}
+                  next_cursor: {type: string}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/discovery/applications/{id}/instances:
+    get:
+      operationId: listApplicationInstances
+      tags: [AI inventory]
+      summary: List the observations of an application
+      x-permission: discovery.read
+      description: |
+        Requires `discovery.read`. Also requires `devices.read`.
+      parameters:
+        - {name: id, in: path, required: true, description: 'Application identifier.', schema: {type: string}}
+        - $ref: '#/components/parameters/limit100'
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/deviceFilter'
+        - $ref: '#/components/parameters/identity'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/ApplicationInstance'}}
+                  next_cursor: {type: string}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/discovery/events:
+    get:
+      operationId: listInventoryEvents
+      tags: [AI inventory]
+      summary: List inventory changes
+      x-permission: discovery.read
+      description: |
+        Requires `discovery.read`. Also requires `devices.read`. Most recent first.
+      parameters:
+        - {name: application_id, in: query, description: 'Only this application.', schema: {type: string}, x-example: openclaw}
+        - $ref: '#/components/parameters/deviceFilter'
+        - $ref: '#/components/parameters/limit100'
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/identity'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/InventoryEvent'}}
+                  next_cursor: {type: string}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/discovery/coverage:
+    get:
+      operationId: listCoverage
+      tags: [AI inventory]
+      summary: Check what each device can observe
+      x-permission: discovery.read
+      description: |
+        Requires `discovery.read`. Also requires `devices.read`. An absence of findings means little on a device whose coverage is incomplete.
+      parameters:
+        - $ref: '#/components/parameters/deviceFilter'
+        - $ref: '#/components/parameters/limit100'
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/identity'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Coverage'}}
+                  next_cursor: {type: string}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/detection/candidates:
+    get:
+      operationId: listWebServices
+      tags: [AI inventory]
+      summary: List AI web services reached
+      x-permission: policy.manage
+      description: |
+        Requires `policy.manage`. `platforms` lists the known AI services. `items` lists domains that look like an AI service and wait for a review.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, platforms, discovery_enabled, window_days]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/CandidateDomain'}}
+                  platforms: {type: array, items: {$ref: '#/components/schemas/PlatformUsage'}}
+                  discovery_enabled: {type: boolean, description: Candidate domains are being collected.}
+                  window_days: {type: integer}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/detection/platforms:
+    get:
+      operationId: listKnownPlatforms
+      tags: [AI inventory]
+      summary: List the AI platforms Milvago knows
+      x-permission: policy.manage
+      description: |
+        Requires `policy.manage`. 
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [platforms]
+                properties:
+                  platforms: {type: array, items: {$ref: '#/components/schemas/Platform'}}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/detection/platforms/{provider}/devices:
+    get:
+      operationId: listPlatformDevices
+      tags: [AI inventory]
+      summary: List the devices that reached a platform
+      x-permission: policy.manage
+      description: |
+        Requires `policy.manage`. Also requires `devices.read`. At most 200 devices, the most active first.
+      parameters:
+        - {name: provider, in: path, required: true, description: 'Host name of the platform.', schema: {type: string}}
+        - $ref: '#/components/parameters/identity'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, window_days]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/PlatformDevice'}}
+                  window_days: {type: integer}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/members:
+    get:
+      operationId: listMembers
+      tags: [Administration]
+      summary: List members
+      x-permission: members.read
+      description: |
+        Requires `members.read`. Members of the organization.
+      parameters:
+        - $ref: '#/components/parameters/limit200'
+        - $ref: '#/components/parameters/offset'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, limit, offset, directory_configured]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Member'}}
+                  total: {type: integer}
+                  limit: {type: integer}
+                  offset: {type: integer}
+                  directory_configured: {type: boolean, description: An LDAP directory is connected.}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /api/audit:
+    get:
+      operationId: listAuditEntries
+      tags: [Administration]
+      summary: Read the audit log
+      x-permission: audit.read
+      description: |
+        Requires `audit.read`. The 200 most recent entries.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/AuditEntry'}}
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+components:
+  securitySchemes:
+    apiKey:
+      type: http
+      scheme: bearer
+      description: An API key created in **My profile > API keys**.
+  parameters:
+    from: {name: from, in: query, description: Start of the period., schema: {type: string, format: date-time}, x-example: '2026-12-01T00:00:00Z'}
+    to: {name: to, in: query, description: End of the period., schema: {type: string, format: date-time}, x-example: '2026-12-02T00:00:00Z'}
+    limit100: {name: limit, in: query, description: Page size., schema: {type: integer, minimum: 1, maximum: 100, default: 50}, x-example: 50}
+    limit200: {name: limit, in: query, description: Page size., schema: {type: integer, minimum: 1, maximum: 200, default: 50}, x-example: 50}
+    offset: {name: offset, in: query, description: Number of rows to skip., schema: {type: integer, minimum: 0, maximum: 1000000, default: 0}, x-example: 0}
+    cursor: {name: cursor, in: query, description: The cursor returned by the previous page., schema: {type: string}}
+    identity: {name: identity, in: query, description: Send `aliases` to receive device aliases instead of names., schema: {type: string, enum: [aliases]}, x-example: aliases}
+    deviceFilter: {name: device_id, in: query, description: Only this device., schema: {type: string, format: uuid}, x-example: 11111111-1111-4111-8111-111111111111}
+  responses:
+    E400:
+      description: A parameter is invalid.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    E401:
+      description: The key is missing, unknown, expired or revoked.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    E403:
+      description: The key does not hold the permission, or the privacy settings forbid this answer.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    E404:
+      description: Not found.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    E409:
+      description: The period is longer than 31 days.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    E429:
+      description: Too many requests. Retry later.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    E503:
+      description: Temporarily unavailable. Retry after the delay in `Retry-After`.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    E202:
+      description: Being prepared. Retry after `retry_after_ms`.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Preparing'}
+  schemas:
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error: {type: string, description: 'Stable code.'}
+        message: {type: string, description: 'Explanation in English.'}
+    Preparing:
+      type: object
+      required: [preparing, retry_after_ms]
+      properties:
+        preparing: {type: boolean}
+        retry_after_ms: {type: integer}
+    Device:
+      type: object
+      required: [id, hostname, platform, version, status, last_seen, os_user, os_user_hidden, browsers, group_id, group_name, machine_domains, update_status, update_reported_at, collector_health]
+      properties:
+        id: {type: string, format: uuid}
+        hostname: {type: string, description: 'Device name, or its alias.'}
+        platform: {type: string}
+        version: {type: string, description: 'Agent version.'}
+        status: {type: string, enum: [pending, approved, revoked]}
+        last_seen: {type: [string, "null"], format: date-time}
+        os_user: {type: string, description: 'Operating system account, empty when withheld.'}
+        os_user_hidden: {type: boolean}
+        browsers: {type: object, additionalProperties: {type: string, format: date-time}, description: 'Last report of each browser extension.'}
+        group_id: {type: [string, "null"], format: uuid}
+        group_name: {type: [string, "null"]}
+        machine_domains: {type: array, items: {type: string}}
+        update_status: {type: string}
+        update_reported_at: {type: [string, "null"], format: date-time}
+        collector_health: {type: array, items: {$ref: '#/components/schemas/CollectorHealth'}}
+    CollectorHealth:
+      type: object
+      required: [tool, state, skipped_trees, managed_config_tampered]
+      properties:
+        tool: {type: string}
+        state: {type: string}
+        skipped_trees: {type: integer}
+        managed_config_tampered: {type: integer}
+        version: {type: string}
+        last_ok_at: {type: string, format: date-time}
+    Group:
+      type: object
+      required: [id, name, description, device_count, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        description: {type: string}
+        device_count: {type: integer}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    Overview:
+      type: object
+      required: [period_hours, events, blocked, navigations, devices, active_devices, pending_devices, providers, timeline]
+      properties:
+        period_hours: {type: integer}
+        events: {type: integer, description: 'Submitted prompts.'}
+        blocked: {type: integer}
+        navigations: {type: integer, description: 'Visits without a prompt.'}
+        devices: {type: integer}
+        active_devices: {type: integer}
+        pending_devices: {type: integer, description: 'Devices waiting for approval.'}
+        providers: {type: array, items: {$ref: '#/components/schemas/ProviderCount'}}
+        timeline: {type: array, items: {$ref: '#/components/schemas/HourCount'}}
+    ProviderCount:
+      type: object
+      required: [name, events, blocked]
+      properties:
+        name: {type: string}
+        events: {type: integer}
+        blocked: {type: integer}
+    HourCount:
+      type: object
+      required: [hour, events, blocked]
+      properties:
+        hour: {type: string, format: date-time}
+        events: {type: integer}
+        blocked: {type: integer}
+    Event:
+      type: object
+      required: [id, kind, occurred_at, provider, source, tool, action, characters, labels, policy_revision, device_id, hostname, actor_id, actor_name, has_content]
+      properties:
+        id: {type: string, format: uuid}
+        kind: {type: string, enum: [navigation, prompt, response]}
+        occurred_at: {type: string, format: date-time}
+        provider: {type: string, description: 'AI service, by host name.'}
+        source: {type: string, enum: [browser, native]}
+        tool: {type: string}
+        action: {type: string, enum: [observed, blocked, redirected]}
+        characters: {type: [integer, "null"], description: 'Length of the text, null when unknown.'}
+        labels: {type: array, items: {type: string}}
+        policy_revision: {type: integer}
+        device_id: {type: string, format: uuid}
+        hostname: {type: string, description: 'Device name, or its alias.'}
+        actor_id: {type: string, description: 'Person, as an opaque identifier.'}
+        actor_name: {type: string, description: 'Name, or alias when withheld.'}
+        has_content: {type: boolean}
+        model: {type: string}
+        effort: {type: string}
+        session: {type: string}
+        conversation_id: {type: string}
+        correlation_id: {type: string}
+        url: {type: string}
+        platform_id: {type: string}
+        decision_reason: {type: string}
+        files: {type: array, items: {type: string}, description: 'Names of the attached files.'}
+        user: {type: string, description: 'Operating system account, when revealed.'}
+        user_known: {type: boolean, description: 'An account was collected but is withheld.'}
+        sensitivity: {type: string}
+        identity_expires_at: {type: string, format: date-time}
+        detector: {type: string}
+        catalog_revision: {type: integer}
+        input_tokens: {type: integer}
+        output_tokens: {type: integer}
+        body_bytes: {type: integer}
+        characters_known: {type: boolean}
+        delivery_intent: {type: string}
+        delivery_format: {type: integer}
+        dlp: {$ref: '#/components/schemas/DlpTrace'}
+    Message:
+      type: object
+      required: [id, kind, occurred_at, provider, source, tool, action, characters, labels, policy_revision, device_id, hostname, actor_id, actor_name, has_content, content_state]
+      properties:
+        id: {type: string, format: uuid}
+        kind: {type: string, enum: [navigation, prompt, response]}
+        occurred_at: {type: string, format: date-time}
+        provider: {type: string, description: 'AI service, by host name.'}
+        source: {type: string, enum: [browser, native]}
+        tool: {type: string}
+        action: {type: string, enum: [observed, blocked, redirected]}
+        characters: {type: [integer, "null"], description: 'Length of the text, null when unknown.'}
+        labels: {type: array, items: {type: string}}
+        policy_revision: {type: integer}
+        device_id: {type: string, format: uuid}
+        hostname: {type: string, description: 'Device name, or its alias.'}
+        actor_id: {type: string, description: 'Person, as an opaque identifier.'}
+        actor_name: {type: string, description: 'Name, or alias when withheld.'}
+        has_content: {type: boolean}
+        content_state: {type: string, description: 'Whether the text can be read.'}
+        model: {type: string}
+        effort: {type: string}
+        session: {type: string}
+        conversation_id: {type: string}
+        correlation_id: {type: string}
+        url: {type: string}
+        platform_id: {type: string}
+        decision_reason: {type: string}
+        files: {type: array, items: {type: string}, description: 'Names of the attached files.'}
+        user: {type: string, description: 'Operating system account, when revealed.'}
+        user_known: {type: boolean, description: 'An account was collected but is withheld.'}
+        sensitivity: {type: string}
+        identity_expires_at: {type: string, format: date-time}
+        detector: {type: string}
+        catalog_revision: {type: integer}
+        input_tokens: {type: integer}
+        output_tokens: {type: integer}
+        body_bytes: {type: integer}
+        characters_known: {type: boolean}
+        delivery_intent: {type: string}
+        delivery_format: {type: integer}
+        dlp: {$ref: '#/components/schemas/DlpTrace'}
+        content: {$ref: '#/components/schemas/Content'}
+    Content:
+      type: object
+      description: Text by part, for example `prompt` or `response`.
+      additionalProperties: {type: [string, "null"]}
+    Conversation:
+      type: object
+      required: [key, started_at, last_at, prompts, responses, navigations, blocked, redirected, dlp_events, has_attachment, model, effort, session, latest]
+      properties:
+        key: {type: string, description: 'Opaque key, to read the conversation.'}
+        started_at: {type: string, format: date-time}
+        last_at: {type: string, format: date-time}
+        prompts: {type: integer}
+        responses: {type: integer}
+        navigations: {type: integer}
+        blocked: {type: integer}
+        redirected: {type: integer}
+        dlp_events: {type: integer}
+        has_attachment: {type: boolean}
+        model: {type: string}
+        effort: {type: string}
+        session: {type: string}
+        latest: {$ref: '#/components/schemas/Event'}
+    DlpTrace:
+      type: object
+      required: [fingerprint, action, delivery, decisions]
+      properties:
+        fingerprint: {type: string}
+        action: {type: string}
+        delivery: {type: string}
+        decisions: {type: array, items: {$ref: '#/components/schemas/RuleResult'}}
+    DlpDecision:
+      type: object
+      required: [id, occurred_at, channel, policy_fingerprint, action, delivery, decisions]
+      properties:
+        id: {type: string, format: uuid}
+        occurred_at: {type: string, format: date-time}
+        channel: {type: string, enum: [browser, native]}
+        policy_fingerprint: {type: string}
+        action: {type: string, enum: [observe, block, transform, review]}
+        delivery: {type: string, enum: [not_sent, prepared, observed, unknown, cancelled]}
+        decisions: {type: array, items: {$ref: '#/components/schemas/RuleResult'}}
+        device_id: {type: string, format: uuid}
+        event_id: {type: string, format: uuid}
+    RuleResult:
+      type: object
+      required: [rule_id, rule_revision, rule_name, mode, consequence, condition, scope, outcome, occurrences]
+      properties:
+        rule_id: {type: string}
+        rule_revision: {type: integer}
+        rule_name: {type: string}
+        mode: {type: string}
+        consequence: {type: string}
+        condition: {type: string}
+        scope: {type: string}
+        outcome: {type: string}
+        occurrences: {type: integer}
+    AggregateReports:
+      type: object
+      required: [items, k, coverage, teams_available, groups_available]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/WeeklyReport'}}
+        k: {type: integer, description: 'Smallest number of people a figure may cover.'}
+        coverage: {type: string, enum: [complete, insufficient_data]}
+        teams_available: {type: boolean}
+        groups_available: {type: boolean}
+    WeeklyReport:
+      type: object
+      required: [week_start, k, coverage, report]
+      properties:
+        week_start: {type: string, format: date}
+        k: {type: integer}
+        coverage: {type: string}
+        report: {$ref: '#/components/schemas/ReportCells'}
+    ReportCells:
+      type: object
+      required: [cells, suppressed]
+      properties:
+        cells: {type: array, items: {$ref: '#/components/schemas/TeamCell'}}
+        suppressed: {type: boolean, description: 'Some figures are withheld.'}
+        group_cells: {type: array, items: {$ref: '#/components/schemas/GroupCell'}}
+        group_suppressed: {type: boolean}
+    TeamCell:
+      type: object
+      required: [team, tool, provider, model, prompts, responses, subjects]
+      properties:
+        team: {type: string}
+        tool: {type: string}
+        provider: {type: string}
+        model: {type: string}
+        prompts: {type: integer}
+        responses: {type: integer}
+        subjects: {type: integer}
+    GroupCell:
+      type: object
+      required: [group, tool, provider, model, prompts, responses, subjects]
+      properties:
+        group: {type: string}
+        tool: {type: string}
+        provider: {type: string}
+        model: {type: string}
+        prompts: {type: integer}
+        responses: {type: integer}
+        subjects: {type: integer}
+    InventoryItem:
+      type: object
+      required: [family, id, name, vendor, type, devices, instances, observations, accounts, blocked, states, status, first_seen, last_seen]
+      properties:
+        family: {type: string, enum: [application, platform, candidate]}
+        id: {type: string}
+        name: {type: string}
+        vendor: {type: string}
+        type: {type: string, enum: [software, web]}
+        devices: {type: [integer, "null"], description: 'Null when the source does not name devices.'}
+        instances: {type: integer}
+        observations: {type: integer}
+        accounts: {type: integer}
+        blocked: {type: integer}
+        states: {type: array, items: {type: string}}
+        status: {type: string}
+        first_seen: {type: string, format: date-time}
+        last_seen: {type: string, format: date-time}
+        promotable: {type: boolean}
+    ApplicationCount:
+      type: object
+      required: [application_id, devices]
+      properties:
+        application_id: {type: string}
+        devices: {type: integer}
+    Application:
+      type: object
+      required: [id, devices, instances, states, review, first_seen, last_seen]
+      properties:
+        id: {type: string}
+        devices: {type: integer}
+        instances: {type: integer}
+        states: {type: array, items: {type: string}}
+        review: {type: string, description: 'Review status, `review` when none was recorded.'}
+        first_seen: {type: string, format: date-time}
+        last_seen: {type: string, format: date-time}
+    ApplicationDetail:
+      type: object
+      required: [id, observations, review, first_seen, last_seen]
+      properties:
+        id: {type: string}
+        observations: {type: integer}
+        review: {type: string, description: 'Review status, `review` when none was recorded.'}
+        first_seen: {type: string, format: date-time}
+        last_seen: {type: string, format: date-time}
+    ApplicationLocation:
+      type: object
+      required: [device_id, device_name, device_platform, observations, states, first_seen, last_seen, governance]
+      properties:
+        device_id: {type: string, format: uuid}
+        device_name: {type: string}
+        device_platform: {type: string}
+        observations: {type: integer}
+        states: {type: array, items: {type: string}}
+        first_seen: {type: string, format: date-time}
+        last_seen: {type: string, format: date-time}
+        governance: {$ref: '#/components/schemas/Governance'}
+    Governance:
+      type: object
+      required: [presence, execution, evaluated_at, group_id]
+      properties:
+        presence: {$ref: '#/components/schemas/Assessment'}
+        execution: {$ref: '#/components/schemas/Assessment'}
+        evaluated_at: {type: string, format: date-time}
+        group_id: {type: string}
+    Assessment:
+      type: object
+      required: [status, enforcement, review_overdue]
+      properties:
+        status: {type: string}
+        enforcement: {type: string}
+        review_overdue: {type: boolean}
+        decision: {type: string}
+        rule_id: {type: string}
+        organization_id: {type: string}
+        revision: {type: integer}
+        scope: {type: string}
+        exception_id: {type: string}
+        exception_ids: {type: array, items: {type: string}}
+    Evidence:
+      description: Technical facts that support the observation. Their form depends on the signature.
+    ApplicationInstance:
+      type: object
+      required: [device_id, device_name, device_platform, entity_id, scope, signature_id, state, last_seen, evidence, display]
+      properties:
+        device_id: {type: string, format: uuid}
+        device_name: {type: string}
+        device_platform: {type: string}
+        entity_id: {type: string}
+        scope: {type: string}
+        signature_id: {type: string}
+        state: {type: string}
+        last_seen: {type: string, format: date-time}
+        evidence: {$ref: '#/components/schemas/Evidence'}
+        display: {$ref: '#/components/schemas/Evidence'}
+    InventoryEvent:
+      type: object
+      required: [device_id, device_name, device_platform, id, entity_id, kind, application_id, occurred_at]
+      properties:
+        device_id: {type: string, format: uuid}
+        device_name: {type: string}
+        device_platform: {type: string}
+        id: {type: string, format: uuid}
+        entity_id: {type: string}
+        kind: {type: string}
+        application_id: {type: string}
+        occurred_at: {type: string, format: date-time}
+    Coverage:
+      type: object
+      required: [device_id, device_name, device_platform, scope, adapter, status, complete, checked_at, reason, server_assessed]
+      properties:
+        device_id: {type: string, format: uuid}
+        device_name: {type: string}
+        device_platform: {type: string}
+        scope: {type: string}
+        adapter: {type: string}
+        status: {type: string}
+        complete: {type: boolean}
+        checked_at: {type: string, format: date-time}
+        reason: {type: string}
+        server_assessed: {type: boolean}
+    CandidateDomain:
+      type: object
+      required: [domain, count, status, first_seen, last_seen]
+      properties:
+        domain: {type: string}
+        count: {type: integer}
+        status: {type: string}
+        first_seen: {type: string, format: date-time}
+        last_seen: {type: string, format: date-time}
+    PlatformUsage:
+      type: object
+      required: [provider, visits, devices, accounts, last_seen]
+      properties:
+        provider: {type: string}
+        visits: {type: integer}
+        devices: {type: integer}
+        accounts: {type: integer}
+        last_seen: {type: string, format: date-time}
+        blocked: {type: integer}
+    Platform:
+      type: object
+      required: [id, label, domains, muted]
+      properties:
+        id: {type: string}
+        label: {type: string}
+        domains: {type: array, items: {type: string}}
+        muted: {type: boolean}
+        paths: {type: array, items: {type: string}}
+        blocked: {type: boolean}
+    PlatformDevice:
+      type: object
+      required: [device_id, hostname, observations, last_seen]
+      properties:
+        device_id: {type: string, format: uuid}
+        hostname: {type: string}
+        observations: {type: integer}
+        last_seen: {type: string, format: date-time}
+    Member:
+      type: object
+      required: [id, email, display_name, role, language, identity_type, organization_id, organization_name, membership_generation]
+      properties:
+        id: {type: string, format: uuid}
+        email: {type: string}
+        display_name: {type: string}
+        role: {type: string}
+        language: {type: string}
+        identity_type: {type: string}
+        organization_id: {type: string, format: uuid}
+        organization_name: {type: string}
+        membership_generation: {type: string}
+    AuditEntry:
+      type: object
+      required: [id, occurred_at, actor, action, target, details]
+      properties:
+        id: {type: string, format: uuid}
+        occurred_at: {type: string, format: date-time}
+        actor: {type: string}
+        action: {type: string}
+        target: {type: string}
+        details: {type: [object, "null"], additionalProperties: true}
