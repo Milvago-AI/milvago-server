@@ -698,7 +698,7 @@ describe('Console workflows', () => {
     document.cookie = 'milvago_theme=dark;Path=/;SameSite=Lax';
     localStorage.setItem('milvago.language', 'fr');
     let accountLanguage = '';
-    serve({ '/api/overview': { period_hours: 24, events: 0, navigations: 0, blocked: 0, devices: 0, active_devices: 0, providers: [], timeline: [] }, '/api/profile/api-keys': { items: [], content_access_available: false }, '/api/profile': profile }, (url, init) => {
+    serve({ '/api/overview': { period_hours: 24, events: 0, navigations: 0, blocked: 0, devices: 0, active_devices: 0, providers: [], timeline: [] }, '/api/profile/api-keys': { items: [], content_access_available: false }, '/api/profile/mobile-sessions': { items: [] }, '/api/profile': profile }, (url, init) => {
       if (url === '/api/session') return reply({ ...session, user: { ...session.user, language: accountLanguage } });
       if (url === '/api/profile' && init?.method === 'PUT') { accountLanguage = JSON.parse(String(init.body)).language; return reply({ ...profile, language: accountLanguage }); }
       return undefined;

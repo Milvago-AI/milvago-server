@@ -14,19 +14,20 @@ func invalidateRestoredHumanCredentials(ctx context.Context, tx pgx.Tx) error {
 		return errRecoveryJournalEvidence
 	}
 	const tables = `ONLY public.sessions,ONLY public.trusted_login_devices,ONLY public.login_attempts,
- ONLY public.setup_sessions,ONLY public.identity_reveals`
+ ONLY public.setup_sessions,ONLY public.identity_reveals,ONLY public.mobile_sessions`
 	if _, err := tx.Exec(ctx, `LOCK TABLE `+tables+` IN ACCESS EXCLUSIVE MODE NOWAIT`); err != nil {
 		return err
 	}
 	var safe bool
 	err := tx.QueryRow(ctx, `WITH roots AS(SELECT c.* FROM pg_class c WHERE c.relnamespace='public'::regnamespace
- AND c.relname IN('sessions','trusted_login_devices','login_attempts','setup_sessions','identity_reveals'))
- SELECT count(*)=5 AND bool_and(c.relowner=current_user::regrole AND c.relkind='r' AND c.relpersistence='p'
+ AND c.relname IN('sessions','trusted_login_devices','login_attempts','setup_sessions','identity_reveals','mobile_sessions'))
+ SELECT count(*)=6 AND bool_and(c.relowner=current_user::regrole AND c.relkind='r' AND c.relpersistence='p'
  AND NOT EXISTS(SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)
  AND NOT EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=c.oid AND (NOT t.tgisinternal OR (t.tgtype&32)=32))
  AND NOT EXISTS(SELECT 1 FROM pg_rewrite w WHERE w.ev_class=c.oid)
  AND NOT EXISTS(SELECT 1 FROM pg_constraint k WHERE k.contype='f' AND k.confrelid=c.oid
- AND NOT(c.relname='sessions' AND k.conrelid=to_regclass('public.identity_reveals')))) FROM roots c`).Scan(&safe)
+ AND NOT(c.relname='sessions' AND k.conrelid=to_regclass('public.identity_reveals'))
+ AND NOT(c.relname='mobile_sessions' AND k.conrelid=to_regclass('public.sessions')))) FROM roots c`).Scan(&safe)
 	if err != nil || !safe {
 		return errRecoveryJournalEvidence
 	}

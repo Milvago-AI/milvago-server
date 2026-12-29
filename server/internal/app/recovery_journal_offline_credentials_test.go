@@ -20,6 +20,10 @@ func TestRecoveryCheckpointInvalidatesOnlyRestoredHumanCredentialsBeforeRelease(
  VALUES(sha256('synthetic-trusted'::bytea),$1,'synthetic',sha256('synthetic-fingerprint'::bytea),now()+interval '1 day')`, p.user); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = tx.Exec(ctx, `INSERT INTO public.mobile_sessions(user_id,name,mfa,credential_hash,code_challenge,family_hash,expires_at)
+ VALUES($1,'Synthetic phone',false,sha256('synthetic-fingerprint'::bytea),'synthetic',sha256('synthetic-family'::bytea),now()+interval '1 day')`, p.user); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = tx.Exec(ctx, `INSERT INTO public.login_attempts(state_hash,binding_hash,verifier,nonce,expires_at)
  VALUES(sha256('synthetic-attempt'::bytea),sha256('synthetic-binding'::bytea),'synthetic','synthetic',now()+interval '1 day');
  INSERT INTO public.setup_sessions(id_hash,csrf,expires_at)
@@ -33,18 +37,19 @@ func TestRecoveryCheckpointInvalidatesOnlyRestoredHumanCredentialsBeforeRelease(
 	if err = tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	read := func() [5]int {
+	read := func() [6]int {
 		t.Helper()
 		tx, err := tenantTx(ctx, p.admin, p.org)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer rollbackReadmodelWork(tx)
-		var result [5]int
+		var result [6]int
 		if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM public.sessions),
  (SELECT count(*) FROM public.trusted_login_devices),(SELECT count(*) FROM public.login_attempts),
- (SELECT count(*) FROM public.setup_sessions),(SELECT count(*) FROM public.identity_reveals)`).
-			Scan(&result[0], &result[1], &result[2], &result[3], &result[4]); err != nil {
+ (SELECT count(*) FROM public.setup_sessions),(SELECT count(*) FROM public.identity_reveals),
+ (SELECT count(*) FROM public.mobile_sessions)`).
+			Scan(&result[0], &result[1], &result[2], &result[3], &result[4], &result[5]); err != nil {
 			t.Fatal(err)
 		}
 		return result
@@ -90,9 +95,9 @@ func TestRecoveryCheckpointInvalidatesOnlyRestoredHumanCredentialsBeforeRelease(
 		t.Fatal(err)
 	}
 	if err = target.finishRecovery(ctx, cursor, sign()); err != nil {
-		t.Fatal("verified restore could not invalidate the five named transient tables", err)
+		t.Fatal("verified restore could not invalidate the six named transient tables", err)
 	}
-	if got := read(); got != ([5]int{}) {
+	if got := read(); got != ([6]int{}) {
 		t.Fatal("restore reopened with stale human credentials", got)
 	}
 	if recoveryJournalFixtureDeviceStatus(t, p) != "approved" {

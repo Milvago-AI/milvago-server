@@ -18,6 +18,7 @@ function serve(routes: Record<string, unknown>, handler?: (url: string, init?: R
   return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = String(input); const handled = handler?.(url, init); if (handled) return handled;
     if (url === '/api/session') return reply(session);
+    if (url === '/api/profile/mobile-sessions') return reply({ items: [] });
     const route = Object.keys(routes).find(key => url.startsWith(key));
     if (route) return reply(routes[route]);
     return reply({ error: 'unexpected_request', message: url }, 404);

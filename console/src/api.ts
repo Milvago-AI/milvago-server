@@ -147,6 +147,13 @@ export type ApiKey = {
   expires_at: string;
   last_used_at: string | null;
 };
+export type MobileSession = {
+  id: string;
+  name: string;
+  created_at: string;
+  last_used_at: string;
+  expires_at: string;
+};
 export type ApiKeyExpiryDays = 30 | 90 | 365;
 export type ApiKeyCreated = { key: ApiKey; secret: string };
 export type LdapDirectory =

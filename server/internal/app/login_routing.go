@@ -39,12 +39,15 @@ func (a *App) loginDestination(r *http.Request) (loginTarget, error) {
 			return loginTarget{realm: s.Realm}, nil
 		}
 	}
-	raw := r.URL.Query().Get("login_hint")
+	return a.hintDestination(r.Context(), r.URL.Query().Get("login_hint"))
+}
+
+// hintDestination routes a sign-in by what the person typed, and by nothing else.
+func (a *App) hintDestination(ctx context.Context, raw string) (loginTarget, error) {
 	hint, ok := plainAddress(raw)
 	if !ok {
-		return a.nameDestination(r.Context(), loginName(raw))
+		return a.nameDestination(ctx, loginName(raw))
 	}
-	ctx := r.Context()
 	target := loginTarget{hint: hint}
 	_, domain, _ := strings.Cut(hint, "@")
 	org, e := a.domainOrganization(ctx, domain)

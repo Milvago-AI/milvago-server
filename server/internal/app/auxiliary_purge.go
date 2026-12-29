@@ -184,7 +184,7 @@ func (a *App) buildAggregateReportBatches(ctx context.Context, org string) error
 
 func (a *App) cleanupAuthenticationBatch(ctx context.Context, table string) (int64, error) {
 	switch table {
-	case "sessions", "login_attempts", "setup_sessions", "trusted_login_devices":
+	case "sessions", "login_attempts", "setup_sessions", "trusted_login_devices", "mobile_sessions":
 	default:
 		return 0, errors.New("invalid authentication cleanup relation")
 	}
@@ -206,7 +206,7 @@ func (a *App) cleanupAuthenticationBatch(ctx context.Context, table string) (int
 }
 
 func (a *App) cleanupExpiredAuthentication(ctx context.Context) error {
-	for _, table := range []string{"sessions", "login_attempts", "setup_sessions", "trusted_login_devices"} {
+	for _, table := range []string{"sessions", "login_attempts", "setup_sessions", "trusted_login_devices", "mobile_sessions"} {
 		for {
 			count, err := a.cleanupAuthenticationBatch(ctx, table)
 			if err != nil {

@@ -593,7 +593,7 @@ func applyFinalDatabaseGrants(ctx context.Context, tx pgx.Tx, c Config) error {
 	if _, e = tx.Exec(ctx, `REVOKE CREATE ON SCHEMA public FROM PUBLIC; GRANT USAGE ON SCHEMA public TO `+role+`; GRANT SELECT,INSERT,UPDATE,DELETE ON users,sessions,login_attempts,setup_sessions,memberships,roles,settings,policies,enrollments,devices,events,ldap_directories TO `+role+`; GRANT SELECT,INSERT,UPDATE,DELETE ON organizations TO `+role+`; GRANT SELECT,UPDATE ON app_config TO `+role+`; GRANT SELECT,INSERT,DELETE ON audit TO `+role+`; GRANT EXECUTE ON FUNCTION enrollment_identity(bytea),device_identity(bytea),user_organizations(uuid),effective_access(uuid,uuid),subtree_members(uuid,uuid) TO `+role); e != nil {
 		return e
 	}
-	if _, e = tx.Exec(ctx, `GRANT SELECT,INSERT,UPDATE,DELETE ON trusted_login_devices TO `+role); e != nil {
+	if _, e = tx.Exec(ctx, `GRANT SELECT,INSERT,UPDATE,DELETE ON trusted_login_devices,mobile_sessions TO `+role); e != nil {
 		return e
 	}
 	if e = initializeSharedRates(ctx, tx, role); e != nil {

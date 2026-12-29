@@ -2,6 +2,7 @@ import { useContext, useEffect, useState } from "react";
 import type { SubmitEvent } from "react";
 import type { Profile } from "./api";
 import { ApiKeysPanel } from "./ApiKeysPanel";
+import { MobileSessionsPanel } from "./MobileSessionsPanel";
 import {
   Badge,
   Card,
@@ -152,6 +153,7 @@ function ProfileView({ profile }: Readonly<{ profile: Profile }>) {
           )}
         </dl>
       </Card>
+      <MobileSessionsPanel />
       <ApiKeysPanel />
     </>
   );

@@ -409,6 +409,7 @@ func New(ctx context.Context, c Config, p *pgxpool.Pool, logger *slog.Logger) (*
 	a.mux.HandleFunc("GET /v1/policy", a.devicePolicy)
 	a.mux.HandleFunc("POST /v1/events", a.deviceFirst(a.ingest))
 	a.registerAPIKeyRoutes()
+	a.registerMobileRoutes()
 	a.registerAccess()
 	a.registerEditionRoutes()
 	a.registerShadowRoutes()
@@ -660,6 +661,9 @@ func (a *App) register(pattern, permission string, h apiHandler, mode credential
 // bearer header cannot fall back to an ambient browser cookie.
 func (a *App) routeCredential(w http.ResponseWriter, r *http.Request, mode credentialMode) (pgx.Tx, *Session, error) {
 	if r.Header.Get("Authorization") != "" {
+		if secret, ok := mobileBearer(r); ok {
+			return a.mobileRouteTx(r, secret, mode)
+		}
 		if mode == accessSession {
 			return nil, nil, apiError{403, "session_required", "This operation requires an interactive console session."}
 		}
@@ -688,6 +692,12 @@ func (a *App) cookieRouteTx(r *http.Request, opaque string) (pgx.Tx, *Session, e
 	if e != nil {
 		return nil, nil, e
 	}
+	return a.sessionRouteTx(r, s)
+}
+
+// sessionRouteTx admits a loaded person's session, from a browser or a phone.
+func (a *App) sessionRouteTx(r *http.Request, s *Session) (pgx.Tx, *Session, error) {
+	var e error
 	// Signing out always succeeds even when the ordinary request budget is spent.
 	budget := "person " + s.UserID
 	if a.config.DemoReadOnly {

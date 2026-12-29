@@ -77,6 +77,21 @@ CREATE TABLE IF NOT EXISTS trusted_login_devices (
  realm text NOT NULL, credential_hash bytea NOT NULL, expires_at timestamptz NOT NULL
 );
 CREATE INDEX IF NOT EXISTS trusted_login_devices_expiry ON trusted_login_devices(expires_at);
+-- Signed-in phones. Account-bound like sessions, and resolved before tenant
+-- authorization. A row waits for its one-time code until family_hash is set; deleting
+-- it ends the access tokens it issued.
+CREATE TABLE IF NOT EXISTS mobile_sessions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid NOT NULL REFERENCES users ON DELETE CASCADE,
+ organization_id uuid REFERENCES organizations ON DELETE SET NULL, name text NOT NULL,
+ mfa boolean NOT NULL, mfa_verified_at timestamptz, credential_hash bytea NOT NULL,
+ code_hash bytea UNIQUE, code_challenge text NOT NULL,
+ family_hash bytea UNIQUE, refresh_hash bytea, previous_hash bytea, rotated_at timestamptz,
+ created_at timestamptz NOT NULL DEFAULT now(), last_used_at timestamptz, deadline timestamptz, expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mobile_sessions_user ON mobile_sessions(user_id);
+CREATE INDEX IF NOT EXISTS mobile_sessions_expiry ON mobile_sessions(expires_at);
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS mobile_id uuid REFERENCES mobile_sessions ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS sessions_mobile ON sessions(mobile_id) WHERE mobile_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS login_attempts (
  state_hash bytea PRIMARY KEY, binding_hash bytea NOT NULL, verifier text NOT NULL, nonce text NOT NULL, expires_at timestamptz NOT NULL
 );
@@ -85,6 +100,10 @@ ALTER TABLE login_attempts ADD COLUMN IF NOT EXISTS step_up boolean NOT NULL DEF
 ALTER TABLE login_attempts ADD COLUMN IF NOT EXISTS realm text NOT NULL DEFAULT '';
 ALTER TABLE login_attempts ADD COLUMN IF NOT EXISTS allow_trusted_device boolean NOT NULL DEFAULT false;
 ALTER TABLE login_attempts ADD COLUMN IF NOT EXISTS remember_device boolean NOT NULL DEFAULT false;
+-- What the mobile application asked for; an empty state is a console sign-in.
+ALTER TABLE login_attempts ADD COLUMN IF NOT EXISTS mobile_state text NOT NULL DEFAULT '';
+ALTER TABLE login_attempts ADD COLUMN IF NOT EXISTS mobile_challenge text NOT NULL DEFAULT '';
+ALTER TABLE login_attempts ADD COLUMN IF NOT EXISTS mobile_name text NOT NULL DEFAULT '';
 -- First-run setup wizard (setup.go): short sessions opened by the setup token.
 -- Instance-level, like login_attempts: no organization owns them yet.
 CREATE TABLE IF NOT EXISTS setup_sessions (
