@@ -52,6 +52,9 @@ func TestDLPPolicyAndHistoricalAttribution(t *testing.T) {
 		Scope:       dlpJSON(map[string]string{"op": "eq", "field": "channel", "value": "browser"}),
 		Consequence: dlpJSON(map[string]string{"action": "warn"}), Message: "Confirm this example.",
 	})
+	simulated := settings.Policy.Rules[0]
+	simulated.ID, simulated.Name, simulated.Mode, simulated.Priority = "simulation-rule", "Local simulation", "simulation", 13
+	settings.Policy.Rules = append(settings.Policy.Rules, simulated)
 	saved := f.call("PUT", "/api/dlp/settings", map[string]any{"revision": settings.Revision, "policy": settings.Policy, "inherited": false}, f.csrf)
 	requireHTTP(t, saved, 200)
 	if err := json.Unmarshal(saved.Body.Bytes(), &settings); err != nil {
@@ -138,6 +141,39 @@ WHERE organization_id=$1 AND device_id=$2`, f.org, device).Scan(&revision, &writ
 	if !strings.Contains(pageDetail.Body.String(), "Frozen rule name") || strings.Contains(pageDetail.Body.String(), "fixture-model") {
 		t.Fatal("page refusal lost its attribution or gained network metadata")
 	}
+	// A simulated block is a local observation, including after a retry or a late completion.
+	trial := page
+	trial.ID, trial.Action, trial.CatalogRevision = "bfe5640b-503d-4c3e-a15d-874091f833ef", "observed", new(int64)
+	trial.DLP = &DLPTrace{
+		Fingerprint: fingerprint, Action: "observe", Delivery: "prepared",
+		Decisions: []DLPDecision{{
+			RuleID: simulated.ID, RuleRevision: 1, RuleName: simulated.Name, Mode: "simulation",
+			Consequence: "block", Condition: "true", Scope: "true", Outcome: "simulated",
+		}},
+	}
+	for range 2 {
+		requireHTTP(t, callDevice("POST", "/v2/events", map[string]any{"events": []V2Event{trial}}), 200)
+	}
+	notice := callDevice("POST", "/v2/events/complete", map[string]any{"completions": []V2Completion{{ID: trial.ID, Model: "fixture-model"}}})
+	requireHTTP(t, notice, 200)
+	trialDetail := f.call("GET", "/api/shadow/events/"+trial.ID+"?device_id="+device, nil, "")
+	requireHTTP(t, trialDetail, 200)
+	var result struct {
+		Event ShadowEventView `json:"event"`
+	}
+	if err := json.Unmarshal(trialDetail.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	view := result.Event
+	if view.HasContent || view.ID != trial.ID || view.Detector != "dom" ||
+		view.Model != "" || view.Action != "observed" || view.DLP == nil || view.DLP.Delivery != "prepared" ||
+		len(view.DLP.Decisions) != 1 || view.DLP.Decisions[0].Outcome != "simulated" || view.DLP.Decisions[0].RuleID != simulated.ID {
+		t.Fatal("page simulation lost its attribution or gained network metadata")
+	}
+	trial.ID = "bfe5640b-503d-4c3e-a15d-874091f833f0"
+	trial.DLP.Decisions[0].RuleRevision++
+	requireHTTP(t, callDevice("POST", "/v2/events", map[string]any{"events": []V2Event{trial}}), 400)
+
 	// A page review is a local decision, even if a completion follows it.
 	for _, cancelled := range []bool{false, true} {
 		review := page

@@ -261,7 +261,18 @@ func safariPageRefusal(v *V2Event) bool {
 	return refused
 }
 
-// Safari submits a prepared review or a cancellation through the page bridge.
+// A simulation can prepare the original text without a review. It is
+// still a page decision and carries no evidence of network delivery.
+func safariSimulationOnly(decisions []DLPDecision) bool {
+	for _, d := range decisions {
+		if d.Mode != "simulation" || d.Outcome != "simulated" || d.Scope != "true" || d.Condition != "true" {
+			return false
+		}
+	}
+	return len(decisions) != 0
+}
+
+// Safari submits a prepared decision or a cancellation through the page bridge.
 // prepareSubmit tags the DOM event with its catalog revision (zero for the
 // built-in catalog). A cancellation comes from the broker without a catalog.
 // Neither reports a network delivery.
@@ -282,6 +293,9 @@ func safariPageReview(v *V2Event) bool {
 	case "prepared":
 		if v.Detector != "dom" || v.CatalogRevision == nil || (v.DLP.Action != "observe" && v.DLP.Action != "transform") {
 			return false
+		}
+		if v.DLP.Action == "observe" && safariSimulationOnly(v.DLP.Decisions) {
+			return true
 		}
 	default:
 		return false

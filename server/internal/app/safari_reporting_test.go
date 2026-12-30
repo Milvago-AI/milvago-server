@@ -25,6 +25,59 @@ func TestSafariReportingHeartbeatKeepsIdentityAndTimeBounds(t *testing.T) {
 	}
 }
 
+func TestSafariReportingPageSimulation(t *testing.T) {
+	now := time.Now().UTC()
+	simulation := func() V2Event {
+		return V2Event{
+			ID: "11111111-1111-4111-8111-111111111111", Kind: "prompt", OccurredAt: now,
+			Provider: "chatgpt.com", Source: "browser", Tool: "safari", Action: "observed",
+			Detector: "dom", CatalogRevision: new(int64), PolicyRevision: 7, Labels: []string{},
+			DLP: &DLPTrace{
+				Fingerprint: strings.Repeat("a", 64), Action: "observe", Delivery: "prepared",
+				Decisions: []DLPDecision{{
+					RuleID: "preview", RuleRevision: 1, RuleName: "Preview", Mode: "simulation",
+					Consequence: "block", Scope: "true", Condition: "true", Outcome: "simulated",
+				}},
+			},
+		}
+	}
+	v := simulation()
+	if err := validateV2(&v, now); err != nil {
+		t.Fatalf("local simulation rejected: %v", err)
+	}
+	second := v.DLP.Decisions[0]
+	second.RuleID, second.Consequence = "another", "mask"
+	v.DLP.Decisions = append(v.DLP.Decisions, second)
+	if err := validateV2(&v, now); err != nil {
+		t.Fatalf("multiple simulations rejected: %v", err)
+	}
+	for name, change := range map[string]func(*V2Event){
+		"network":     func(v *V2Event) { v.Detector = "network" },
+		"catalog":     func(v *V2Event) { v.CatalogRevision = nil },
+		"delivery":    func(v *V2Event) { v.DLP.Delivery = "observed" },
+		"cancelled":   func(v *V2Event) { v.DLP.Delivery = "cancelled" },
+		"model":       func(v *V2Event) { v.Model = "fixture" },
+		"transformed": func(v *V2Event) { v.DLP.Action = "transform" },
+		"blocked":     func(v *V2Event) { v.Action = "blocked" },
+		"active":      func(v *V2Event) { v.DLP.Decisions[0].Mode = "active" },
+		"outcome":     func(v *V2Event) { v.DLP.Decisions[0].Outcome = "blocked" },
+		"condition":   func(v *V2Event) { v.DLP.Decisions[0].Condition = "unknown" },
+		"scope":       func(v *V2Event) { v.DLP.Decisions[0].Scope = "unknown" },
+		"empty":       func(v *V2Event) { v.DLP.Decisions = nil },
+		"mixed": func(v *V2Event) {
+			other := second
+			other.Mode, other.Outcome = "active", "overridden"
+			v.DLP.Decisions = append(v.DLP.Decisions, other)
+		},
+	} {
+		value := simulation()
+		change(&value)
+		if validateV2(&value, now) == nil {
+			t.Errorf("inconsistent page simulation accepted: %s", name)
+		}
+	}
+}
+
 func TestSafariReportingLocalReviewOnly(t *testing.T) {
 	now := time.Now().UTC()
 	review := func(cancel bool) V2Event {
