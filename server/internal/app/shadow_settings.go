@@ -11,6 +11,7 @@ import (
 	"regexp/syntax"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -300,8 +301,11 @@ func validateServiceShadow(c ShadowConfig) error {
 		seen[s.ID] = true
 		if s.Mode == "redirect" {
 			u, e := url.Parse(s.RedirectURL)
-			if e != nil || u.Host == "" || u.Scheme != "https" || u.User != nil || u.Port() != "" || strings.HasSuffix(u.Host, ":") || u.RawQuery != "" || u.Fragment != "" {
-				return bad("Redirects require an HTTPS URL without credentials, port, query or fragment.")
+			// Check the original spelling too. Empty query and fragment markers
+			// disappear from RawQuery and Fragment but Safari rejects both.
+			if e != nil || u.Host == "" || u.Scheme != "https" || u.User != nil || u.Port() != "" || strings.HasSuffix(u.Host, ":") ||
+				strings.ContainsAny(s.RedirectURL, "?#\\\ufeff") || strings.ContainsFunc(s.RedirectURL, unicode.IsSpace) {
+				return bad("Redirects require an HTTPS URL without credentials, port, query, fragment, unescaped whitespace or backslashes.")
 			}
 		}
 	}

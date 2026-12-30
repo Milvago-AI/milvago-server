@@ -8,17 +8,59 @@ import (
 
 // Fourth review, M5: the extension and the engine refuse a destination with a port, so the
 // server must not publish one that every agent would then turn into a block.
-func TestRedirectDestinationRefusesAPort(t *testing.T) {
+func TestRedirectDestinationSyntax(t *testing.T) {
 	service := func(target string) ShadowConfig {
 		return ShadowConfig{Services: []ServiceConfig{{ID: "chatgpt", Domains: []string{"chatgpt.com"}, Mode: "redirect", RedirectURL: target, Enabled: true}}}
 	}
-	for _, target := range []string{"https://alternative.example.org:443/", "https://alternative.example.org:8443/", "https://alternative.example.org:/"} {
-		if validateServiceShadow(service(target)) == nil {
-			t.Fatalf("%s accepted", target)
+	const base = "https://alternative.example.org"
+	for _, suffix := range []string{":443/", ":8443/", ":/", "?", "#", "/path?", "/path#", "/path?#", "/?a=b", "/#part", "/a b", "/a\u00a0b", "/a\ufeffb", "/a\\b"} {
+		if validateServiceShadow(service(base+suffix)) == nil {
+			t.Errorf("accepted invalid redirect suffix %q", suffix)
 		}
 	}
-	if e := validateServiceShadow(service("https://alternative.example.org/path")); e != nil {
-		t.Fatal(e)
+	for _, suffix := range []string{"", "/path", "/a%20b%3F%23"} {
+		if e := validateServiceShadow(service(base + suffix)); e != nil {
+			t.Errorf("rejected valid redirect suffix %q: %v", suffix, e)
+		}
+	}
+}
+
+func TestRedirectDestinationSave(t *testing.T) {
+	f := newObservabilityFixture(t)
+	const path = "/api/shadow/settings"
+	read := func() ShadowSettings {
+		t.Helper()
+		w := f.call("GET", path, nil, f.csrf)
+		requireHTTP(t, w, 200)
+		var settings ShadowSettings
+		if err := json.Unmarshal(w.Body.Bytes(), &settings); err != nil {
+			t.Fatal(err)
+		}
+		if len(settings.Config.Services) == 0 {
+			t.Fatal("missing catalogue services")
+		}
+		return settings
+	}
+	save := func(settings ShadowSettings, target string, status int) {
+		t.Helper()
+		s := &settings.Config.Services[0]
+		s.Enabled, s.Mode, s.RedirectURL = true, "redirect", target
+		body := map[string]any{"revision": settings.Revision, "config": settings.Config, "inherit_sections": settings.InheritSections}
+		requireHTTP(t, f.call("PUT", path, body, f.csrf), status)
+	}
+	const target = "https://alternative.example.org/a%20b%3F%23"
+	current := read()
+	save(current, target, 200)
+	saved := read()
+	if saved.Revision <= current.Revision || saved.Config.Services[0].RedirectURL != target {
+		t.Fatal("encoded path did not round-trip")
+	}
+	for _, suffix := range []string{"?", "#"} {
+		save(saved, target+suffix, 400)
+		after := read()
+		if after.Revision != saved.Revision || after.Config.Services[0].RedirectURL != target {
+			t.Fatal("rejected redirect changed the published configuration")
+		}
 	}
 }
 
