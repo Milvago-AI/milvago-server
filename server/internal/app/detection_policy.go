@@ -255,6 +255,10 @@ func reducedToPresence(v *V2Event) {
 	v.Effort = ""
 	v.Session = ""
 	v.Characters = 0
+	v.CharactersKnown = nil
+	v.InputTokens = nil
+	v.OutputTokens = nil
+	v.BodyBytes = nil
 	v.Labels = nil
 	v.Files = nil
 	v.Prompt = nil

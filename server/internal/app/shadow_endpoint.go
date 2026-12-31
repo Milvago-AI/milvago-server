@@ -748,6 +748,7 @@ func applyEventCompletions(r *http.Request, tx pgx.Tx, org, device string, colle
 			session=CASE WHEN session='' AND $8<>'' THEN $8 ELSE session END,
 			detector=CASE WHEN detector='dom' THEN 'both' ELSE detector END
 			WHERE organization_id=$1 AND device_id=$2 AND id=$3 AND occurred_at=$9
+			AND detector IS DISTINCT FROM 'presence'
 			AND NOT (source='browser' AND tool='safari' AND kind='prompt' AND
 				(action='blocked' OR (detector='dom' AND public.retained_dlp_available(organization_id,device_id,id))))`,
 			org, device, c.ID, c.Model, c.Effort, c.ConversationID, c.BodyBytes, c.Session, *at)
@@ -849,6 +850,12 @@ func (a *App) queueIngestEvent(r *http.Request, tx pgx.Tx, state *ingestBatchSta
 	if v.OccurredAt.Before(state.retainedAfter) {
 		state.accepted = append(state.accepted, v.ID)
 		return nil
+	}
+	// A declared visit stays a visit even if the current catalogue also
+	// supports full capture for this host. Catalogue-only visits are reduced
+	// by authorizePresence independently of the reported detector.
+	if v.Detector == "presence" {
+		reducedToPresence(&v)
 	}
 	if e := state.catalogues.authorize(r.Context(), tx, &v); e != nil {
 		return e
